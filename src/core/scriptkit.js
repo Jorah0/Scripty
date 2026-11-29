@@ -18,7 +18,7 @@
       tips: ['Under 60 seconds reaches every short-form platform; 20-45 seconds tends to get the best completion rate.'],
     },
     asmr: {
-      label: 'ASMR', group: 'Audio', wpm: 95, range: [600, 3600], sweet: [900, 2700], defaultLength: [20, 'minutes'],
+      label: 'ASMR', group: 'Audio', scene: true, wpm: 95, range: [600, 3600], sweet: [900, 2700], defaultLength: [20, 'minutes'],
       guide: 'ASMR script. Slow, soft, intimate delivery, usually second person ("you"). Generous pauses marked [PAUSE Ns]. Trigger sounds as [SFX: ...] lines describing exactly what the performer does (tapping, crinkling, brushing). Personal-attention phrasing, gentle repetition, no sudden loud moments. Wind down toward the end.',
       options: ['Whispering', 'Soft-spoken', 'Personal attention', 'Roleplay', 'Tapping', 'Scratching', 'Crinkling', 'Brushing', 'Page turning', 'Layered sounds', 'Binaural L/R cues', 'Sleep fade-out'],
       tips: ['15-45 minutes is typical; sleep-focused ASMR often runs an hour or more.', 'Pauses count toward runtime, so mark them with [PAUSE Ns] to get honest timing.'],
@@ -278,19 +278,12 @@
     return score;
   }
 
-  function matchSound(label, library, builtins) {
-    const l = String(label || '').toLowerCase();
-    const words = l.split(/[^a-z0-9]+/).filter(Boolean);
-    for (const set of [library || [], builtins || BUILTIN_SOUNDS]) {
-      let best = null, bestScore = 0;
-      for (const s of set) {
-        const sc = scoreKeywords(l, words, s.keywords);
-        if (sc > bestScore) { best = s; bestScore = sc; }
-      }
-      if (best) return best;
-    }
-    return null;
+  /** Every sound that fits a cue, best first: the user's library, then the built-in ones. */
+  function soundsFor(label, library, builtins) {
+    const l = String(label || '').toLowerCase(), words = l.split(/[^a-z0-9]+/).filter(Boolean);
+    return [library || [], builtins || BUILTIN_SOUNDS].flatMap(set => set.map(s => [s, scoreKeywords(l, words, s.keywords)]).filter(x => x[1] > 0).sort((a, b) => b[1] - a[1]).map(x => x[0]));
   }
+  const matchSound = (label, library, builtins) => soundsFor(label, library, builtins)[0] || null;
 
   // ---------- analysis ----------
   const NON_SPOKEN_LABELS = new Set(['VISUAL', 'VISUALS', 'B-ROLL', 'BROLL', 'ON-SCREEN', 'ON SCREEN', 'TEXT', 'NOTE', 'NOTES', 'CAMERA',
@@ -367,6 +360,47 @@
     return 'Very difficult';
   }
 
+  // ---------- paced reader ----------
+  const WORDS = new Intl.Segmenter(undefined, { granularity: 'word' }); // also splits languages written without spaces
+  /** Words said aloud, as offsets into the text. (directions), [cues] and {notes} are not spoken. */
+  function spokenWords(text) {
+    const s = String(text == null ? '' : text).replace(/\([^)]*\)|\[[^\]]*\]|\{[^}]*\}/g, m => ' '.repeat(m.length));
+    return [...WORDS.segment(s)].filter(w => w.isWordLike).map(w => ({ start: w.index, end: w.index + w.segment.length }));
+  }
+  const WPM_MIN = 40, WPM_MAX = 320;
+  function clampWpm(v) { const n = Number(v); return n > 0 ? Math.max(WPM_MIN, Math.min(WPM_MAX, n)) : 150; }
+  /** Seconds still to read from word w of item i. ponytail: every word gets the same time; weight by syllables if that feels uneven. */
+  function timeLeft(seq, wpm, i, w) {
+    let words = 0, pauses = 0;
+    for (const it of seq.slice(i)) {
+      if (it.type === 'speech') words += it.words != null ? it.words : (it.words = spokenWords(it.text).length);
+      else if (it.type === 'pause') pauses += it.seconds || 0;
+    }
+    return Math.max(0, words - (w || 0)) * 60 / clampWpm(wpm) + pauses;
+  }
+
+  // ---------- scene & lore ----------
+  const SCENE_LOCATIONS = ['A rainy library at night', 'A candlelit apothecary', 'A cabin in a snowstorm', 'A quiet train compartment at dusk', 'A seaside cottage with the windows open',
+    'A spaceship observation deck', 'A forest camp beside a stream', 'A vintage hair salon after closing', 'A royal bedchamber', 'A tea house in the mountains', 'A watchmaker’s workshop', 'A witch’s greenhouse'];
+  const trimmed = v => String(v == null ? '' : v).trim();
+  /** The people actually in the brief (the stepper can hide some without deleting them), each with a name to refer to them by. */
+  function castOf(brief) {
+    return ((brief && brief.characters) || []).slice(0, Number(brief && brief.people) || 0)
+      .map((c, i) => ({ label: trimmed(c && c.name) || 'Speaker ' + (i + 1), name: trimmed(c && c.name), notes: trimmed(c && c.notes), lore: trimmed(c && c.lore) }));
+  }
+  function sceneBlock(brief) {
+    if (!brief || !typeOf(brief.type).scene) return '';
+    const s = brief.scene || {}, parts = [];
+    const add = (title, v) => { if (trimmed(v)) parts.push('### ' + title, trimmed(v)); };
+    add('Location', s.location);
+    add('What the user wants', s.describe);
+    add('Context and backstory', s.context);
+    for (const c of castOf(brief)) add('Lore: ' + c.label, c.lore);
+    if (!parts.length) return '';
+    return ['<scene_and_lore>', 'This is canon: never contradict it. Establish the scene early and let it unfold through what the listener hears, feels and is told, with ambience and trigger sounds that belong in this place. ' +
+      'Reveal lore naturally in each character\'s own voice instead of reciting it. Wherever something is not given (place, time, who the listener is, why they are here), invent details that fit what is.', ...parts, '</scene_and_lore>'].join('\n');
+  }
+
   // ---------- prompts ----------
   function formatRules(brief) {
     const inc = brief.include || {};
@@ -418,12 +452,14 @@
     add('Content rating', brief.rating);
     const people = Number(brief.people) || 0;
     if (people) {
-      const cast = (brief.characters || []).filter(c => c && c.name).map(c => c.name + (c.notes ? ' (' + c.notes + ')' : ''));
+      const cast = castOf(brief).filter(c => c.name || c.notes).map(c => c.label + (c.notes ? ' (' + c.notes + ')' : ''));
       add('Cast', people + (people === 1 ? ' speaker' : ' speakers') + (cast.length ? ': ' + cast.join('; ') : ''));
     }
     if (plan.words) add('Target length', '~' + plan.words + ' words (about ' + fmtTime(plan.seconds) + (t.reading ? ' of reading' : ' spoken at ' + plan.wpm + ' words per minute') + '). Stay within 10% of this.');
     add('Include these elements', (brief.options || []).join(', '));
     add('Additional instructions', brief.extra);
+    const scene = sceneBlock(brief);
+    if (scene) lines.push('', scene);
     if (brief.source && mode !== 'create') lines.push('', '<source>', brief.source, '</source>');
     return { system, user: lines.join('\n'), plan };
   }
@@ -459,7 +495,8 @@
     if (brief && brief.title) bits.push('Title: ' + brief.title);
     if (brief && brief.tones && brief.tones.length) bits.push('Tone: ' + brief.tones.join(', '));
     if (brief && brief.audience) bits.push('Audience: ' + brief.audience);
-    return bits.join(' | ');
+    const scene = sceneBlock(brief);
+    return bits.join(' | ') + (scene ? '\n\n' + scene : '');
   }
 
   function buildAssistPrompt(instruction, passage, brief, wholeScript) {
@@ -600,8 +637,9 @@
 
   const ScriptKit = {
     soundVariation, sanitizeRecipe, recipeDuration, parseSoundRecipe, soundRecipePrompt, accelFromEvent,
+    spokenWords, timeLeft, clampWpm, WPM_MIN, WPM_MAX, SCENE_LOCATIONS,
     SCRIPT_TYPES, TONES, MODES, UNITS, BUILTIN_SOUNDS, ASSIST_ACTIONS, TOOL_ACTIONS, RELAY_STAGES,
-    typeOf, lengthPlan, adviseLength, fmtTime, parseCues, matchSound, analyzeScript, readingLevel, countWords,
+    typeOf, lengthPlan, adviseLength, fmtTime, parseCues, matchSound, soundsFor, analyzeScript, readingLevel, countWords,
     buildPrompt, buildAssistPrompt, buildToolPrompt, synthesisPrompt, judgePrompt, parseWinner,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = ScriptKit;

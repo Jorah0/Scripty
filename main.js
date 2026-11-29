@@ -1,11 +1,13 @@
 'use strict';
-const { app, BrowserWindow, ipcMain, dialog, safeStorage, shell, nativeTheme, Menu, globalShortcut } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, safeStorage, shell, nativeTheme, Menu, globalShortcut, powerSaveBlocker } = require('electron');
 const K = require('./src/core/scriptkit.js');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const crypto = require('crypto');
 const P = require('./src/core/providers.js');
+const C = require('./src/core/clips.js');
+const W = require('./src/core/wav.js');
 const ML = require('./src/core/modellab.js');
 const { execFile } = require('child_process');
 const { createRemote } = require('./src/core/remote.js');
@@ -33,6 +35,7 @@ function writeJSON(p, v) {
 
 const DEFAULT_SETTINGS = {
   theme: 'dark', accent: 'violet', editorFont: 'sans', editorSize: 16, temperature: 0.8, maxTokens: 8192,
+  topP: null, topK: null, minP: null, frequencyPenalty: null, presencePenalty: null, repeatPenalty: null, seed: null, stop: '', effort: '', numCtx: null, keepAlive: null,
   sfxVolume: 0.8, defaultType: 'youtube', readRate: 1, readSfx: true, minimizeOnClose: true, openAtLogin: false,
 };
 // Start with Windows. The portable build runs from a temp copy, so register the real exe it was launched from.
@@ -70,7 +73,7 @@ function publicProviders() {
   for (const [id, p] of Object.entries(P.PROVIDERS)) {
     const saved = config.providers[id] || {};
     const keyStatus = config.keys[id] ? 'saved' : envKey(id) ? 'env' : 'none';
-    out[id] = { id, label: p.label, vendor: p.vendor, kind: p.kind, color: p.color, local: !!p.local, needsKey: p.needsKey, keyUrl: p.keyUrl,
+    out[id] = { id, label: p.label, vendor: p.vendor, kind: p.kind, color: p.color, params: P.PARAMS[id], local: !!p.local, needsKey: p.needsKey, keyUrl: p.keyUrl,
       defaultBaseUrl: p.baseUrl, baseUrl: saved.baseUrl || '', model: saved.model || p.defaultModel, models: saved.models || p.models,
       enabled: saved.enabled != null ? saved.enabled : false, keyStatus,
       ready: !p.needsKey || keyStatus !== 'none' };
@@ -95,27 +98,43 @@ function friendlyError(id, err, status, bodyText) {
 }
 
 async function streamAI(sender, req) {
-  const { reqId, provider, model, baseUrl, system, messages, temperature, maxTokens } = req;
+  const { reqId, provider, model, baseUrl, system, messages, params } = req;
   const p = P.PROVIDERS[provider];
   if (!p) throw new Error('Unknown provider ' + provider);
   const cfg = providerCfg(provider, { ...(model ? { model } : {}), ...(baseUrl && urlOverridable(provider) ? { baseUrl } : {}) });
   if (p.needsKey && !cfg.apiKey) throw new Error(p.label + ' has no API key yet. Add one on the Providers page.');
-  const r = P.buildRequest(provider, cfg, messages, { system, temperature, maxTokens });
+  const r = P.buildRequest(provider, cfg, messages, { ...params, system });
   const ctrl = new AbortController();
   running.set(reqId, ctrl);
   let full = '';
+  const dropped = [];
+  const done = stop => {
+    if (!full.trim() && stop === 'length') throw new Error(p.label + ': the model used its whole output budget before writing anything. Raise "Max output length" or lower "Reasoning effort" in Settings.');
+    if (!full.trim() && stop === 'refusal') throw new Error(p.label + ' declined this request.');
+    return { text: full, stop, dropped };
+  };
   try {
     let res;
-    try { res = await fetch(r.url, { method: 'POST', headers: r.headers, body: JSON.stringify(r.body), signal: ctrl.signal }); }
-    catch (e) { if (ctrl.signal.aborted) return { text: full, cancelled: true }; throw new Error(friendlyError(provider, e)); }
-    if (!res.ok) throw new Error(friendlyError(provider, null, res.status, await res.text()));
+    for (;;) {
+      let errText;
+      try {
+        res = await fetch(r.url, { method: 'POST', headers: r.headers, body: JSON.stringify(r.body), signal: ctrl.signal });
+        if (res.ok) break;
+        errText = await res.text();
+      } catch (e) { if (ctrl.signal.aborted) return { text: full, cancelled: true }; throw new Error(friendlyError(provider, e)); }
+      // Each pass removes at least one optional setting this model refused, so the loop ends.
+      const bad = P.dropRejected(r.body, res.status, errText);
+      if (!bad.length) throw new Error(friendlyError(provider, null, res.status, errText));
+      dropped.push(...bad);
+    }
     const send = (text) => { full += text; if (!sender.isDestroyed()) sender.send('ai:event', { reqId, type: 'chunk', text }); };
     if ((res.headers.get('content-type') || '').includes('application/json')) {
       const j = await res.json(); // server ignored stream:true
-      send(p.kind === 'anthropic' ? ((j.content || []).map(c => c.text || '').join('')) : ((j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || ''));
-      return { text: full };
+      const reply = P.parseReply(r.stream, j);
+      send(reply.text);
+      return done(reply.stop);
     }
-    const parse = P.createStreamParser(p.kind);
+    const parse = P.createStreamParser(r.stream);
     const dec = new TextDecoder();
     try {
       for await (const chunk of res.body) {
@@ -126,7 +145,7 @@ async function streamAI(sender, req) {
       if (ctrl.signal.aborted) return { text: full, cancelled: true };
       throw new Error(friendlyError(provider, e));
     }
-    return { text: full };
+    return done(parse.stop);
   } finally { running.delete(reqId); }
 }
 
@@ -231,7 +250,7 @@ function exportKit(o) {
   o = o || {};
   const design = o.design ? Object.fromEntries([...ML.ARCH_FIELDS.map(k => [k, Number(o.design[k])]), ['tied', !!o.design.tied]]) : null;
   const opts = { mode: o.route === 'lora' ? 'lora' : 'scratch', design, base: str(o.base, 120), name: o.name, tokenizer: o.tokenizer === 'new' ? 'new' : str(o.tokenizer, 120),
-    lora: { rank: o.loraRank }, epochs: o.epochs, context: o.context };
+    lora: { rank: o.loraRank }, epochs: o.epochs, context: o.context, ai: P.cleanAI(config.settings) };
   if (opts.tokenizer !== 'new' && !/^[\w.-]+\/[\w.-]+$/.test(opts.tokenizer)) opts.tokenizer = 'new';
   const kit = ML.trainingKit(opts);
   const examples = readExamples();
@@ -251,7 +270,7 @@ function exportKit(o) {
 }
 
 // ---------- sound hotkeys: work system-wide (e.g. while OBS or a game has focus) when "global" is on ----------
-const HOTKEY_ACTIONS = ['next', 'replay', 'stop'];
+const HOTKEY_ACTIONS = ['next', 'source', 'replay', 'stop'];
 function applyHotkeys(hk) {
   globalShortcut.unregisterAll();
   const failed = [];
@@ -266,7 +285,13 @@ function applyHotkeys(hk) {
 }
 
 // ---------- window ----------
-let win, quitting = false;
+let win, quitting = false, awake = null;
+/** Reading aloud means minutes without input, often with a recorder covering the window: keep the screen on and the timers exact. */
+function setAwake(on, wc) {
+  if (wc) wc.setBackgroundThrottling(!on);
+  if (on && awake == null) awake = powerSaveBlocker.start('prevent-display-sleep');
+  if (!on && awake != null) { powerSaveBlocker.stop(awake); awake = null; }
+}
 const THEME_BAR = { dark: { color: '#0b0d12', symbolColor: '#c7cede' }, light: { color: '#f6f7fb', symbolColor: '#3b4252' } };
 function barFor(theme) { const t = theme === 'system' ? (nativeTheme.shouldUseDarkColors ? 'dark' : 'light') : theme; return { ...(THEME_BAR[t] || THEME_BAR.dark), height: 46 }; }
 
@@ -294,6 +319,8 @@ function createWindow() {
   });
   win.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:\/\//.test(url)) shell.openExternal(url); return { action: 'deny' }; });
   win.webContents.on('will-navigate', (e) => e.preventDefault());
+  for (const ev of ['render-process-gone', 'did-start-loading']) win.webContents.on(ev, () => setAwake(false)); // a reload or crash cannot say it stopped
+  win.on('closed', () => setAwake(false));
   win.webContents.on('context-menu', (e, params) => {
     const items = [];
     for (const s of params.dictionarySuggestions || []) items.push({ label: s, click: () => win.webContents.replaceMisspelling(s) });
@@ -319,12 +346,13 @@ function runSmoke() {
     // The window must be visible without relying on 'ready-to-show', and a second launch must bring a hidden one back.
     if (!win.isVisible()) errors.push('window: not visible after load');
     win.hide();
+    try { const r = await win.webContents.executeJavaScript('window.__scripty.readerHidden()'); if (r !== true) errors.push('reader while hidden: ' + r); } catch (e) { errors.push('reader while hidden: ' + e.message); }
     app.emit('second-instance', {}, [], process.cwd());
     if (!win.isVisible()) errors.push('window: second launch did not bring the hidden window back');
     if (SHOT_DIR) fs.mkdirSync(SHOT_DIR, { recursive: true });
     await smokeRemote(errors);
     if (SHOT_DIR) {
-      for (const view of ['studio', 'perform', 'writers', 'providers', 'sounds', 'projects', 'settings', 'remote', 'lab', 'lab-design', 'models', 'light']) {
+      for (const view of ['studio', 'scene', 'reader', 'perform', 'writers', 'providers', 'sounds', 'projects', 'settings', 'remote', 'lab', 'lab-design', 'models', 'light']) {
         try { await win.webContents.executeJavaScript('window.__scripty.show(' + JSON.stringify(view) + ')'); } catch (e) { errors.push('show ' + view + ': ' + e.message); }
         await new Promise(r => setTimeout(r, 500));
         fs.writeFileSync(path.join(SHOT_DIR, view + '.png'), (await win.webContents.capturePage()).toPNG());
@@ -493,20 +521,62 @@ function registerIPC() {
   });
   handle('file:reveal', (e, p) => { if (typeof p === 'string' && fs.existsSync(p)) shell.showItemInFolder(p); });
 
-  const sfxLib = () => readJSON(SFX_INDEX(), []).map(s => (s.file ? { ...s, path: path.join(SFX_DIR(), s.file) } : s));
+  // library.json can be edited by hand: a file name is only ever a plain name inside the sound folder.
+  const isSfxFile = f => typeof f === 'string' && /^[\w-]+\.[a-z0-9]{2,5}$/i.test(f);
+  const sfxPath = (f, sub) => { if (!isSfxFile(f)) throw new Error('Bad sound file name.'); return path.join(SFX_DIR(), sub || '', f); };
+  const sfxLib = () => readJSON(SFX_INDEX(), []).map(s => (isSfxFile(s.file) ? { ...s, path: sfxPath(s.file) } : s));
   handle('sfx:list', () => sfxLib());
-  handle('sfx:import', async () => {
-    const r = await dialog.showOpenDialog(win, { title: 'Add sounds to your library', properties: ['openFile', 'multiSelections'],
-      filters: [{ name: 'Audio', extensions: ['mp3', 'wav', 'ogg', 'm4a', 'flac', 'webm', 'aac'] }] });
-    if (r.canceled) return sfxLib();
+  // Every stored sound is a WAV the renderer made (it has the decoders); W.check refuses anything else before it touches the disk.
+  const writeWav = (id, wav, limit) => {
+    W.check(wav);
+    if (limit && wav.length > limit) throw new Error('This sound is too large.');
+    if (!SAFE_ID.test(id)) throw new Error('Bad sound id.');
     fs.mkdirSync(SFX_DIR(), { recursive: true });
-    const lib = readJSON(SFX_INDEX(), []);
-    for (const f of r.filePaths) {
-      const id = crypto.randomUUID();
-      const file = id + path.extname(f).toLowerCase();
-      fs.copyFileSync(f, path.join(SFX_DIR(), file));
-      const name = path.basename(f, path.extname(f)).replace(/[_\-]+/g, ' ').trim();
-      lib.push({ id, name, file, volume: 1, keywords: name.toLowerCase().split(/[^a-z0-9]+/).filter(w => w.length > 2) });
+    const to = path.join(SFX_DIR(), id + '.wav');
+    fs.writeFileSync(to + '.tmp', wav);
+    return { file: id + '.wav', commit: () => fs.renameSync(to + '.tmp', to) };
+  };
+  const storeWav = (id, wav, limit) => { const w = writeWav(id, wav, limit); w.commit(); return w.file; };
+  const picked = new Map(); // token -> a path the user chose in the dialog: the renderer cannot ask for any other file
+  handle('sfx:pick', async () => {
+    const r = await dialog.showOpenDialog(win, { title: 'Add sounds to your library', properties: ['openFile', 'multiSelections'],
+      filters: [{ name: 'Audio', extensions: ['mp3', 'wav', 'ogg', 'opus', 'm4a', 'flac', 'webm', 'aac'] }] });
+    while (picked.size > 500) picked.delete(picked.keys().next().value);
+    return (r.canceled ? [] : r.filePaths).map(f => { const token = crypto.randomUUID(); picked.set(token, f); return { token, name: path.basename(f), size: fs.statSync(f).size }; });
+  });
+  handle('sfx:read', async (e, ref) => {
+    const s = !picked.has(ref) && readJSON(SFX_INDEX(), []).find(x => x.id === ref && x.file);
+    if (!picked.has(ref) && !s) throw new Error('Unknown sound.');
+    const kept = s && isSfxFile(s.original) && sfxPath(s.original, 'originals'); // remake a sound from what the user gave us, not from an earlier copy
+    const f = kept && fs.existsSync(kept) ? kept : s ? sfxPath(s.file) : picked.get(ref);
+    if (fs.statSync(f).size > 400 * 1024 * 1024) throw new Error('larger than 400 MB');
+    return fs.promises.readFile(f);
+  });
+  handle('sfx:save', (e, token, wav) => {
+    const from = picked.get(token);
+    if (!from) throw new Error('Unknown sound.');
+    const id = crypto.randomUUID(), file = storeWav(id, wav), lib = readJSON(SFX_INDEX(), []);
+    const name = path.basename(from, path.extname(from)).replace(/[_\-]+/g, ' ').trim();
+    lib.push({ id, name, file, opt: 2, volume: 1, keywords: name.toLowerCase().split(/[^a-z0-9]+/).filter(w => w.length > 2) });
+    writeJSON(SFX_INDEX(), lib);
+    picked.delete(token);
+    return sfxLib();
+  });
+  /** A file from an older version becomes a WAV; the original moves to sfx/originals. No WAV means it cannot be converted: remember that, so it is tried once. */
+  handle('sfx:replace', (e, id, wav) => {
+    const lib = readJSON(SFX_INDEX(), []), s = lib.find(x => x.id === id && x.file && x.opt !== 2 && x.opt !== -1);
+    if (!s) return sfxLib();
+    if (!wav) s.opt = -1;
+    else {
+      const from = sfxPath(s.file), next = writeWav(s.id, wav), has = isSfxFile(s.original) && fs.existsSync(sfxPath(s.original, 'originals'));
+      if (!has) {
+        s.original = fs.existsSync(sfxPath(s.file, 'originals')) ? crypto.randomUUID() + path.extname(s.file) : s.file;
+        writeJSON(SFX_INDEX(), lib); // first note where it will go: if the power fails in between, it is still found
+        fs.mkdirSync(path.join(SFX_DIR(), 'originals'), { recursive: true });
+        fs.renameSync(from, sfxPath(s.original, 'originals'));
+      }
+      next.commit();
+      Object.assign(s, { file: next.file, opt: 2 });
     }
     writeJSON(SFX_INDEX(), lib);
     return sfxLib();
@@ -517,6 +587,29 @@ function registerIPC() {
     lib.push({ id: crypto.randomUUID(), name: r.name, volume: 1, keywords: r.keywords, recipe: r, ai: true, prompt: String(prompt || '').slice(0, 300) });
     writeJSON(SFX_INDEX(), lib);
     return sfxLib();
+  });
+  // Online clips. The renderer names clips by id, and only ids from our own search results exist: it can never supply an address.
+  const found = new Map();
+  const clipOf = id => { const c = found.get(String(id)); if (!c) throw new Error('Search for this clip again.'); return c; };
+  handle('clips:search', async (e, label, kind, o) => {
+    const list = await C.search(str(label, 200), kind === 'music' ? 'music' : 'sfx', { noCredit: !!(o && o.noCredit) }, fetch);
+    for (const c of list) found.set(c.id, c);
+    while (found.size > 1000) found.delete(found.keys().next().value);
+    return list.map(({ url, ...c }) => c);
+  });
+  handle('clips:get', (e, id) => C.download(clipOf(id).url, fetch)); // kept in memory only; nothing is stored until it is a WAV
+  handle('clips:add', (e, id, wav, label) => {
+    const c = clipOf(id), lib = readJSON(SFX_INDEX(), []);
+    let s = lib.find(x => x.source && x.source.id === c.id);
+    if (!s) {
+      s = { id: crypto.randomUUID(), name: c.title.replace(/\.(wav|mp3|aiff?|flac|ogg|m4a)$/i, ''), opt: 2, volume: 1,
+        keywords: [str(label, 80).toLowerCase().trim()].filter(Boolean), // the whole phrase: "door knock" must not capture every cue with "door" in it
+        source: { id: c.id, title: c.title, creator: c.creator, license: c.license, licenseName: c.licenseName, licenseUrl: c.licenseUrl, page: c.page, credit: c.credit } };
+      s.file = storeWav(s.id, wav, 55 * 1024 * 1024); // three minutes of stereo
+      lib.push(s);
+      writeJSON(SFX_INDEX(), lib);
+    }
+    return { id: s.id, lib: sfxLib() };
   });
   handle('hotkeys:set', (e, hk) => applyHotkeys(hk));
   handle('sfx:update', (e, entry) => {
@@ -532,7 +625,8 @@ function registerIPC() {
   handle('sfx:remove', (e, id) => {
     const lib = readJSON(SFX_INDEX(), []);
     const s = lib.find(x => x.id === id);
-    if (s && s.file) fs.rmSync(path.join(SFX_DIR(), s.file), { force: true });
+    if (s && isSfxFile(s.file)) fs.rmSync(sfxPath(s.file), { force: true });
+    if (s && isSfxFile(s.original)) fs.rmSync(sfxPath(s.original, 'originals'), { force: true });
     writeJSON(SFX_INDEX(), lib.filter(x => x.id !== id));
     return sfxLib();
   });
@@ -542,6 +636,7 @@ function registerIPC() {
     nativeTheme.themeSource = theme;
     if (win && win.setTitleBarOverlay) win.setTitleBarOverlay(barFor(theme));
   });
+  handle('win:reading', (e, on) => setAwake(!!on, e.sender));
   handle('data:open', () => shell.openPath(app.getPath('userData')));
 
   // ---------- Model Lab ----------

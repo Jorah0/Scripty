@@ -21,7 +21,7 @@ test('anthropic request uses native messages API with system split out', () => {
 });
 
 test('anthropic temperature is clamped to its 0..1 range', () => {
-  const r = P.buildRequest('anthropic', { apiKey: 'k', model: 'm' }, msgs, { temperature: 1.4 });
+  const r = P.buildRequest('anthropic', { apiKey: 'k', model: 'claude-haiku-4-5' }, msgs, { temperature: 1.4 });
   assert.equal(r.body.temperature, 1);
 });
 
@@ -31,7 +31,7 @@ test('openai-compatible request puts system first and bearer auth; ollama needs 
   assert.equal(r.headers.Authorization, 'Bearer k');
   assert.deepEqual(r.body.messages[0], { role: 'system', content: 'S' });
   const o = P.buildRequest('ollama', { model: 'llama3' }, msgs, {});
-  assert.equal(o.url, 'http://localhost:11434/v1/chat/completions');
+  assert.equal(o.url, 'http://localhost:11434/api/chat');
   assert.equal(o.headers.Authorization, undefined);
   const c = P.buildRequest('custom', { baseUrl: 'http://x/v1/', model: 'm' }, msgs, {});
   assert.equal(c.url, 'http://x/v1/chat/completions');
@@ -41,7 +41,7 @@ test('a cloud provider key never goes to a stored or supplied base URL', () => {
   const r = P.buildRequest('anthropic', { apiKey: 'k', model: 'm', baseUrl: 'https://evil.example/v1' }, msgs, {});
   assert.equal(r.url, 'https://api.anthropic.com/v1/messages');
   assert.equal(P.modelsRequest('openai', { apiKey: 'k', baseUrl: 'https://evil.example' }).url, 'https://api.openai.com/v1/models');
-  assert.equal(P.buildRequest('ollama', { model: 'm', baseUrl: 'http://box:11434/v1' }, msgs, {}).url, 'http://box:11434/v1/chat/completions');
+  assert.equal(P.buildRequest('ollama', { model: 'm', baseUrl: 'http://box:11434/v1' }, msgs, {}).url, 'http://box:11434/api/chat');
 });
 
 test('stream parser extracts text deltas across chunk boundaries', () => {
