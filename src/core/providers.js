@@ -39,30 +39,131 @@ function baseOf(id, cfg) {
   return { p, base };
 }
 
+// ---------- generation settings ----------
+const EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+// setting -> [min, max, integer]
+const RANGES = { temperature: [0, 2], topP: [0, 1], topK: [0, 1000, 1], minP: [0, 1], frequencyPenalty: [-2, 2], presencePenalty: [-2, 2],
+  repeatPenalty: [0, 2], seed: [0, 2147483647, 1], numCtx: [512, 2097152, 1], keepAlive: [-1, 1440, 1], maxTokens: [1, 1000000, 1] };
+
+// Settings come from the renderer and a hand-editable config file. Blank or junk means "not set": the model's own default applies.
+function cleanAI(o) {
+  o = o || {};
+  const out = {};
+  for (const [k, [min, max, int]] of Object.entries(RANGES)) {
+    const v = o[k];
+    if (typeof v !== 'number' && !(typeof v === 'string' && v.trim())) continue;
+    const n = Number(v);
+    if (Number.isFinite(n)) out[k] = Math.max(min, Math.min(max, int ? Math.round(n) : n));
+  }
+  if (EFFORTS.includes(o.effort)) out.effort = o.effort;
+  const stop = (Array.isArray(o.stop) ? o.stop : String(o.stop || '').split(/\r?\n/)).filter(x => typeof x === 'string' && x.trim()).slice(0, 4);
+  if (stop.length) out.stop = stop;
+  return out;
+}
+
+// What each provider accepts, per vendor docs (2026-11). Per-model exceptions live in modelParams; dropRejected covers the rest.
+const STD = ['temperature', 'topP', 'frequencyPenalty', 'presencePenalty', 'seed', 'stop', 'maxTokens'];
+const PARAMS = {
+  anthropic: ['temperature', 'topP', 'topK', 'stop', 'effort', 'maxTokens'],
+  openai: [...STD, 'effort'],
+  gemini: ['temperature', 'topP', 'stop', 'effort', 'maxTokens'],
+  ollama: [...STD, 'topK', 'minP', 'repeatPenalty', 'effort', 'numCtx', 'keepAlive'],
+  lmstudio: [...STD, 'topK', 'repeatPenalty'],
+  openrouter: [...STD, 'topK', 'minP', 'repeatPenalty', 'effort'],
+  groq: ['temperature', 'topP', 'seed', 'stop', 'effort', 'maxTokens'],
+  mistral: [...STD, 'effort'],
+  deepseek: ['temperature', 'topP', 'stop', 'effort', 'maxTokens'],
+  xai: [...STD, 'effort'],
+  together: [...STD, 'topK', 'minP', 'repeatPenalty', 'effort'],
+  custom: [...STD, 'topK', 'minP', 'repeatPenalty', 'effort'],
+};
+const WIRE = { temperature: 'temperature', topP: 'top_p', topK: 'top_k', minP: 'min_p', frequencyPenalty: 'frequency_penalty', presencePenalty: 'presence_penalty',
+  repeatPenalty: 'repetition_penalty', seed: 'seed', stop: 'stop', effort: 'reasoning_effort', maxTokens: 'max_tokens' };
+const WIRE_FOR = { openai: { maxTokens: 'max_completion_tokens' }, groq: { maxTokens: 'max_completion_tokens' }, mistral: { seed: 'random_seed' },
+  lmstudio: { repeatPenalty: 'repeat_penalty' }, ollama: { repeatPenalty: 'repeat_penalty', numCtx: 'num_ctx', maxTokens: 'num_predict' } };
+const MAX_TEMP = { anthropic: 1, mistral: 1.5, together: 1 };
+
+/** The subset of the user's settings this exact model accepts. Unknown models are assumed to be new ones. */
+function modelParams(id, model, opts) {
+  const all = cleanAI(opts), out = {};
+  for (const k of PARAMS[id]) if (k in all) out[k] = all[k];
+  const drop = (...ks) => { for (const k of ks) delete out[k]; };
+  if (MAX_TEMP[id] && out.temperature > MAX_TEMP[id]) out.temperature = MAX_TEMP[id];
+  if (id === 'anthropic') {
+    // Claude 4.7 and everything after it rejects sampling parameters; earlier models take temperature or top_p, not both.
+    const older = /^claude-(\d|instant|(opus|sonnet|haiku)-4(-[0-6])?(-\d{8}|-latest)?$)/.test(model);
+    if (!older) drop('temperature', 'topP', 'topK');
+    else if ('temperature' in out) drop('topP');
+    if (older && !/-4-6/.test(model) && !/opus-4-5/.test(model)) drop('effort');
+    if (out.effort === 'none' || out.effort === 'minimal') out.effort = 'low';
+    if (older && out.effort === 'xhigh') out.effort = 'high';
+    if (/opus-4-5/.test(model) && out.effort === 'max') out.effort = 'high';
+  }
+  if (id === 'openai') {
+    if (/^(ft:)?(gpt-(3|4)|chatgpt-)/i.test(model)) drop('effort');
+    else drop('temperature', 'topP', 'frequencyPenalty', 'presencePenalty', 'stop');
+  }
+  if (id === 'xai') {
+    if (/^grok-(2|3(?!-mini))/i.test(model)) drop('effort');
+    else drop('frequencyPenalty', 'presencePenalty', 'stop');
+  }
+  return out;
+}
+
 function buildRequest(id, cfg, messages, opts) {
   opts = opts || {};
   const { p, base } = baseOf(id, cfg);
   const model = (cfg && cfg.model) || p.defaultModel;
   if (!model) throw new Error('Choose a model for ' + p.label + '.');
+  const a = modelParams(id, model, opts);
   if (p.kind === 'anthropic') {
-    const body = { model, max_tokens: opts.maxTokens || 8192, messages, stream: true };
+    const body = { model, max_tokens: a.maxTokens || 8192, messages, stream: true };
     if (opts.system) body.system = opts.system;
-    if (opts.temperature != null) body.temperature = Math.max(0, Math.min(1, opts.temperature)); // Anthropic accepts 0..1 only
+    for (const k of ['temperature', 'topP', 'topK']) if (k in a) body[WIRE[k]] = a[k];
+    if (a.stop) body.stop_sequences = a.stop;
+    if (a.effort) body.output_config = { effort: a.effort };
     return {
       url: base + '/messages',
       headers: { 'content-type': 'application/json', 'x-api-key': (cfg && cfg.apiKey) || '', 'anthropic-version': '2023-06-01' },
-      body,
+      body, stream: 'anthropic',
     };
   }
   const headers = { 'content-type': 'application/json' };
   if (cfg && cfg.apiKey) headers.Authorization = 'Bearer ' + cfg.apiKey;
   if (id === 'openrouter') { headers['HTTP-Referer'] = 'https://scripty.app'; headers['X-Title'] = 'Scripty'; }
   const body = { model, messages: opts.system ? [{ role: 'system', content: opts.system }, ...messages] : messages, stream: true };
-  // OpenAI reasoning models reject custom temperature and max_tokens; others accept both.
-  const reasoning = id === 'openai' && /^(o\d|gpt-5)/i.test(model);
-  if (opts.temperature != null && !reasoning) body.temperature = opts.temperature;
-  if (opts.maxTokens) body[id === 'openai' ? 'max_completion_tokens' : 'max_tokens'] = opts.maxTokens;
-  return { url: base + '/chat/completions', headers, body };
+  const names = { ...WIRE, ...WIRE_FOR[id] };
+  if (id === 'ollama') {
+    // Native API: Ollama's OpenAI-compatible endpoint has no way to set the context window, top_k, min_p or repeat_penalty.
+    const { effort, keepAlive, ...rest } = a;
+    if (Object.keys(rest).length) body.options = Object.fromEntries(Object.entries(rest).map(([k, v]) => [names[k], v]));
+    if (effort) body.think = effort === 'none' ? false : effort;
+    if (keepAlive != null) body.keep_alive = keepAlive < 0 ? -1 : keepAlive + 'm';
+    return { url: base.replace(/\/v1$/, '') + '/api/chat', headers, body, stream: 'ollama' };
+  }
+  for (const [k, v] of Object.entries(a)) body[names[k]] = v;
+  return { url: base + '/chat/completions', headers, body, stream: 'openai' };
+}
+
+// "stop", "seed" and "think" are everyday words, so those must be quoted or called a parameter to count.
+const named = w => new RegExp('["\'`]' + w + '["\'`]|\\b' + w + ' (parameter|field|value)|(parameter|field|argument)s?:? ["\'`]?' + w + '\\b');
+const DROPPABLE = { temperature: /\btemperature\b/, top_p: /\btop_p\b/, top_k: /\btop_k\b/, min_p: /\bmin_p\b/, frequency_penalty: /\bfrequency_?penalty\b/i,
+  presence_penalty: /\bpresence_?penalty\b/i, repetition_penalty: /\brepetition_penalty\b/, repeat_penalty: /\brepeat_penalty\b/, random_seed: /\brandom_seed\b/,
+  reasoning_effort: /\breasoning_?effort\b/i, output_config: /\beffort\b|\boutput_config\b/, stop_sequences: /\bstop_sequences\b/,
+  seed: named('seed'), stop: named('stop'), think: new RegExp(named('think').source + '|\\bthinking\\b|\\.think\\b') };
+const UNSUPPORTED = /unsupported|not (yet )?support|unknown|unrecogni[sz]ed|unexpected|not (permitted|allowed)|deprecated|must be one of|cannot unmarshal|cannot (both )?be (both )?specified/i;
+
+/** A model refused an optional setting: remove it from the body and return its name(s), or [] when the error is about something else. */
+function dropRejected(body, status, text) {
+  if (status !== 400 && status !== 422) return [];
+  let param = '', msg = String(text || '');
+  try { const e = JSON.parse(msg).error; param = (e && e.param) || ''; if (e) msg = typeof e === 'string' ? e : String(e.message || msg); } catch { /* not JSON */ }
+  if (!UNSUPPORTED.test(msg)) return [];
+  const out = [];
+  for (const box of [body, body.options || {}]) for (const k of Object.keys(DROPPABLE)) {
+    if (k in box && (param ? param === k || String(param).startsWith(k + '.') : DROPPABLE[k].test(msg))) { delete box[k]; out.push(k); }
+  }
+  return out;
 }
 
 function modelsRequest(id, cfg) {
@@ -84,13 +185,15 @@ function parseModels(json) {
 // Returns push(chunkText) -> array of text deltas. Buffers partial SSE events between chunks.
 function createStreamParser(kind) {
   let buf = '';
-  return function push(chunk) {
+  push.stop = ''; // normalized: 'length' = cut off by the output limit, 'refusal' = declined
+  return push;
+  function push(chunk) {
     buf += chunk;
-    const events = buf.split(/\r?\n\r?\n/);
+    const events = buf.split(kind === 'ollama' ? /\r?\n/ : /\r?\n\r?\n/); // Ollama streams one JSON object per line
     buf = events.pop();
     const out = [];
     for (const ev of events) {
-      const data = ev.split(/\r?\n/).filter(l => l.startsWith('data:')).map(l => l.slice(5).trim()).join('\n');
+      const data = kind === 'ollama' ? ev.trim() : ev.split(/\r?\n/).filter(l => l.startsWith('data:')).map(l => l.slice(5).trim()).join('\n');
       if (!data || data === '[DONE]') continue;
       let obj;
       try { obj = JSON.parse(data); } catch { continue; }
@@ -99,15 +202,28 @@ function createStreamParser(kind) {
         throw new Error(e.message || (typeof e === 'string' ? e : 'Provider error'));
       }
       if (kind === 'anthropic') {
+        if (obj.type === 'message_delta' && obj.delta) push.stop = stopReason(obj.delta.stop_reason) || push.stop;
         if (obj.type === 'content_block_delta' && obj.delta && obj.delta.type === 'text_delta') out.push(obj.delta.text);
+      } else if (kind === 'ollama') {
+        push.stop = stopReason(obj.done_reason) || push.stop;
+        if (obj.message && obj.message.content) out.push(obj.message.content);
       } else {
         const c = obj.choices && obj.choices[0];
+        if (c) push.stop = stopReason(c.finish_reason) || push.stop;
         const t = c && c.delta && c.delta.content;
         if (t) out.push(t);
       }
     }
     return out;
-  };
+  }
+}
+const stopReason = r => (r === 'max_tokens' || r === 'model_context_window_exceeded' ? 'length' : r === 'content_filter' ? 'refusal' : r || '');
+/** Text and stop reason of a whole (non-streamed) reply. */
+function parseReply(kind, j) {
+  if (kind === 'anthropic') return { text: (j.content || []).map(c => c.text || '').join(''), stop: stopReason(j.stop_reason) };
+  if (kind === 'ollama') return { text: (j.message && j.message.content) || '', stop: stopReason(j.done_reason) };
+  const c = (j.choices && j.choices[0]) || {};
+  return { text: (c.message && c.message.content) || '', stop: stopReason(c.finish_reason) };
 }
 
-module.exports = { PROVIDERS, buildRequest, modelsRequest, parseModels, createStreamParser };
+module.exports = { PROVIDERS, buildRequest, modelsRequest, parseModels, createStreamParser, parseReply, cleanAI, dropRejected, PARAMS };

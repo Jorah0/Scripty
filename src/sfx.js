@@ -12,18 +12,33 @@
     if (ctx.state === 'suspended') ctx.resume();
     return ctx;
   }
-  function newMaster() { master = out = ctx.createGain(); master.gain.value = volume; master.connect(ctx.destination); }
+  let limiter = null;
+  /** Straight through up to 85%, then a smooth bend that never exceeds full scale: overlapping sounds cannot crackle. */
+  function makeLimiter() {
+    const n = 16385, curve = new Float32Array(n), reach = 4, knee = 0.85, pre = ctx.createGain(), shape = ctx.createWaveShaper();
+    for (let i = 0; i < n; i++) { const x = (i / (n - 1) * 2 - 1) * reach, a = Math.abs(x); curve[i] = a <= knee ? x : Math.sign(x) * (knee + (1 - knee) * Math.tanh((a - knee) / (1 - knee))) * 0.999; }
+    pre.gain.value = 1 / reach; shape.curve = curve;
+    pre.connect(shape); shape.connect(ctx.destination);
+    return pre;
+  }
+  function newMaster() { limiter = limiter || makeLimiter(); master = out = ctx.createGain(); master.gain.value = volume; master.connect(limiter); }
 
   function noiseBuffer(kind) {
     if (noiseBufs[kind]) return noiseBufs[kind];
-    const len = ctx.sampleRate * 4, b = ctx.createBuffer(1, len, ctx.sampleRate), d = b.getChannelData(0);
-    let last = 0, b0 = 0, b1 = 0, b2 = 0;
-    for (let i = 0; i < len; i++) {
-      const w = Math.random() * 2 - 1;
-      if (kind === 'white') d[i] = w;
-      else if (kind === 'brown') { last = (last + 0.02 * w) / 1.02; d[i] = last * 3.5; }
-      else { b0 = 0.99765 * b0 + w * 0.099046; b1 = 0.963 * b1 + w * 0.2965164; b2 = 0.57 * b2 + w * 1.0526913; d[i] = (b0 + b1 + b2 + w * 0.1848) * 0.11; }
-    }
+    // Two half-related channels: natural width on speakers and headphones, still solid in mono.
+    const len = ctx.sampleRate * 4, b = ctx.createBuffer(2, len, ctx.sampleRate), l = b.getChannelData(0), r = b.getChannelData(1);
+    const source = () => {
+      let last = 0, b0 = 0, b1 = 0, b2 = 0;
+      return () => {
+        const w = Math.random() * 2 - 1;
+        if (kind === 'white') return w;
+        if (kind === 'brown') { last = (last + 0.02 * w) / 1.02; return last * 3.5; }
+        b0 = 0.99765 * b0 + w * 0.099046; b1 = 0.963 * b1 + w * 0.2965164; b2 = 0.57 * b2 + w * 1.0526913;
+        return (b0 + b1 + b2 + w * 0.1848) * 0.11;
+      };
+    };
+    const mid = source(), side = source();
+    for (let i = 0; i < len; i++) { const m = mid() * 0.866, s = side() * 0.5; l[i] = m + s; r[i] = m - s; }
     return (noiseBufs[kind] = b);
   }
 
@@ -64,7 +79,9 @@
     let node = osc;
     if (o.lp) { const f = ctx.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = o.lp; osc.connect(f); node = f; }
     const g = env(t, o.attack != null ? o.attack : 0.005, o.gain != null ? o.gain : 0.3, o.release != null ? o.release : dur, o.hold);
-    node.connect(g); g.connect(out);
+    node.connect(g);
+    if (dur <= 0.1) { const p = ctx.createStereoPanner(), w = ctx.createGain(); p.pan.value = R(-0.5, 0.5); w.gain.value = Math.SQRT2; g.connect(p); p.connect(w); w.connect(out); } // droplets, ticks and taps spread out a little
+    else g.connect(out);
     osc.start(t); osc.stop(endOf(t, o, dur));
   }
 
@@ -166,20 +183,23 @@
     return root.ScriptKit.recipeDuration(r);
   }
 
+  /** Cutting a sound off mid-wave clicks, so it fades over 20 ms first. */
+  function fadeOut(a) { const v = a.volume; let k = 4; const t = setInterval(() => { k--; a.volume = Math.max(0, v * k / 4); if (!k) { clearInterval(t); a.pause(); } }, 5); }
   function playFile(entry, maxSeconds, v) {
     return new Promise(resolve => {
-      const a = new Audio(fileUrl(entry.path));
+      const a = new Audio(entry.url || fileUrl(entry.path));
       a.volume = Math.min(1, volume * (entry.volume || 1) * v.gain);
       a.preservesPitch = false; a.playbackRate = v.pitch; // varispeed: pitch and length shift together, like a tape
       playingAudio.add(a);
       let timer = null;
       const done = () => { clearTimeout(timer); playingAudio.delete(a); resolve(); };
       a.onended = done; a.onerror = done; a.onpause = done;
-      if (maxSeconds) timer = setTimeout(() => { a.pause(); }, maxSeconds * 1000);
+      if (maxSeconds) timer = setTimeout(() => fadeOut(a), maxSeconds * 1000);
       a.play().catch(done);
     });
   }
 
+  const fadeMaster = (m, t) => m.gain.setTargetAtTime(0, t, 0.005);
   const Sound = {
     has: id => !!RECIPES[id],
     /** Play a built-in sound id or a library entry. Resolves when it finishes (capped at maxSeconds). */
@@ -187,7 +207,7 @@
     play(target, maxSeconds) {
       const id = typeof target === 'object' && target ? target.id : target;
       const v = lastVar[id] = root.ScriptKit.soundVariation(vary, lastVar[id]);
-      if (target && typeof target === 'object' && target.path) return playFile(target, maxSeconds, v);
+      if (target && typeof target === 'object' && (target.path || target.url)) return playFile(target, maxSeconds, v);
       const custom = target && typeof target === 'object' && target.recipe, recipe = RECIPES[id];
       if (!custom && !recipe) return Promise.resolve();
       ac();
@@ -211,12 +231,25 @@
     },
     setVolume(v) { volume = Math.max(0, Math.min(1, Number(v))); if (master) master.gain.value = volume; },
     stopAll() {
-      for (const a of playingAudio) a.pause();
+      for (const a of playingAudio) fadeOut(a);
       playingAudio.clear();
-      if (ctx && master) { master.disconnect(); newMaster(); } // orphan every scheduled node (and every variation bus) at once
+      if (ctx && master) { const old = master; fadeMaster(old, ctx.currentTime); setTimeout(() => old.disconnect(), 60); newMaster(); } // fade, then orphan every scheduled node (and every variation bus) at once
     },
     selfTest() { ac(); const v = volume; Sound.setVolume(0); for (const id of Object.keys(RECIPES)) RECIPES[id](ctx.currentTime + 0.01); Sound.stopAll(); Sound.setVolume(v); return Object.keys(RECIPES).length; },
     ids: () => Object.keys(RECIPES),
+    /** Render sounds through the real engine into a buffer instead of the speakers (for the self-check). stopAt: fade out then, as stopAll does. */
+    async renderTest(ids, gain, stopAt) {
+      const was = { ctx, master, limiter, out, volume };
+      let done;
+      try {
+        const o = ctx = new OfflineAudioContext(2, 48000 * 4, 48000);
+        limiter = null; volume = gain; newMaster();
+        for (const id of ids) RECIPES[id](0.01);
+        if (stopAt) { master.gain.setValueAtTime(gain, stopAt); fadeMaster(master, stopAt); }
+        done = o.startRendering();
+      } finally { ({ ctx, master, limiter, out, volume } = was); }
+      return done;
+    },
   };
   root.Sound = Sound;
 })(window);

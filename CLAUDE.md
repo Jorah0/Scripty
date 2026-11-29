@@ -1,0 +1,27 @@
+# Scripty
+
+Electron desktop app (plain JavaScript, no framework or bundler) plus an Android companion. Main process: `main.js`; window: `src/app.js`,
+`src/sfx.js`; pure modules shared by both and by tests: `src/core/`; phone page: `src/remote/`. Features are listed in README.md.
+
+## Project contract
+
+- **Verify:** `npm run verify` (= `python scripts/verify.py`): secret scan, JS syntax, unit tests, the app's own smoke check. `--full` adds the
+  Android app. Read the output; a skipped step is not a pass. GitHub runs the same command on every pull request (`.github/workflows/verify.yml`).
+- **Done** means: acceptance criteria met; a test that failed first; verify green on the current tree; `scripty-reviewer` run on the diff and its
+  critical / important findings fixed test-first; README updated when behaviour changed. Say what was not checked.
+- **What the user runs is `dist/*.exe`, not the source.** After a change, rebuild (`npm run dist`, app closed) and compare the packaged
+  `resources/app.asar` with the tree before saying it is in the app.
+- **Audio** is judged at the output: decode the stored file the way the player does and measure that.
+- **In a new clone:** run `git config core.hooksPath .githooks` once, so no commit can contain a key.
+- **Lessons:** `docs/engineering-lessons/` (Claude drafts as `proposed`; only the owner adopts).
+- **Evals:** `python scripts/eval.py validate` must be OK for every task. A real `run` spends usage: ask first. Only the owner saves a baseline.
+
+## Must never
+
+- Send an API key to anything but its vendor's own URL, or to the window, a log or a file in clear.
+- Send a generation parameter a model rejects, or drop one silently: `src/core/providers.js` decides, the user is told.
+- Download audio from any host but `cdn.freesound.org`, or store anything that is not a WAV `Wav.check` accepts.
+- Let the window name a path or an address: files by dialog token or library id, clips by id from our own search.
+- Put text from the AI, the network or a project file into HTML without `esc()`.
+- Lose user work: no delete without the user asking; a snapshot before every AI change; originals are kept.
+- Contact a paid API, publish, push or delete user data in tests.

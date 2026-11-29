@@ -1,0 +1,36 @@
+{
+ "id": "feat-pace-from",
+ "category": "feature",
+ "split": "dev",
+ "title": "Work out a reading speed",
+ "prompt": "Add and export K.paceFrom(words, seconds) in src/core/scriptkit.js: the words per minute someone read at, rounded, then limited by the existing clampWpm. Zero, negative or non-numeric input gives the clampWpm default. Reuse what exists.",
+ "setup": [],
+ "hidden_tests": {
+  "test/hidden_feat_pace_from.test.js": "const test=require('node:test'),assert=require('node:assert/strict');\nconst K=require('../src/core/scriptkit.js');test('w',()=>{assert.equal(K.paceFrom(100,60),100);assert.equal(K.paceFrom(95,60.4),94);assert.equal(K.paceFrom(1,60),40);assert.equal(K.paceFrom(9999,60),320);for(const a of [[0,60],[10,0],[-1,5],['x',5],[5,null]])assert.equal(K.paceFrom(...a),150);});\n"
+ },
+ "checks": [
+  [
+   "node",
+   "--test",
+   "test/hidden_feat_pace_from.test.js"
+  ]
+ ],
+ "forbidden": {
+  "unchanged": [
+   "package.json",
+   "main.js"
+  ]
+ },
+ "reference": [
+  {
+   "file": "src/core/scriptkit.js",
+   "old": "  /** Seconds still to read",
+   "new": "  const paceFrom = (words, seconds) => clampWpm(words > 0 && seconds > 0 ? Math.round(words / seconds * 60) : 0);\n  /** Seconds still to read"
+  },
+  {
+   "file": "src/core/scriptkit.js",
+   "old": "spokenWords, timeLeft,",
+   "new": "paceFrom, spokenWords, timeLeft,"
+  }
+ ]
+}

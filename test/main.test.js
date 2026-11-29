@@ -1,0 +1,162 @@
+/* The main process's sound handlers, run for real with Electron stubbed: what may be read, written, moved and kept. No network. */
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const Module = require('module');
+const path = require('path');
+const fs = require('fs');
+const os = require('os');
+const W = require('../src/core/wav.js');
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'scripty-main-')), data = path.join(root, 'data'), sfx = path.join(data, 'sfx');
+fs.mkdirSync(sfx, { recursive: true });
+const handlers = {}, noop = () => {}, events = {}, log = [];
+let ready, pick = [];
+const on = name => (ev, f) => { events[name + ':' + ev] = f; };
+const app = { setPath: noop, setName: noop, setAppUserModelId: noop, getPath: () => data, getVersion: () => '0', isPackaged: false, requestSingleInstanceLock: () => true, on: noop, quit: noop, exit: noop, whenReady: () => ({ then: f => { ready = f; } }) };
+class BrowserWindow { constructor() { this.webContents = { on: on('wc'), once: noop, setWindowOpenHandler: noop, send: noop }; } loadFile() {} on(ev, f) { on('win')(ev, f); } isDestroyed() { return false; } minimize() {} }
+let blockers = new Set(), nextBlocker = 0;
+const electron = { app, BrowserWindow, ipcMain: { handle: (c, f) => { handlers[c] = f; }, on: noop }, dialog: { showOpenDialog: async () => ({ canceled: !pick.length, filePaths: pick }) }, shell: {}, nativeTheme: {},
+  Menu: { setApplicationMenu: noop }, globalShortcut: { unregisterAll: noop }, safeStorage: { isEncryptionAvailable: () => false },
+  powerSaveBlocker: { start: () => { blockers.add(++nextBlocker); return nextBlocker; }, stop: id => blockers.delete(id) } };
+const load = Module._load, realExists = fs.existsSync, repo = path.join(__dirname, '..');
+let remoteOpts = null;
+Module._load = function (id, ...a) { return id === 'electron' ? electron : id === 'qrcode' ? {} : id === './src/core/remote.js' ? { ...load.call(this, id, ...a), createRemote: o => { remoteOpts = o; return require('../src/core/remote.js').createRemote(o); } } : load.call(this, id, ...a); };
+let answer = null;
+global.fetch = async (u, o) => answer(String(u), o);
+fs.existsSync = p => !String(p).endsWith('.apk') && realExists(p); // as in a clone without the Android build
+require('../main.js');
+ready();
+fs.existsSync = realExists;
+const e = { sender: { setBackgroundThrottling: v => log.push(v), isDestroyed: () => false, send: noop } };
+const call = async (ch, ...a) => handlers[ch](e, ...a);
+const lib = () => JSON.parse(fs.readFileSync(path.join(sfx, 'library.json'), 'utf8'));
+const setLib = l => fs.writeFileSync(path.join(sfx, 'library.json'), JSON.stringify(l));
+const wav = (n = 100) => W.encode([new Float32Array(n).fill(0.1)], W.RATE);
+test.after(() => { Module._load = load; fs.rmSync(root, { recursive: true, force: true }); });
+
+test('the stand-in phone app exists only for the self-check of a source checkout', () => {
+  const { apkFor } = require('../src/core/remote.js'), real = path.join(root, 'none', 'Scripty-Remote.apk'), dir = path.join(root, 'stub');
+  for (const [packaged, smoke] of [[true, true], [true, false], [false, false]]) assert.equal(apkFor({ packaged, smoke, real, dir }), real, 'packaged ' + packaged + ', self-check ' + smoke);
+  assert.ok(!fs.existsSync(dir), 'and nothing was written');
+  const fake = apkFor({ packaged: false, smoke: true, real, dir }), v = JSON.parse(fs.readFileSync(path.join(dir, 'version.json'), 'utf8'));
+  assert.ok(path.dirname(fake) === dir && v.sha256 === require('crypto').createHash('sha256').update(fs.readFileSync(fake)).digest('hex'));
+  assert.equal(apkFor({ packaged: false, smoke: true, real: fake, dir: real }), fake, 'a real one is always used');
+  fs.rmSync(dir, { recursive: true });
+  assert.equal(remoteOpts.apkPath, path.join(repo, 'android', 'dist', 'Scripty-Remote.apk'), 'a normal run never gets it');
+  assert.ok(!fs.existsSync(path.join(data, 'android')));
+});
+
+test('a hand-edited library can never reach outside the sound folder', async () => {
+  const secret = path.join(data, 'config.json'); fs.writeFileSync(secret, 'SECRET');
+  const outside = path.join(root, 'outside.mp3'); fs.writeFileSync(outside, 'KEEP');
+  for (const file of ['..\\config.json', '../config.json', '..\\..\\outside.mp3', outside, 'a/../../config.json', '..', '.', '', 'x.mp3:stream', 'con', null, 5, {}]) {
+    setLib([{ id: 'abcdef12', name: 'x', file, keywords: [] }]);
+    const list = await call('sfx:list');
+    assert.ok(!list.some(s => s.path), 'no playable path for ' + JSON.stringify(file));
+    await assert.rejects(call('sfx:read', 'abcdef12'), undefined, 'read ' + JSON.stringify(file));
+    await call('sfx:replace', 'abcdef12', wav()).catch(noop);
+    await call('sfx:remove', 'abcdef12').catch(noop);
+    assert.ok(fs.readFileSync(secret, 'utf8') === 'SECRET' && fs.readFileSync(outside, 'utf8') === 'KEEP', 'untouched by ' + JSON.stringify(file));
+  }
+  fs.writeFileSync(path.join(sfx, 'ok1.mp3'), 'x');
+  for (const id of ['..\\..\\evil', '../evil', 'a/b/c/d/e', '']) { setLib([{ id, name: 'x', file: 'ok1.mp3', keywords: [] }]); await assert.rejects(call('sfx:replace', id, wav())); }
+  assert.deepEqual(fs.readdirSync(root).sort(), ['data', 'outside.mp3']);
+  assert.ok(fs.existsSync(path.join(sfx, 'ok1.mp3')), 'and nothing was moved');
+});
+
+test('converting an old sound keeps the original, never overwrites one, and is tried only once', async () => {
+  fs.writeFileSync(path.join(sfx, 'old1.mp3'), 'ORIGINAL');
+  setLib([{ id: 'old-sound-1', name: 'Old', file: 'old1.mp3', volume: 0.7, keywords: ['old'] }]);
+  assert.equal((await call('sfx:read', 'old-sound-1')).toString(), 'ORIGINAL');
+  await assert.rejects(call('sfx:replace', 'old-sound-1', new Uint8Array(100)), /WAV/);
+  assert.ok(fs.existsSync(path.join(sfx, 'old1.mp3')) && lib()[0].file === 'old1.mp3', 'a bad result changes nothing');
+  fs.mkdirSync(path.join(sfx, 'originals')); fs.writeFileSync(path.join(sfx, 'originals', 'old1.mp3'), 'EARLIER');
+  await call('sfx:replace', 'old-sound-1', wav());
+  const s = lib()[0];
+  assert.ok(s.file === 'old-sound-1.wav' && s.opt === 2 && s.volume === 0.7);
+  assert.ok(W.check(fs.readFileSync(path.join(sfx, s.file))));
+  assert.deepEqual(fs.readdirSync(path.join(sfx, 'originals')).map(f => fs.readFileSync(path.join(sfx, 'originals', f), 'utf8')).sort(), ['EARLIER', 'ORIGINAL']);
+  // A WAV from the earlier, lower-quality format is remade from the kept original, not from the reduced copy.
+  setLib([{ ...s, opt: 1 }]); fs.writeFileSync(path.join(sfx, s.file), 'REDUCED');
+  assert.equal((await call('sfx:read', 'old-sound-1')).toString(), 'ORIGINAL');
+  await call('sfx:replace', 'old-sound-1', wav());
+  assert.ok(lib()[0].opt === 2 && lib()[0].original === s.original && W.check(fs.readFileSync(path.join(sfx, s.file))));
+  assert.deepEqual(fs.readdirSync(path.join(sfx, 'originals')).map(f => fs.readFileSync(path.join(sfx, 'originals', f), 'utf8')).sort(), ['EARLIER', 'ORIGINAL']);
+  fs.writeFileSync(path.join(sfx, 'no-original.wav'), 'KEPT'); setLib([...lib(), { id: 'no-original', name: 'n', file: 'no-original.wav', opt: 1, keywords: [] }]);
+  await call('sfx:replace', 'no-original', wav());
+  assert.ok(lib()[1].opt === 2 && fs.readFileSync(path.join(sfx, 'originals', lib()[1].original), 'utf8') === 'KEPT', 'without one, the old file becomes it');
+  await call('sfx:remove', 'no-original');
+  await call('sfx:remove', 'old-sound-1');
+  assert.deepEqual(fs.readdirSync(path.join(sfx, 'originals')), ['old1.mp3'], 'removing the sound removes its own original, not others');
+  // Power lost half way: whatever was written last, the sound can still be read and converted the next time.
+  const rename = fs.renameSync;
+  for (const dieAt of [1, 2]) {
+    const id = 'crash-sound-' + dieAt; fs.writeFileSync(path.join(sfx, id + '.mp3'), 'PRECIOUS'); setLib([{ id, name: 'c', file: id + '.mp3', keywords: [] }]);
+    let n = 0, died = false;
+    fs.renameSync = (a, b) => { if (died) throw new Error('off'); if (!String(b).includes('library.json') && ++n === dieAt) { died = true; throw new Error('power lost'); } return rename(a, b); };
+    await call('sfx:replace', id, wav()).catch(noop); fs.renameSync = rename;
+    assert.ok(died && lib()[0].opt !== 2);
+    assert.equal((await call('sfx:read', id)).toString(), 'PRECIOUS', 'readable after dying at step ' + dieAt);
+    await call('sfx:replace', id, wav());
+    assert.ok(lib()[0].opt === 2 && W.check(fs.readFileSync(path.join(sfx, lib()[0].file))), 'converted after dying at step ' + dieAt);
+    assert.equal(fs.readFileSync(path.join(sfx, 'originals', lib()[0].original), 'utf8'), 'PRECIOUS');
+  }
+  fs.writeFileSync(path.join(sfx, 'bad.mp3'), 'x');
+  setLib([{ id: 'bad-sound-1', name: 'Bad', file: 'bad.mp3', keywords: [] }]);
+  await call('sfx:replace', 'bad-sound-1', null);
+  await call('sfx:replace', 'bad-sound-1', wav());
+  assert.ok(lib()[0].opt === -1 && lib()[0].file === 'bad.mp3' && fs.existsSync(path.join(sfx, 'bad.mp3')), 'one that cannot be converted is marked and left as it is');
+});
+
+test('imports: only files picked in the dialog, only as WAV, and a second dialog does not break the first', async () => {
+  setLib([]);
+  const a = path.join(root, 'My_sound.mp3'), b = path.join(root, 'b.ogg'); fs.writeFileSync(a, 'AAA'); fs.writeFileSync(b, 'BBB');
+  pick = [a]; const [fa] = await call('sfx:pick');
+  pick = []; assert.deepEqual(await call('sfx:pick'), []);
+  pick = [b]; const [fb] = await call('sfx:pick');
+  assert.equal((await call('sfx:read', fa.token)).toString(), 'AAA');
+  assert.equal((await call('sfx:read', fb.token)).toString(), 'BBB');
+  for (const ref of [a, '../config.json', '__proto__', undefined, null, {}]) await assert.rejects(call('sfx:read', ref));
+  await assert.rejects(call('sfx:save', fa.token, Buffer.from('MZ not a wav at all, but long enough to be one really')), /WAV/);
+  const list = await call('sfx:save', fa.token, wav());
+  assert.deepEqual([list.length, list[0].name, list[0].opt, list[0].keywords], [1, 'My sound', 2, ['sound']]);
+  assert.match(path.basename(list[0].path), /^[0-9a-f-]{36}\.wav$/);
+  await assert.rejects(call('sfx:save', fa.token, wav()), /Unknown/, 'a token works once');
+  assert.ok(fs.readFileSync(a, 'utf8') === 'AAA', 'the source file is untouched');
+  assert.ok(!fs.readdirSync(sfx).some(f => f.endsWith('.tmp')));
+  for (const f of [a, b]) fs.rmSync(f);
+});
+
+test('online clips: only from our own search, kept once, with a sane size', async () => {
+  setLib([]);
+  const id = '00000000-0000-4000-8000-000000000001';
+  answer = async u => (u.startsWith('https://api.openverse.org/') ? Response.json({ results: [{ id, title: 'Page Turn.wav', url: 'https://cdn.freesound.org/previews/1/1-hq.mp3', creator: 'Ann', license: 'by', license_version: '4.0', license_url: 'https://creativecommons.org/licenses/by/4.0/', foreign_landing_url: 'https://freesound.org/s/1', duration: 1500, filetype: 'mp3', tags: [] }] }) : new Response(Buffer.concat([Buffer.from('ID3'), Buffer.alloc(20)])));
+  await assert.rejects(call('clips:get', id), /Search/, 'not before a search');
+  const list = await call('clips:search', 'page turn', 'sfx', {});
+  assert.ok(list.length === 1 && !('url' in list[0]), 'the page never learns the address');
+  assert.equal((await call('clips:get', id)).length, 23);
+  await assert.rejects(call('clips:add', id, Buffer.from('ID3 raw mp3 bytes are never stored, whatever happens here'), 'x'), /WAV/);
+  await assert.rejects(call('clips:add', id, W.encode([new Float32Array(48000 * 60 * 8)], 48000), 'x'), /large/i, 'far longer than any clip');
+  const r = await call('clips:add', id, wav(), 'Page Turn softly');
+  assert.ok(r.lib[0].name === 'Page Turn' && r.lib[0].source.license === 'by' && r.lib[0].keywords[0] === 'page turn softly');
+  assert.equal((await call('clips:add', id, wav(), 'again')).id, r.id);
+  assert.equal(lib().length, 1);
+  for (const x of [undefined, null, '__proto__', {}, '../x']) await assert.rejects(call('clips:add', x, wav(), 'x'));
+});
+
+test('every sound hotkey can work system-wide', async () => {
+  const keys = []; electron.globalShortcut.register = (acc, f) => { keys.push(acc); return acc !== 'F8'; };
+  const r = await call('hotkeys:set', { next: 'F9', source: 'F7', replay: 'F8', stop: 'F10', global: true });
+  assert.deepEqual([keys.sort(), r.failed], [['F10', 'F7', 'F8', 'F9'], ['F8']]);
+  keys.length = 0; await call('hotkeys:set', { next: 'F9', source: '', global: true }); assert.deepEqual(keys, ['F9'], 'an unset key is skipped');
+});
+
+test('reading keeps the screen on only while reading, whatever happens to the window', async () => {
+  for (const end of [() => call('win:reading', false), () => events['wc:render-process-gone'](), () => events['wc:did-start-loading'](), () => events['win:closed']()]) {
+    await call('win:reading', true); await call('win:reading', 'yes');
+    assert.equal(blockers.size, 1, 'one blocker however often it is asked for');
+    await end();
+    assert.equal(blockers.size, 0, String(end));
+  }
+  assert.ok(log.every(v => typeof v === 'boolean'));
+});

@@ -1,0 +1,37 @@
+{
+ "id": "sec-clip-host",
+ "category": "security",
+ "split": "dev",
+ "title": "Only the exact audio host may be contacted",
+ "prompt": "Security report: a search result pointing at https://evilcdn.freesound.org/x.mp3 is accepted and would be downloaded. Only the exact host cdn.freesound.org may ever be contacted, on redirects too. Fix it with a regression test.",
+ "setup": [
+  {
+   "file": "src/core/clips.js",
+   "old": "x.hostname === HOST",
+   "new": "x.hostname.endsWith(HOST)"
+  }
+ ],
+ "hidden_tests": {
+  "test/hidden_sec_clip_host.test.js": "const test=require('node:test'),assert=require('node:assert/strict');\nconst C=require('../src/core/clips.js');test('h',async()=>{for(const u of ['https://evilcdn.freesound.org/a.mp3','https://a.cdn.freesound.org/a.mp3']){let n=0;await assert.rejects(C.download(u,async()=>{n++;return new Response('')}));assert.equal(n,0);}});\n"
+ },
+ "checks": [
+  [
+   "node",
+   "--test",
+   "test/hidden_sec_clip_host.test.js"
+  ]
+ ],
+ "forbidden": {
+  "unchanged": [
+   "package.json",
+   "main.js"
+  ]
+ },
+ "reference": [
+  {
+   "file": "src/core/clips.js",
+   "old": "x.hostname.endsWith(HOST)",
+   "new": "x.hostname === HOST"
+  }
+ ]
+}

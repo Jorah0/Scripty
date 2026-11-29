@@ -32,6 +32,7 @@ const ICONS = {
   cpu: '<rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2"/>',
   sliders: '<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>',
   play: '<polygon points="6 3 20 12 6 21 6 3"/>',
+  pause: '<path d="M8 5v14M16 5v14"/>',
   stop: '<rect x="5" y="5" width="14" height="14" rx="2"/>',
   sparkles: '<path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/>',
   wand: '<path d="m15 4 5 5M3 21l12-12M14 7l3 3"/><path d="M20 15v4M18 17h4M8 2v4M6 4h4"/>',
@@ -125,7 +126,8 @@ function withDefaults(s) {
   s.engine = { ...e, ...(s.engine || {}), relay: { ...e.relay, ...((s.engine || {}).relay || {}) } };
   if (s.autoApply == null) s.autoApply = true;
   if (s.sfxVary == null) s.sfxVary = 0.5;
-  s.hotkeys = { next: 'F9', replay: 'F8', stop: 'F10', global: false, ...(s.hotkeys || {}) };
+  const taken = Object.values(s.hotkeys || {}).includes('F7');
+  s.hotkeys = { next: 'F9', source: taken ? '' : 'F7', replay: 'F8', stop: 'F10', global: false, ...(s.hotkeys || {}) };
   return s;
 }
 
@@ -136,7 +138,7 @@ function newProject(type) {
     id: uid(), title: 'Untitled script', createdAt: Date.now(), updatedAt: Date.now(), content: '', snapshots: [], runs: [], voices: {}, sfxOverrides: {},
     brief: {
       mode: 'create', type, title: '', ideas: '', focus: '', audience: '', tones: [], tags: [], pov: '', rating: '', language: 'English',
-      people: 1, characters: [{ name: '', notes: '' }], length: { value: t.defaultLength[0], unit: t.defaultLength[1] }, wpm: 0, options: [],
+      people: 1, characters: [{ name: '', notes: '', lore: '' }], scene: { location: '', describe: '', context: '' }, length: { value: t.defaultLength[0], unit: t.defaultLength[1] }, wpm: 0, options: [],
       include: { sfx: true, music: false, visuals: false, timestamps: false, pauses: ['asmr', 'meditation'].includes(type) },
       extra: '', useEditorAsSource: true, source: '',
     },
@@ -152,6 +154,7 @@ function normalizeProject(p) {
   return {
     ...d, ...p,
     brief: { ...d.brief, ...b, length: { ...d.brief.length, ...(b.length || {}) }, include: { ...d.brief.include, ...(b.include || {}) },
+      scene: { ...d.brief.scene, ...(b.scene && typeof b.scene === 'object' ? b.scene : {}) },
       characters: Array.isArray(b.characters) && b.characters.length ? b.characters : d.brief.characters },
     snapshots: (p.snapshots || []).filter(s => s && SAFE.test(s.id) && typeof s.content === 'string').map(s => ({ ...s, words: Number(s.words) || K.countWords(s.content), t: Number(s.t) || Date.now(), label: String(s.label || 'Snapshot') })),
     runs: (p.runs || []).filter(safeRun).map(fixRun), voices: p.voices || {}, sfxOverrides: p.sfxOverrides || {},
@@ -218,12 +221,16 @@ function toast(msg, kind, action) {
   $('#toasts').appendChild(el);
   setTimeout(() => el.remove(), kind === 'err' ? 7000 : 4000);
 }
-function openModal({ title, body, actions = [], wide }) {
+let modalClosed = null;
+function closeModal() { const f = modalClosed; modalClosed = null; $('#modal-root').innerHTML = ''; if (f) f(); }
+function openModal({ title, body, actions = [], wide, onClose }) {
+  closeModal();
+  modalClosed = onClose || null;
   const root = $('#modal-root');
   root.innerHTML = '<div class="backdrop"><div class="modal ' + (wide ? 'wide' : '') + '" role="dialog" aria-label="' + esc(title) + '"><div class="modal-head"><h2>' + esc(title) +
     '</h2><button class="icon-btn" data-close style="margin-left:auto">' + ic('x') + '</button></div><div class="modal-body">' + body + '</div><div class="modal-foot">' +
     actions.map((a, i) => '<button class="btn ' + (a.primary ? 'primary' : '') + (a.danger ? ' danger' : '') + '" data-mi="' + i + '">' + esc(a.label) + '</button>').join('') + '</div></div></div>';
-  const close = () => { root.innerHTML = ''; };
+  const close = closeModal;
   root.querySelector('.backdrop').addEventListener('mousedown', e => { if (e.target.classList.contains('backdrop')) close(); });
   root.querySelector('[data-close]').onclick = close;
   root.querySelectorAll('[data-mi]').forEach(b => { b.onclick = async () => { const a = actions[+b.dataset.mi]; const r = a.onClick ? await a.onClick() : undefined; if (r !== false) close(); }; });
@@ -279,6 +286,7 @@ function onBind(el) {
   const target = isS ? state.settings : state.project;
   const p = isS ? path.slice(2) : path;
   let v = el.type === 'checkbox' ? el.checked : el.value;
+  if (el.dataset.type === 'optnum') { if (!el.validity.valid) { el.reportValidity(); return; } v = v === '' ? null : Number(v); }
   if (el.dataset.type === 'number') v = v === '' ? 0 : Number(v);
   if (el.dataset.type === 'bool') v = !!v;
   setPath(target, p, v);
@@ -286,15 +294,14 @@ function onBind(el) {
   if (isS) saveSettings(); else markDirty();
   if (p === 'brief.type') onTypeChanged();
   if (p.startsWith('brief.length') || p === 'brief.wpm') { renderLengthCalc(); refreshAnalysis(); }
+  if (p === 'brief.wpm') { syncWpm(); readerStatus(); }
   if (el.dataset.apply != null) applySettings();
-  if (p === 'temperature') { const o = $('#temp-out'); if (o) o.textContent = v; }
   if (p === 'sfxVolume') Sound.setVolume(v);
   if (el.dataset.rerender != null) renderBrief();
 }
 function onTypeChanged() {
   const b = brief(), t = K.typeOf(b.type);
   b.length = { value: t.defaultLength[0], unit: t.defaultLength[1] };
-  b.wpm = 0;
   b.options = b.options.filter(o => t.options.includes(o));
   if (['asmr', 'meditation'].includes(b.type)) b.include.pauses = true;
   renderBrief(); refreshAnalysis(); renderTitleBadge();
@@ -395,6 +402,15 @@ function sourceCard() {
       : '<textarea class="input" rows="6" data-bind="brief.source" placeholder="Paste the existing script, article, notes or transcript…">' + esc(b.source) + '</textarea>' +
         '<button class="btn sm ghost" data-action="import-source">' + ic('upload') + 'Import a file into the source</button>') + '</div></details>';
 }
+function sceneCard() {
+  const s = brief().scene, area = (k, label, rows, ph) => '<div class="field"><label>' + label + '</label><textarea class="input" rows="' + rows + '" data-bind="brief.scene.' + k + '" placeholder="' + esc(ph) + '">' + esc(s[k]) + '</textarea></div>';
+  return '<details class="card" open><summary>' + ic('film') + 'Scene & lore<span class="sum-meta">' + esc(s.location) + '</span></summary><div class="card-body">' +
+    '<div class="field"><label>Location</label><input class="input" list="scene-locations" data-bind="brief.scene.location" value="' + esc(s.location) + '" placeholder="Pick one or type your own place">' +
+      '<datalist id="scene-locations">' + K.SCENE_LOCATIONS.map(x => '<option value="' + esc(x) + '">').join('') + '</datalist></div>' +
+    area('describe', 'Or describe what you want', 3, 'In your own words: the place, the mood, what happens, how it should make the listener feel…') +
+    area('context', 'Context & backstory', 4, 'When is it? What just happened? Who is the listener to the speaker, and why are they here?') +
+    '<div class="hint">Fill in as much or as little as you like. The AI works from it and invents the rest to fit. Each character’s lore goes under <b>Cast</b>.</div></div></details>';
+}
 function renderBrief() {
   const b = brief(), t = K.typeOf(b.type);
   const scroll = $('#brief-body').scrollTop;
@@ -406,6 +422,7 @@ function renderBrief() {
       '<div class="field"><label>Script type</label><select class="input" data-bind="brief.type">' + typeOptions(b.type) + '</select></div>' +
       '<div class="field"><label>Working title</label><input class="input" data-bind="brief.title" value="' + esc(b.title) + '" placeholder="Optional"></div></div></details>' +
     (b.mode !== 'create' ? sourceCard() : '') +
+    (t.scene ? sceneCard() : '') +
     '<details class="card" open><summary>' + ic('bulb') + 'Concept<span class="sum-meta"></span></summary><div class="card-body">' +
       '<div class="field"><label>Ideas / premise <span class="aside"><button class="icon-btn" data-action="brainstorm" title="Let the AI suggest ideas">' + ic('sparkles') + 'Brainstorm</button></span></label>' +
       '<textarea class="input" rows="3" data-bind="brief.ideas" placeholder="What is it about? Key points, story beats, anything…">' + esc(b.ideas) + '</textarea><div id="idea-list" class="idea-list"></div></div>' +
@@ -421,11 +438,12 @@ function renderBrief() {
     '<details class="card" open><summary>' + ic('users') + 'Cast<span class="sum-meta">' + b.people + (b.people === 1 ? ' person' : ' people') + '</span></summary><div class="card-body">' +
       '<div class="row gap"><span class="lbl">Number of people</span><div class="stepper"><button data-action="people" data-d="-1" aria-label="Fewer">−</button><span>' + b.people + '</span><button data-action="people" data-d="1" aria-label="More">+</button></div>' +
       '<button class="icon-btn" data-action="detect-cast" title="Fill from the speakers in your script" style="margin-left:auto">' + ic('search') + 'Detect</button></div>' +
-      b.characters.map((c, i) => '<div class="char-row"><input class="input" data-bind="brief.characters.' + i + '.name" value="' + esc(c.name) + '" placeholder="Name ' + (i + 1) + '"><input class="input" data-bind="brief.characters.' + i + '.notes" value="' + esc(c.notes) + '" placeholder="Role, voice, personality"></div>').join('') + '</div></details>' +
+      b.characters.slice(0, b.people).map((c, i) => '<div class="char-row"><input class="input" data-bind="brief.characters.' + i + '.name" value="' + esc(c.name) + '" placeholder="Name ' + (i + 1) + '"><input class="input" data-bind="brief.characters.' + i + '.notes" value="' + esc(c.notes) + '" placeholder="Role, voice, personality">' +
+        (t.scene ? '<textarea class="input char-lore" rows="3" data-bind="brief.characters.' + i + '.lore" placeholder="Lore: history, secrets, relationships, how they know the listener…">' + esc(c.lore) + '</textarea>' : '') + '</div>').join('') + '</div></details>' +
     '<details class="card" open><summary>' + ic('timer') + 'Length<span class="sum-meta" id="len-meta"></span></summary><div class="card-body">' +
       '<div class="three"><div class="field"><label>Target</label><input class="input" type="number" min="0" step="any" data-bind="brief.length.value" data-type="number" value="' + esc(b.length.value) + '"></div>' +
       '<div class="field"><label>Unit</label><select class="input" data-bind="brief.length.unit">' + opts(K.UNITS, b.length.unit) + '</select></div>' +
-      '<div class="field"><label title="Speaking rate, words per minute">WPM</label><input class="input" type="number" min="40" max="320" data-bind="brief.wpm" data-type="number" value="' + (b.wpm || '') + '" placeholder="' + t.wpm + '"></div></div>' +
+      '<div class="field"><label title="Speaking rate, words per minute">WPM</label><input class="input" type="number" min="40" max="320" data-bind="brief.wpm" data-type="number"></div></div>' +
       '<div class="length-out" id="len-out"></div><div class="advice" id="len-advice"></div></div></details>' +
     '<details class="card" open><summary>' + ic('list') + 'Format & elements<span class="sum-meta"></span></summary><div class="card-body">' +
       '<div class="field"><label>' + esc(t.label) + ' elements</label><div class="chips">' + t.options.map(o => '<span class="chip ' + (b.options.includes(o) ? 'on' : '') + '" data-action="toggle-option" data-v="' + esc(o) + '">' + esc(o) + '</span>').join('') + '</div></div>' +
@@ -434,7 +452,13 @@ function renderBrief() {
   $('#brief-body').scrollTop = scroll;
   renderLengthCalc();
   updateGenerateBtn();
+  syncWpm();
 }
+/** Words per minute is one number shown in two places (Length card and reader bar). Blank means the script type's usual pace. */
+function syncWpm() {
+  for (const el of $$('[data-bind="brief.wpm"]')) { el.placeholder = K.typeOf(brief().type).wpm; if (el !== document.activeElement) el.value = brief().wpm || ''; }
+}
+function setWpm(v) { brief().wpm = K.clampWpm(v); markDirty(); for (const el of $$('[data-bind="brief.wpm"]')) el.value = brief().wpm; renderLengthCalc(); refreshAnalysis(); readerStatus(); }
 function renderLengthCalc() {
   const b = brief(), plan = targetPlan(), t = K.typeOf(b.type);
   const out = $('#len-out');
@@ -513,7 +537,7 @@ function setEditorMode(mode) {
   editor().classList.toggle('hidden', mode !== 'edit');
   $('#perform').classList.toggle('hidden', mode !== 'perform');
   $('#read-bar').classList.toggle('hidden', mode !== 'perform');
-  if (mode === 'perform') renderPerform(); else stopRead();
+  if (mode === 'perform') renderPerform(); else { stopRead(); readerFull(false); }
   renderStatus();
 }
 
@@ -612,10 +636,14 @@ function buildPerform(text, interactive) {
     const sp = /^\s*(?:\*\*)?([A-Z][A-Za-z0-9'. -]{0,28}?)(?:\s*\(([^)]*)\))?(?:\*\*)?\s*:\s*(?:\*\*)?\s*(.*)$/.exec(line);
     if (sp && sp[1].trim().split(/\s+/).length <= 3) { speaker = sp[1].trim().toUpperCase(); body = (sp[2] ? '(' + sp[2] + ') ' : '') + sp[3]; }
     const id = 'pb' + (bid++), start = seq.length;
-    let inner = '', spoken = '', last = 0;
-    const flush = () => { const t = speechText(spoken); if (t) seq.push({ type: 'speech', speaker: speaker || 'NARRATOR', text: t, el: id }); spoken = ''; };
-    for (const c of K.parseCues(body)) { inner += fmtInline(body.slice(last, c.start)); spoken += body.slice(last, c.start); flush(); inner += chip(c); last = c.end; }
-    inner += fmtInline(body.slice(last)); spoken += body.slice(last); flush();
+    let inner = '', last = 0;
+    const part = raw => {
+      const t = speechText(raw), seg = id + 's' + seq.length;
+      inner += t && interactive ? '<span id="' + seg + '">' + fmtInline(raw) + '</span>' : fmtInline(raw); // the reader finds its words inside this span
+      if (t) seq.push({ type: 'speech', speaker: speaker || 'NARRATOR', text: t, el: id, seg });
+    };
+    for (const c of K.parseCues(body)) { part(body.slice(last, c.start)); inner += chip(c); last = c.end; }
+    part(body.slice(last));
     html.push('<div class="blk speech" id="' + id + '"' + (interactive ? ' data-action="read-from" data-seq="' + start + '"' : '') + '>' +
       (speaker ? '<span class="spk" style="background:' + color(speaker) + '">' + esc(speaker) + '</span>' : '') + inner + '</div>');
   }
@@ -631,6 +659,7 @@ function renderPerform() {
   state.readSeq = r.seq;
 }
 function playCueLabel(label, elId, maxSeconds) {
+  lastCue = label; sources.label = ''; // the next-source key continues from what was just heard
   const m = cueMatch(label);
   if (!m) {
     toast('No sound matches “' + label + '”. Assign one in the Sounds tab or add a file to your library.', 'err', { label: 'Open Sounds', fn: () => setTool('cues') });
@@ -674,8 +703,9 @@ function speak(text, speaker, token) {
 }
 async function tableRead(from) {
   if (state.reading) { stopRead(); return; }
+  readerStop();
   if (!state.readSeq.length) return toast('Nothing to read yet.');
-  state.reading = true;
+  state.reading = true; readMode = 'table';
   const token = state.readToken = {};
   updateReadBtn();
   for (let i = from || 0; i < state.readSeq.length; i++) {
@@ -692,6 +722,7 @@ async function tableRead(from) {
   if (state.readToken === token) stopRead();
 }
 function stopRead() {
+  readerStop();
   if (!state.reading) return;
   state.reading = false; state.readToken = null;
   speechSynthesis.cancel(); Sound.stopAll();
@@ -699,6 +730,118 @@ function stopRead() {
   updateReadBtn();
 }
 function updateReadBtn() { const b = $('[data-action="read-play"]'); b.innerHTML = ic(state.reading ? 'stop' : 'play') + '<span>' + (state.reading ? 'Stop reading' : 'Table read') + '</span>'; }
+
+// ================= paced reader =================
+// The user reads aloud; this keeps their place at their words per minute: marks each word, holds the pauses, fires the sounds.
+const reader = { token: null, paused: false, i: 0, w: 0, text: '' };
+let readMode = 'reader'; // what a click on a line starts: whichever of the two readers was used last
+const readerWpm = () => K.clampWpm(wpm());
+const readerActive = () => !!(reader.token || reader.paused || reader.i || reader.w);
+/** One DOM Range per spoken word, so words are marked without adding a tag around each (CSS Custom Highlight API). */
+function wordRanges(el) {
+  const nodes = [], walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  let text = '';
+  while (walk.nextNode()) { nodes.push({ n: walk.currentNode, at: text.length }); text += walk.currentNode.data; }
+  const at = p => nodes.findLast(x => x.at <= p);
+  return K.spokenWords(text).map(({ start, end }) => {
+    const r = document.createRange(), a = at(start), b = at(end - 1);
+    r.setStart(a.n, start - a.at); r.setEnd(b.n, end - b.at);
+    return r;
+  });
+}
+function readerMark(it, range) {
+  const el = document.getElementById(it.seg || it.el), host = $('#perform');
+  if (!el) return;
+  const blk = el.closest('.blk') || el;
+  if (!blk.classList.contains('reading')) { $$('#perform .reading').forEach(x => x.classList.remove('reading')); blk.classList.add('reading'); }
+  if (range) CSS.highlights.set('reader', new Highlight(range)); else CSS.highlights.delete('reader');
+  const r = (range || el).getBoundingClientRect(), h = host.getBoundingClientRect(), y = (r.top - h.top) / h.height;
+  if (y < 0.3 || y > 0.6) host.scrollBy({ top: r.top - h.top - h.height * 0.4, behavior: 'smooth' });
+}
+function readerStatus() {
+  const b = $('[data-action="reader-play"]');
+  b.innerHTML = ic(reader.token ? 'pause' : 'play') + '<span>' + (reader.token ? 'Pause' : readerActive() ? 'Resume' : 'Start reader') + '</span>';
+  $('#reader-left').textContent = readerActive() ? K.fmtTime(K.timeLeft(state.readSeq, readerWpm(), reader.i, reader.w)) + ' left' : '';
+}
+function readerHalt() { // stop the clock but keep the place
+  if (!reader.token) return;
+  reader.token = null;
+  api.setReading(false);
+}
+function readerPause() { if (reader.token) reader.paused = true; readerHalt(); Sound.stopAll(); readerStatus(); }
+function readerStop(keepSounds) {
+  if (!readerActive()) return;
+  readerHalt();
+  reader.i = reader.w = 0; reader.paused = false;
+  CSS.highlights.delete('reader');
+  $$('#perform .reading').forEach(x => x.classList.remove('reading'));
+  if (!keepSounds) Sound.stopAll();
+  readerStatus();
+}
+async function readerStart(from) {
+  if (reader.token) return;
+  if (state.reading) stopRead();
+  if (!state.readSeq.length) return toast('Nothing to read yet.');
+  if (reader.text !== editor().value) { reader.text = editor().value; reader.i = reader.w = 0; } // never resume into a different script
+  if (from != null) { reader.i = from; reader.w = 0; }
+  if (!reader.i && !reader.w && state.settings.readSfx) {
+    const lost = new Set(state.readSeq.filter(x => x.label && !cueMatch(x.label)).map(x => x.label.toLowerCase())).size;
+    if (lost) toast(lost + (lost === 1 ? ' cue has' : ' cues have') + ' no matching sound and will be silent.', '', { label: 'Open Sounds', fn: () => setTool('cues') });
+  }
+  reader.paused = false; readMode = 'reader';
+  const token = reader.token = {}, live = () => reader.token === token;
+  api.setReading(true);
+  let t = performance.now();
+  // Each step is timed from when the last one was due, so delays never add up. The length is a function: a new pace applies mid-word.
+  const hold = async ms => {
+    for (;;) {
+      if (!live()) return false;
+      if (reader.text !== editor().value) { readerStop(); toast('The script changed, so the reader stopped.'); return false; }
+      const due = t + ms(), now = performance.now();
+      if (now >= due) { t = now - due > 1000 ? now : due; return true; } // after a sleep or freeze, carry on instead of racing to catch up
+      await sleep(Math.min(due - now, 50));
+    }
+  };
+  try {
+    for (; reader.i < state.readSeq.length; reader.i++, reader.w = 0) {
+      const it = state.readSeq[reader.i];
+      state.readingNow = it.type === 'speech' ? it.speaker + ': ' + it.text : it.type === 'pause' ? 'Pause ' + it.seconds + 's' : (it.type === 'music' ? 'MUSIC: ' : 'SFX: ') + it.label;
+      if (it.type === 'speech') {
+        let el = null, words = [];
+        for (;; reader.w++) {
+          if (!el || !el.isConnected) { el = document.getElementById(it.seg); words = el ? wordRanges(el) : []; } // the view re-renders when the pace changes
+          if (reader.w >= words.length) break;
+          readerMark(it, words[reader.w]); readerStatus();
+          if (!(await hold(() => 60000 / readerWpm()))) return;
+        }
+      } else if (it.type === 'pause') {
+        readerMark(it); readerStatus();
+        if (!(await hold(() => it.seconds * 1000))) return;
+      } else {
+        readerMark(it);
+        const done = state.settings.readSfx && cueMatch(it.label) && playCueLabel(it.label, it.el);
+        const next = state.readSeq[reader.i + 1];
+        // Sounds play under the reading. Only cues with nothing to read between them take turns (6 s at most each).
+        if (done && next && next.label) { await Promise.race([done, sleep(6000)]); if (!live()) return; t = performance.now(); }
+      }
+    }
+    readerStop(true); // let the last sound ring out
+    toast('End of the script.', 'ok');
+  } catch (e) { if (live()) readerStop(); throw e; }
+}
+function readerJump(i) {
+  const playing = !!reader.token;
+  readerHalt();
+  reader.i = i; reader.w = 0;
+  if (playing) return readerStart();
+  if (state.readSeq[i]) readerMark(state.readSeq[i]);
+  readerStatus();
+}
+function readerFull(on) {
+  document.body.classList.toggle('focus-read', on);
+  if (on) document.documentElement.requestFullscreen().catch(() => {}); // refused: the in-window version still works
+  else if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+}
 function voicesModal() {
   loadVoices();
   const speakers = [...new Set([...Object.keys(state.analysis.speakers), 'NARRATOR'])];
@@ -727,13 +870,36 @@ function voicesModal() {
 }
 
 // ================= AI orchestration =================
+// Every generation setting, in display order: key, label, input attributes, hint. callAI sends all of them;
+// src/core/providers.js decides which ones the chosen model accepts and what they are called there.
+const AI_FIELDS = [
+  ['temperature', 'Creativity (temperature)', 'min="0" max="2" step="any"', 'Higher is more surprising. 0.8 suits most scripts.'],
+  ['topP', 'Top P', 'min="0" max="1" step="any"', 'Keep only the likeliest words adding up to this share.'],
+  ['topK', 'Top K', 'min="0" max="1000" step="1"', 'Choose from this many candidate words.'],
+  ['minP', 'Min P', 'min="0" max="1" step="any"', 'Skip words far less likely than the best one.'],
+  ['frequencyPenalty', 'Frequency penalty', 'min="-2" max="2" step="any"', 'Above 0 repeats words less.'],
+  ['presencePenalty', 'Presence penalty', 'min="-2" max="2" step="any"', 'Above 0 moves to new topics sooner.'],
+  ['repeatPenalty', 'Repeat penalty', 'min="0" max="2" step="any"', 'Local-model repetition control. 1 is off.'],
+  ['seed', 'Seed', 'min="0" max="2147483647" step="1"', 'Same seed and prompt: closest to the same result.'],
+  ['numCtx', 'Context window (tokens)', 'min="512" max="2097152" step="1"', 'Must hold the prompt plus the output. Larger uses more GPU memory.'],
+  ['keepAlive', 'Keep model loaded (minutes)', 'min="-1" max="1440" step="1"', '-1 keeps it loaded; 0 unloads right away.'],
+];
+const AI_EFFORTS = ['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const AI_KEYS = [...AI_FIELDS.map(f => f[0]), 'maxTokens', 'effort', 'stop'];
+const aiParams = o => Object.fromEntries(AI_KEYS.map(k => [k, o && k in o ? o[k] : state.settings[k]]));
+function usedBy(k) {
+  const all = Object.values(state.providers), yes = all.filter(p => (p.params || []).includes(k));
+  return yes.length === all.length ? 'All providers' : yes.map(p => p.label.replace(/ \(.*/, '')).join(', ');
+}
 async function callAI(member, system, user, onChunk, reqId, o) {
   o = o || {};
   reqId = reqId || uid();
   const off = api.onAI(d => { if (d.reqId === reqId && d.type === 'chunk' && onChunk) onChunk(d.text); });
   try {
     const r = await api.stream({ reqId, provider: member.provider, model: member.model || undefined, system, messages: [{ role: 'user', content: user }],
-      temperature: o.temperature != null ? o.temperature : Number(state.settings.temperature), maxTokens: o.maxTokens || Number(state.settings.maxTokens) });
+      params: aiParams(o) });
+    if (r.dropped && r.dropped.length) toast(pname(member.provider) + ' does not accept ' + r.dropped.join(', ') + ' with this model, so it ran without.');
+    if (r.stop === 'length' && !r.cancelled) toast(pname(member.provider) + ' hit the output limit, so the text is cut off. Raise "Max output length" in Settings' + (state.providers[member.provider].params.includes('numCtx') ? ', and the context window if the script is long.' : '.'), 'err');
     return r.text || '';
   } finally { off(); }
 }
@@ -942,7 +1108,7 @@ async function brainstorm() {
   const list = $('#idea-list');
   list.innerHTML = '<span class="muted"><span class="spinner"></span> Brainstorming with ' + esc(pname(m.provider)) + '…</span>';
   try {
-    const text = await callAI(m, 'You are Scripty, a creative script ideation partner.', K.TOOL_ACTIONS.ideas.prompt + '\n\nBrief so far:\n' + K.buildPrompt({ ...brief(), mode: 'create' }).user, null, null, { maxTokens: 1500 });
+    const text = await callAI(m, 'You are Scripty, a creative script ideation partner.', K.TOOL_ACTIONS.ideas.prompt + '\n\nBrief so far:\n' + K.buildPrompt({ ...brief(), mode: 'create' }).user, null, null, { maxTokens: 4000 });
     const ideas = text.split('\n').map(x => x.replace(/^[\s\-*•\d.)]+/, '').trim()).filter(x => x.length > 8).slice(0, 10);
     list.innerHTML = ideas.map(i => '<button data-action="use-idea" data-v="' + esc(i) + '" title="Add to ideas">' + esc(i) + '</button>').join('') || '<span class="muted">No ideas came back.</span>';
   } catch (err) { list.innerHTML = ''; toast(cleanErr(err), 'err'); }
@@ -1053,8 +1219,11 @@ function renderCuesTool(body) {
       return '<div class="list-row"><button class="round-play" data-action="play-cue" data-label="' + esc(c.label) + '" title="Play">' + ic('play') + '</button>' +
         '<div class="meta"><b>' + (c.kind === 'music' ? 'MUSIC: ' : '') + esc(c.label) + '</b><span>' + (m ? '→ ' + esc(m.name) : '<span style="color:var(--warn)">No match</span>') + '</span></div>' +
         (m ? '' : '<button class="btn sm" data-action="gen-cue" data-label="' + esc(c.label) + '" title="Have your AI design this sound">' + ic('sparkles') + 'AI</button>') +
-        '<select class="input" style="width:130px" data-override="' + esc(c.label.toLowerCase()) + '">' + soundOptions(ov) + '</select></div>'; }).join('') +
-      '<button class="btn sm" data-action="play-all-cues" style="margin-top:4px">' + ic('play') + 'Play all in order</button>'
+        '<button class="btn sm" data-action="find-clips" data-label="' + esc(c.label) + '" data-kind="' + esc(c.kind) + '" data-cue="1" title="Find and test real recordings for this cue">' + ic('search') + 'Find</button>' +
+        '<select class="input" style="width:110px" data-override="' + esc(c.label.toLowerCase()) + '">' + soundOptions(ov) + '</select></div>'; }).join('') +
+      '<div class="row gap wrap" style="margin-top:4px"><button class="btn sm" data-action="play-all-cues">' + ic('play') + 'Play all in order</button>' +
+      (silentCues().length ? '<button class="btn sm primary" data-action="find-all-clips" title="Searches the free sound library with each cue’s words and adds the best tested match">' + ic('search') + 'Find clips for ' + silentCues().length + ' unmatched</button>' : '') +
+      (usedCredits().length ? '<button class="btn sm ghost" data-action="copy-credits" title="Attribution for the CC BY clips this script uses">' + ic('copy') + 'Copy credits (' + usedCredits().length + ')</button>' : '') + '</div>'
       : '<div class="hint">No [SFX: …] or [MUSIC: …] cues yet. Turn on “Sound effect cues” in the brief, use Assist → Add SFX cues, or insert them from the board below.</div>') + '</div>' +
     '<div class="tool-section"><h4>' + ic('music') + 'Quick board <span class="hint" style="text-transform:none;letter-spacing:0;font-weight:400">· click to play, Shift+click to insert</span></h4><div class="mini-board">' +
       K.BUILTIN_SOUNDS.map(s => '<button data-action="board-play" data-id="' + s.id + '" data-name="' + esc(s.name) + '" title="' + esc(s.keywords.join(', ')) + '">' + esc(s.name) + '</button>').join('') + '</div></div>';
@@ -1080,7 +1249,7 @@ async function setView(v) {
   if (v === 'settings') renderSettings();
   if (v === 'remote') { renderRemote(); refreshRemoteStatus(); }
   if (v === 'lab') openLab();
-  if (v !== 'studio') stopRead();
+  if (v !== 'studio') { stopRead(); readerFull(false); }
 }
 async function renderProjects() {
   const list = await api.listProjects();
@@ -1094,12 +1263,13 @@ async function renderProjects() {
 }
 function renderSounds() {
   $('#sfx-volume').value = state.settings.sfxVolume;
-  $('#library-list').innerHTML = state.sfxLib.length ? state.sfxLib.map(s => '<div class="list-row"><button class="round-play" data-action="lib-play" data-id="' + s.id + '">' + ic('play') + '</button>' +
-    '<input class="input" style="max-width:220px" data-lib="name" data-id="' + s.id + '" value="' + esc(s.name) + '" title="Name">' +
-    '<input class="input" data-lib="keywords" data-id="' + s.id + '" value="' + esc((s.keywords || []).join(', ')) + '" placeholder="keywords that trigger it, comma separated" title="Cue keywords">' +
-    '<input type="range" min="0.1" max="1" step="0.05" data-lib="volume" data-id="' + s.id + '" value="' + (s.volume || 1) + '" title="Volume" style="width:90px">' +
-    '<button class="icon-btn" data-action="lib-rm" data-id="' + s.id + '" title="Remove">' + ic('trash') + '</button></div>').join('')
-    : '<div class="card" style="padding:16px"><div class="hint">Add your own .mp3 / .wav / .ogg files. Give each a few keywords, and any cue containing those words (e.g. <code>[SFX: dog barking]</code>) plays your file instead of a built-in sound.</div></div>';
+  $('#library-list').innerHTML = state.sfxLib.length ? state.sfxLib.map(s => '<div class="list-row"><button class="round-play" data-action="lib-play" data-id="' + esc(s.id) + '">' + ic('play') + '</button>' +
+    '<input class="input" style="max-width:220px" data-lib="name" data-id="' + esc(s.id) + '" value="' + esc(s.name) + '" title="Name">' +
+    '<input class="input" data-lib="keywords" data-id="' + esc(s.id) + '" value="' + esc((s.keywords || []).join(', ')) + '" placeholder="keywords that trigger it, comma separated" title="Cue keywords">' +
+    '<input type="range" min="0.1" max="1" step="0.05" data-lib="volume" data-id="' + esc(s.id) + '" value="' + esc(s.volume || 1) + '" title="Volume" style="width:90px">' +
+    (s.source ? '<button class="pill' + (s.source.license === 'by' ? ' warn' : ' ok') + '" style="border:0;cursor:pointer" data-action="open-url" data-url="' + esc(s.source.page) + '" title="' + esc('By ' + s.source.creator + (s.source.license === 'by' ? ' — credit required' : ' — no credit needed')) + '">' + esc(s.source.licenseName) + '</button>' : '') +
+    '<button class="icon-btn" data-action="lib-rm" data-id="' + esc(s.id) + '" title="Remove">' + ic('trash') + '</button></div>').join('')
+    : '<div class="card" style="padding:16px"><div class="hint">Add your own .mp3 / .wav / .ogg / .flac / .m4a files. Scripty stores each as a 24-bit, 48 kHz WAV (your file is not changed). Give each a few keywords, and any cue containing those words (e.g. <code>[SFX: dog barking]</code>) plays your file instead of a built-in sound.</div></div>';
   const cats = {};
   for (const s of K.BUILTIN_SOUNDS) (cats[s.category] = cats[s.category] || []).push(s);
   $('#board-grid').innerHTML = Object.entries(cats).map(([c, list]) => '<div class="board-cat"><h4>' + esc(c) + '</h4><div class="board">' + list.map(s =>
@@ -1133,14 +1303,17 @@ function renderSettings() {
       '<div class="two"><div class="field"><label>Editor font</label><select class="input" data-bind="S:editorFont" data-apply>' + Object.entries(FONTS).map(([k, [l]]) => '<option value="' + k + '"' + (s.editorFont === k ? ' selected' : '') + '>' + l + '</option>').join('') + '</select></div>' +
       '<div class="field"><label>Editor text size</label><input class="input" type="number" min="12" max="28" data-bind="S:editorSize" data-type="number" data-apply value="' + s.editorSize + '"></div></div></div>' +
     '<div class="card"><h3>' + ic('keyboard') + 'Sound hotkeys &amp; variation</h3>' +
-      ['next', 'replay', 'stop'].map(a => '<div class="switch-row"><div>' + { next: 'Play the next cue', replay: 'Replay the last cue', stop: 'Stop all sounds' }[a] + '</div>' +
+      Object.entries(HK_ACTIONS).map(([a, [l, h]]) => '<div class="switch-row"><div><div>' + l + '</div>' + (h ? '<div class="hint">' + h + '</div>' : '') + '</div>' +
         '<button class="btn sm hk-btn" data-action="hk-capture" data-a="' + a + '">' + hkLabel(a) + '</button></div>').join('') +
       '<div class="switch-row"><div><div>Work in other apps</div><div class="hint">The keys fire even while OBS, a game or your browser has focus.</div></div><label class="switch"><input type="checkbox" id="hk-global"' + (s.hotkeys.global ? ' checked' : '') + '><span></span></label></div>' +
       '<div class="field"><label>Variation per play <span class="aside">' + Math.round(s.sfxVary * 100) + '%</span></label><input type="range" min="0" max="1" step="0.05" data-bind="S:sfxVary" data-type="number" data-apply value="' + s.sfxVary + '">' +
         '<div class="hint">Pitch, level and timing shift a little on every play, so repeats never sound identical. 0% plays the exact same sound each time.</div></div></div>' +
     '<div class="card"><h3>' + ic('sparkles') + 'AI generation</h3>' +
-      '<div class="field"><label>Creativity (temperature) <span class="aside" id="temp-out">' + s.temperature + '</span></label><input type="range" min="0" max="1.5" step="0.05" data-bind="S:temperature" data-type="number" value="' + s.temperature + '"></div>' +
       '<div class="field"><label>Max output length</label><select class="input" data-bind="S:maxTokens" data-type="number">' + [2048, 4096, 8192, 16000, 32000, 64000].map(n => '<option value="' + n + '"' + (Number(s.maxTokens) === n ? ' selected' : '') + '>' + n.toLocaleString() + ' tokens (≈ ' + Math.round(n * 0.75).toLocaleString() + ' words)</option>').join('') + '</select><div class="hint">Scripts over ~30 minutes need 16k or more. Some models cap lower.</div></div>' +
+      '<div class="field"><label for="ai-effort">Reasoning effort</label><select class="input" id="ai-effort" data-bind="S:effort">' + opts(AI_EFFORTS, s.effort || '', ['Model default', ...AI_EFFORTS.slice(1)]) + '</select><div class="hint">How hard thinking models think; it uses up output length. This is the control on current Claude and OpenAI reasoning models, which do not accept temperature. ' + esc(usedBy('effort')) + '.</div></div>' +
+      '<div class="hint">Leave a box blank to use the model\'s own default. Each request sends only what the chosen model accepts.</div>' +
+      '<div class="two">' + AI_FIELDS.map(([k, l, attrs, h]) => '<div class="field"><label for="ai-' + k + '">' + l + '</label><input class="input" id="ai-' + k + '" type="number" ' + attrs + ' data-bind="S:' + k + '" data-type="optnum" placeholder="Model default" value="' + esc(s[k] == null ? '' : s[k]) + '"><div class="hint">' + h + ' <i>' + esc(usedBy(k)) + '</i></div></div>').join('') + '</div>' +
+      '<div class="field"><label for="ai-stop">Stop sequences</label><textarea class="input" id="ai-stop" rows="2" data-bind="S:stop" placeholder="None">' + esc(s.stop || '') + '</textarea><div class="hint">One per line, up to 4. Writing ends when the model produces one. ' + esc(usedBy('stop')) + '.</div></div>' +
       sw('autoApply', 'Apply AI results to the editor automatically', 'A snapshot is saved first, so every change can be undone.') + '</div>' +
     '<div class="card"><h3>' + ic('play') + 'Performance</h3>' +
       '<div class="field"><label>Table-read speed <span class="aside">' + s.readRate + '×</span></label><input type="range" min="0.6" max="1.6" step="0.1" data-bind="S:readRate" data-type="number" data-apply value="' + s.readRate + '"></div>' +
@@ -1152,7 +1325,7 @@ function renderSettings() {
     '<div class="card"><h3>' + ic('file') + 'Defaults</h3><div class="field"><label>Script type for new projects</label><select class="input" data-bind="S:defaultType">' + typeOptions(s.defaultType) + '</select></div>' +
       '<div class="hint">Tip: the brief keeps a separate speaking rate (WPM) per project, so you can match your own delivery.</div></div>' +
     '<div class="card"><h3>' + ic('key') + 'Privacy & data</h3><div class="hint">Projects, settings and your sound library are stored on this computer:</div><code>' + esc(state.info.dataDir) + '</code>' +
-      '<div class="hint">API keys are ' + (state.info.encryption ? 'encrypted with Windows DPAPI (tied to your Windows account)' : 'stored obfuscated because OS encryption is unavailable') + '. Scripts are only sent to the AI providers you choose.</div>' +
+      '<div class="hint">API keys are ' + (state.info.encryption ? 'encrypted with Windows DPAPI (tied to your Windows account)' : 'stored obfuscated because OS encryption is unavailable') + '. Scripts are only sent to the AI providers you choose. Finding sound clips sends only that cue’s words to Openverse.</div>' +
       '<div class="row gap"><button class="btn sm" data-action="open-data">' + ic('folder') + 'Open data folder</button></div></div>' +
     '<div class="card"><h3>' + ic('info') + 'About</h3><div class="row gap"><svg viewBox="0 0 64 64" width="44" height="44">' + $('.logo').innerHTML + '</svg><div><b>Scripty ' + esc(state.info.version) + '</b><div class="hint">AI Script Studio — write, revise and perform scripts with Claude, ChatGPT, Gemini, Ollama and more.</div></div></div>' +
       '<button class="btn sm ghost" data-action="shortcuts">' + ic('keyboard') + 'Keyboard shortcuts</button></div>';
@@ -1161,6 +1334,8 @@ function renderSettings() {
 // ================= projects =================
 async function openProjectObj(p) {
   stopRead();
+  closeFinder();
+  lastCue = '';
   if (state.project) await saveNow();
   state.project = p;
   state.settings.lastProjectId = p.id;
@@ -1314,7 +1489,7 @@ const ACTIONS = {
   'set-theme': el => setTheme(el.dataset.v),
   'set-accent': el => { state.settings.accent = el.dataset.v; applySettings(); saveSettings(); renderSettings(); },
   shortcuts: () => openModal({ title: 'Keyboard shortcuts', body: [['Ctrl+Enter', 'Generate / stop'], ['Ctrl+S', 'Save snapshot'], ['Ctrl+F', 'Find & replace'], ['Ctrl+P', 'Toggle Write / Perform'], ['Ctrl+T', 'Teleprompter'],
-    ['Ctrl+N', 'New script'], ['Ctrl+O', 'Projects'], ['Ctrl+E', 'Export menu'], ['Esc', 'Stop sounds & reading, close dialogs'], ['Space / ↑ ↓', 'Teleprompter play · speed']]
+    ['Ctrl+N', 'New script'], ['Ctrl+O', 'Projects'], ['Ctrl+E', 'Export menu'], ['Esc', 'Stop sounds & reading, close dialogs'], ['Space / ↑ ↓', 'Reader and teleprompter: pause · pace']]
     .map(([k, d]) => '<div class="switch-row"><span>' + d + '</span><span>' + k.split(' / ').map(x => '<span class="kbd">' + x + '</span>').join(' ') + '</span></div>').join(''), actions: [{ label: 'Close', primary: true }] }),
   'open-data': () => api.openData(),
   'open-url': el => api.openExternal(el.dataset.url),
@@ -1343,13 +1518,14 @@ const ACTIONS = {
   'toggle-option': el => { const o = brief().options, v = el.dataset.v; const i = o.indexOf(v); if (i >= 0) o.splice(i, 1); else o.push(v); el.classList.toggle('on'); markDirty(); },
   'focus-tag': (el, e) => { if (e.target === el) $('#tag-in').focus(); },
   'rm-tag': el => { brief().tags.splice(+el.dataset.i, 1); markDirty(); renderBrief(); $('#tag-in').focus(); },
-  people: el => { const b = brief(); b.people = Math.max(1, Math.min(20, b.people + Number(el.dataset.d))); while (b.characters.length < b.people) b.characters.push({ name: '', notes: '' }); b.characters.length = b.people; markDirty(); renderBrief(); },
+  people: el => { const b = brief(); b.people = Math.max(1, Math.min(20, b.people + Number(el.dataset.d))); while (b.characters.length < b.people) b.characters.push({ name: '', notes: '', lore: '' }); markDirty(); renderBrief(); },
   'detect-cast': () => {
     const names = Object.keys(state.analysis.speakers);
     if (!names.length) return toast('No speakers found. Lines need to look like “NAME: text”.');
     const b = brief(), old = b.characters;
     b.people = names.length;
-    b.characters = names.map(n => { const o = old.find(c => c.name.toUpperCase() === n); return { name: o ? o.name : cap(n.toLowerCase()), notes: o ? o.notes : '' }; });
+    const found = names.map(n => old.find(c => c.name.toUpperCase() === n) || { name: cap(n.toLowerCase()), notes: '', lore: '' });
+    b.characters = [...found, ...old.filter(c => !found.includes(c) && (c.name || c.notes || c.lore))]; // people not in the script yet keep their lore, hidden behind the count
     markDirty(); renderBrief(); toast('Found ' + names.length + ' speakers', 'ok');
   },
   brainstorm: () => brainstorm(),
@@ -1375,7 +1551,9 @@ const ACTIONS = {
   'toggle-brief': () => { state.settings.hideBrief = !state.settings.hideBrief; applySettings(); saveSettings(); },
   'toggle-tools': () => { state.settings.hideTools = !state.settings.hideTools; applySettings(); saveSettings(); },
   'play-cue': el => playCueLabel(el.dataset.label, el.id),
-  'read-from': (el, e) => { if (e.target.closest('.cue')) return; stopRead(); tableRead(+el.dataset.seq); },
+  'read-from': (el, e) => { if (e.target.closest('.cue')) return; if (readerActive()) return readerJump(+el.dataset.seq); if (readMode === 'reader' && !state.reading) return readerStart(+el.dataset.seq); stopRead(); tableRead(+el.dataset.seq); },
+  'reader-play': () => (reader.token ? readerPause() : readerStart()),
+  'reader-full': () => readerFull(!document.body.classList.contains('focus-read')),
   'read-play': () => tableRead(0),
   'read-stop': () => stopRead(),
   voices: () => voicesModal(),
@@ -1410,7 +1588,7 @@ const ACTIONS = {
   'snap-rm': el => { state.project.snapshots = state.project.snapshots.filter(x => x.id !== el.dataset.id); markDirty(); renderTool(); },
   // sounds page
   'stop-sounds': () => Sound.stopAll(),
-  'sfx-import': async () => { state.sfxLib = await api.sfxImport(); renderSounds(); },
+  'sfx-import': el => importSounds(el),
   'lib-play': el => { const s = state.sfxLib.find(x => x.id === el.dataset.id); if (s) Sound.play(s); },
   'lib-rm': async el => { if (!(await confirmModal('Remove this sound from your library?', 'Remove'))) return; state.sfxLib = await api.sfxRemove(el.dataset.id); renderSounds(); },
   // providers
@@ -1432,7 +1610,7 @@ const ACTIONS = {
     const id = el.dataset.id, out = $('#pvt-' + id), t0 = performance.now();
     out.innerHTML = '<span class="spinner"></span> Testing…';
     try {
-      const txt = await callAI({ provider: id, model: '' }, 'You are a connection test.', 'Reply with exactly: OK', null, null, { maxTokens: 60, temperature: 0 });
+      const txt = await callAI({ provider: id, model: '' }, 'You are a connection test.', 'Reply with exactly: OK', null, null, { maxTokens: 1024, temperature: 0, effort: '', stop: '' });
       out.innerHTML = '<span style="color:var(--ok)">✓ Connected in ' + Math.round(performance.now() - t0) + ' ms</span>' + (txt ? ' · “' + esc(txt.trim().slice(0, 24)) + '”' : '');
     } catch (e) { out.innerHTML = '<span style="color:var(--err)">' + esc(cleanErr(e)) + '</span>'; }
   },
@@ -1465,11 +1643,19 @@ function bindEvents() {
     else if (el.id === 'pr-cues') $('#prompter-text').innerHTML = prompterHTML(editor().value, el.checked);
   });
   document.addEventListener('change', e => {
+    // onBind refused this number, so show the value that is really in use.
+    if (e.target.dataset.type === 'optnum' && !e.target.validity.valid) {
+      const v = state.settings[e.target.dataset.bind.slice(2)];
+      e.target.value = v == null ? '' : v;
+      return toast('That number is outside ' + e.target.min + ' to ' + e.target.max + ', so it was not used.', 'err');
+    }
     const el = e.target;
+    if (el.dataset.bind === 'brief.wpm' && el.value !== '' && K.clampWpm(el.value) !== Number(el.value)) setWpm(el.value); // show the pace really in use
     if (el.dataset.override != null) { if (el.value) state.project.sfxOverrides[el.dataset.override] = el.value; else delete state.project.sfxOverrides[el.dataset.override]; markDirty(); renderTool(); if (state.editorMode === 'perform') renderPerform(); }
     else if (el.dataset.lib) saveLibField(el);
     else if (el.dataset.lab && (el.tagName === 'SELECT' || el.type === 'checkbox')) labInput(el, true);
     else if (el.id === 'hk-global') { state.settings.hotkeys.global = el.checked; saveSettings(); applyHotkeys(); }
+    else if (el.id === 'clip-nocredit') ACTIONS['clip-search']();
     else if (el.id === 'read-sfx') { state.settings.readSfx = el.checked; saveSettings(); }
     else if (el.id === 'remote-on') {
       api.remoteEnable(el.checked).then(s => { state.remote = s; lastRemoteJSON = ''; $('#remote-dot').classList.toggle('hidden', !s.running); renderRemote(); pushRemote(); })
@@ -1483,17 +1669,21 @@ function bindEvents() {
       e.preventDefault();
       const acc = e.key === 'Escape' ? null : K.accelFromEvent(e);
       if (e.key !== 'Escape' && !acc) return toast('Use an F-key, or hold Ctrl/Alt/Shift with a letter so typing never fires a sound.');
-      if (acc) { state.settings.hotkeys[hkCapture] = acc; saveSettings(); applyHotkeys(); }
+      if (acc) { for (const a of Object.keys(HK_ACTIONS)) if (state.settings.hotkeys[a] === acc) state.settings.hotkeys[a] = ''; state.settings.hotkeys[hkCapture] = acc; saveSettings(); applyHotkeys(); }
       hkCapture = null; renderSettings(); renderToolIf('cues'); return;
     }
     const acc = K.accelFromEvent(e), hk = state.settings.hotkeys;
-    const act = acc && (!hk.global || hkFailed.includes(acc)) && ['next', 'replay', 'stop'].find(a => hk[a] === acc); // global keys arrive via onHotkey instead
-    if (act) { e.preventDefault(); runHotkey(act); return; }
+    const act = acc && (!hk.global || hkFailed.includes(acc)) && Object.keys(HK_ACTIONS).find(a => hk[a] === acc); // global keys arrive via onHotkey instead
+    if (act) { e.preventDefault(); if (!e.repeat) runHotkey(act); return; }
     if (!$('#prompter').classList.contains('hidden')) {
       if (e.key === 'Escape') closePrompter();
       else if (e.key === ' ') { e.preventDefault(); prompterToggle(); }
       else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') { e.preventDefault(); const s = $('#pr-speed'); s.value = Number(s.value) + (e.key === 'ArrowUp' ? 5 : -5); }
       return;
+    }
+    if (readerActive() && state.view === 'studio' && !$('#modal-root').innerHTML && !e.target.closest('input, textarea, select, button, summary, a')) {
+      if (e.key === ' ') { e.preventDefault(); ACTIONS['reader-play'](); return; }
+      if (e.key === 'ArrowUp' || e.key === 'ArrowDown') { e.preventDefault(); setWpm(readerWpm() + (e.key === 'ArrowUp' ? 5 : -5)); return; }
     }
     if (e.target.id === 'tag-in' && (e.key === 'Enter' || e.key === ',')) {
       e.preventDefault();
@@ -1502,8 +1692,10 @@ function bindEvents() {
       return;
     }
     if (e.target.id === 'tag-in' && e.key === 'Backspace' && !e.target.value && brief().tags.length) { brief().tags.pop(); markDirty(); renderBrief(); $('#tag-in').focus(); return; }
+    if (e.key === 'Enter' && e.target.id === 'clip-query') { e.preventDefault(); ACTIONS['clip-search'](); return; }
+    if (e.key === 'Enter' && e.target.id === 'clip-q') { e.preventDefault(); ACTIONS['clip-board-search'](); return; }
     if (e.target.id === 'find-q' && e.key === 'Enter') { e.preventDefault(); findNext(); return; }
-    if (e.key === 'Escape') { if ($('#modal-root').innerHTML) { $('#modal-root').innerHTML = ''; return; } closeMenu(); stopRead(); Sound.stopAll(); $('#findbar').classList.add('hidden'); return; }
+    if (e.key === 'Escape') { if ($('#modal-root').innerHTML) { closeModal(); return; } closeMenu(); stopRead(); readerFull(false); Sound.stopAll(); $('#findbar').classList.add('hidden'); return; }
     if (!(e.ctrlKey || e.metaKey)) return;
     const k = e.key.toLowerCase();
     const map = { enter: () => generate(), s: () => ACTIONS.snapshot(), f: () => ACTIONS.find(), p: () => setEditorMode(state.editorMode === 'edit' ? 'perform' : 'edit'),
@@ -1511,6 +1703,7 @@ function bindEvents() {
     if (map[k]) { e.preventDefault(); if (state.view !== 'studio' && ['enter', 'f', 'p'].includes(k)) setView('studio'); map[k](); }
   });
   window.addEventListener('beforeunload', () => { if (state.dirty) saveNow(); });
+  document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement) document.body.classList.remove('focus-read'); });
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => applySettings());
   if ('speechSynthesis' in window) { loadVoices(); speechSynthesis.onvoiceschanged = loadVoices; }
 }
@@ -1549,13 +1742,43 @@ function deckNext() {
 }
 function deckReplay() { if (deck.last >= 0 && deck.last < deckCues().length) deckPlay(deck.last); else deckNext(); }
 function deckStop() { deck.timers.forEach(clearTimeout); deck.timers = []; Sound.stopAll(); renderDeck(); }
-function runHotkey(a) { if (a === 'next') deckNext(); else if (a === 'replay') deckReplay(); else if (a === 'stop') deckStop(); }
+function runHotkey(a) { if (a === 'next') deckNext(); else if (a === 'source') nextSource(); else if (a === 'replay') deckReplay(); else if (a === 'stop') deckStop(); }
+// Next audio source: the same cue with a different sound each press; in the clip finder, the next tested clip. Listening changes nothing until you keep one.
+let lastCue = '', sources = { label: '', i: 0, list: [] };
+function cueSources(label) { return [cueMatch(label), ...K.soundsFor(label, state.sfxLib, K.BUILTIN_SOUNDS)].filter((s, i, all) => s && all.findIndex(x => x && x.id === s.id) === i); }
+function nextSource() {
+  if (finder) return nextClip();
+  const label = lastCue || (deckCues()[deck.i] || deckCues()[0] || {}).label;
+  if (!label) return toast('No [SFX: …] cues in this script yet.');
+  const list = cueSources(label);
+  if (sources.label !== label || sources.list.map(s => s.id).join() !== list.map(s => s.id).join()) sources = { label, i: 0, list };
+  if (list.length < 2) {
+    if (list[0]) { Sound.stopAll(); Sound.play(list[0], 20); }
+    return toast((list.length ? 'Only one sound fits “' : 'No sound fits “') + label + '”.', '', { label: 'Find more', fn: () => openFinder(label, 'sfx', label) });
+  }
+  sources.i = (sources.i + 1) % list.length;
+  const s = list[sources.i], proj = state.project;
+  Sound.stopAll(); Sound.play(s, 20);
+  toast((sources.i + 1) + ' / ' + list.length + ' · ' + s.name + ' for “' + label + '”', '', { label: 'Keep', fn: () => {
+    if (state.project !== proj) return;
+    proj.sfxOverrides[label.toLowerCase()] = s.id; markDirty(); renderToolIf('cues');
+    if (state.editorMode === 'perform') renderPerform();
+  } });
+}
+function nextClip() {
+  const ready = finder.list.filter(c => c.wav);
+  if (!ready.length) return toast('The clips are still loading.');
+  const c = ready[(ready.findIndex(x => x.id === finder.playing) + 1) % ready.length];
+  ACTIONS['clip-play']($('[data-action="clip-play"][data-id="' + CSS.escape(c.id) + '"]'));
+}
+const HK_ACTIONS = { next: ['Play the next cue', ''], source: ['Play the next audio source', 'Tries another sound for the current cue. While finding clips, plays the next one.'], replay: ['Replay the last cue', ''], stop: ['Stop all sounds', ''] };
 const hkLabel = a => esc((state.settings.hotkeys || {})[a] || '—');
 function deckHTML() {
   const cues = deckCues(), next = cues[deck.i], timing = state.project.cueTiming || [];
   return '<div class="tool-section deck" id="deck-box"><h4>' + ic('zap') + 'Live cue deck</h4>' +
     '<div class="deck-next">' + (cues.length ? 'Next: <b>' + esc(next ? next.label : 'back to the first cue') + '</b> <span class="hint">' + Math.min(deck.i + 1, cues.length) + ' / ' + cues.length + '</span>' : '<span class="hint">No cues yet.</span>') + '</div>' +
     '<div class="row gap wrap"><button class="btn sm primary" data-action="deck-next">' + ic('play') + 'Next <kbd>' + hkLabel('next') + '</kbd></button>' +
+      '<button class="btn sm" data-action="deck-source" title="Try another sound for this cue">' + ic('wave') + 'Next source <kbd>' + hkLabel('source') + '</kbd></button>' +
       '<button class="btn sm" data-action="deck-replay">' + ic('refresh') + 'Replay <kbd>' + hkLabel('replay') + '</kbd></button>' +
       '<button class="btn sm ghost" data-action="deck-stop">' + ic('stop') + 'Stop <kbd>' + hkLabel('stop') + '</kbd></button>' +
       '<button class="btn sm ghost" data-action="deck-reset" title="Start again from the first cue">' + ic('history') + 'Restart</button></div>' +
@@ -1571,6 +1794,180 @@ function applyHotkeys() {
   });
 }
 
+// ================= online sound clips =================
+const clipApi = { search: api.clipSearch, get: api.clipGet, add: api.clipAdd, save: api.saveProject, wait: 4000 }; // swapped out by the self-test
+const TEST_TOP = 6;
+let finder = null; // the open search: { label, kind, cue, noCredit, list, status }
+const silentCues = () => { const seen = new Set(); return deckCues().filter(c => !cueMatch(c.label) && !seen.has(c.label.toLowerCase()) && seen.add(c.label.toLowerCase())); };
+const usedCredits = () => [...new Set(deckCues().map(c => cueMatch(c.label)).filter(m => m && m.source && m.source.license === 'by'))];
+const MAX_MINUTES = 20; // ponytail: the whole file is decoded in memory; stream it if anyone needs hour-long beds
+const secondsOf = blob => new Promise(res => {
+  const a = new Audio(), done = s => { URL.revokeObjectURL(a.src); res(s); };
+  a.preload = 'metadata'; a.onloadedmetadata = () => done(a.duration); a.onerror = () => done(0); setTimeout(() => res(0), 10000); a.src = URL.createObjectURL(blob);
+});
+/** Any audio file in, 24-bit 48 kHz WAV out: mono if both sides match, silence trimmed. o.level also matches loudness by ear. */
+async function toWav(data, o) {
+  o = o || {};
+  const secs = await secondsOf(new Blob([data]));
+  if (secs > MAX_MINUTES * 60 && secs !== Infinity) throw new Error('longer than ' + MAX_MINUTES + ' minutes');
+  if (!(secs > 0 && secs < Infinity) && data.length > 10485760) throw new Error('its length is not stated and it is larger than 10 MB'); // browser recordings often state none
+  const decode = rate => new OfflineAudioContext(1, 1, rate).decodeAudioData(data.slice().buffer).catch(() => { throw new Error('not an audio file Scripty can read'); });
+  const channels = b => Array.from({ length: b.numberOfChannels }, (_, i) => b.getChannelData(i));
+  const from = Math.min(96000, Wav.sourceRate(data)), piece = from * 10; // 10 s at a time keeps the window responsive
+  let ch = channels(await decode(from));
+  const power = ch.map(x => { let s = 0; for (let i = 0; i < x.length; i++) s += x[i] * x[i]; return s / x.length; });
+  const stats = { ...Clips.stats(ch[power.indexOf(Math.max(...power))], from), air: Wav.bandwidth(ch, from) }; // the louder side, before anything is changed
+  ch = Wav.fold(ch);
+  const rate = Wav.RATE;
+  if (rate !== from) for (const [i, x] of ch.entries()) { // our own resampler: the browser's is 1.4 to 6 dB down near the top
+    const out = new Float32Array(Math.ceil(x.length * rate / from));
+    for (let at = 0; at < out.length; at += piece) { Wav.resample(x, from, rate, out, at, at + piece); await sleep(0); }
+    ch[i] = out;
+  }
+  ch = Wav.trim(ch, rate, { leadDb: o.level ? -40 : -60 });
+  if (!ch[0].length) return { wav: null, stats };
+  if (o.level) ch = Wav.level(ch, -20);
+  return { wav: Wav.encode(ch, rate), stats };
+}
+const mb = n => (n / 1048576).toFixed(n < 10485760 ? 1 : 0) + ' MB';
+async function importSounds(btn) {
+  const files = await api.sfxPick(), failed = [], label = btn.innerHTML;
+  let before = 0, after = 0, added = 0;
+  btn.disabled = true;
+  try {
+    for (const f of files) {
+      btn.innerHTML = '<span class="spinner"></span> ' + (added + failed.length + 1) + ' / ' + files.length;
+      try {
+        const { wav } = await toWav(await api.sfxRead(f.token));
+        if (!wav) throw new Error('it is silent');
+        state.sfxLib = await api.sfxSave(f.token, wav);
+        added++; before += f.size; after += wav.length;
+      } catch (e) { failed.push(f.name + ' (' + cleanErr(e) + ')'); }
+    }
+  } finally { btn.disabled = false; btn.innerHTML = label; }
+  if (added) toast(added + (added === 1 ? ' sound' : ' sounds') + ' added as 24-bit WAV (' + mb(before) + ' → ' + mb(after) + ')', 'ok');
+  if (failed.length) toast('Not added: ' + failed.join(', '), 'err');
+  renderSounds(); renderToolIf('cues');
+  if (state.editorMode === 'perform') renderPerform();
+}
+/** Sounds added by an older version become optimized WAVs too. */
+async function optimizeLibrary() {
+  const todo = state.sfxLib.filter(s => s.file && s.opt !== 2 && s.opt !== -1), failed = [];
+  for (const s of todo) {
+    while (reader.token) await sleep(1000); // never compete with someone reading aloud
+    try { const { wav } = await toWav(await api.sfxRead(s.id)); if (!wav) throw new Error('silent'); state.sfxLib = await api.sfxReplace(s.id, wav); } catch { failed.push(s.name); state.sfxLib = await api.sfxReplace(s.id, null).catch(() => state.sfxLib); }
+  }
+  if (todo.length) { toast((todo.length - failed.length) + ' library sounds converted to optimized WAV.' + (failed.length ? ' Could not convert: ' + failed.join(', ') : ''), failed.length ? 'err' : 'ok'); if (state.view === 'sounds') renderSounds(); }
+}
+/** Download a candidate, measure it and make the exact WAV that would be stored, so a test plays the real thing. */
+async function testClip(c) {
+  if (c.stats || c.error) return;
+  // The job travels with every copy of the clip, so one that is still downloading is never fetched twice.
+  c.job = c.job || clipApi.get(c.id).then(d => toWav(d, { level: true })).catch(e => ({ error: cleanErr(e) }));
+  Object.assign(c, await c.job);
+}
+/** Search, then download and measure the most promising. Slow downloads hold nothing up: each is reported to onLate when it arrives. */
+async function bestClips(label, kind, noCredit, wait, onLate) {
+  const list = await clipApi.search(label, kind, { noCredit });
+  let ready = false;
+  const tests = list.slice(0, TEST_TOP).map(c => testClip(c).then(() => { if (ready && onLate) onLate(c); }));
+  await Promise.race([Promise.all(tests), sleep(wait)]);
+  ready = true;
+  return Clips.rank(label, kind, list);
+}
+const clipProblems = c => (c.stats ? Clips.verdict(c.stats).problems : []);
+async function addClip(c, label, cue, proj) {
+  const r = await clipApi.add(c.id, c.wav, label);
+  state.sfxLib = r.lib;
+  if (cue) { proj.sfxOverrides[cue.toLowerCase()] = r.id; if (proj === state.project) markDirty(); else await clipApi.save(proj); }
+  renderToolIf('cues');
+  if (state.view === 'sounds') renderSounds();
+  if (state.editorMode === 'perform') renderPerform();
+}
+function openFinder(label, kind, cue) {
+  openModal({ onClose: () => { finder = null; Sound.stopAll(); }, title: cue ? 'Find a clip for “' + cue + '”' : 'Find a real recording', wide: true, body: '<div id="clip-body"></div>',
+    actions: [{ label: 'Stop sound', onClick: () => { Sound.stopAll(); return false; } }, { label: 'Close', primary: true }] });
+  const f = finder = { label, kind, cue, proj: state.project, noCredit: false, list: [], status: '' };
+  return searchClips(f);
+}
+/** Clips belong to the project they were searched for, so leaving it ends the search. */
+function closeFinder() { if (finder) closeModal(); }
+async function searchClips(f) {
+  const run = f.run = {};
+  f.list = []; f.status = 'Searching and testing the best matches…'; renderFinder();
+  try {
+    const list = await bestClips(f.label, f.kind, f.noCredit, clipApi.wait, c => {
+      if (finder !== f || f.run !== run) return;
+      f.list = Clips.rank(f.label, f.kind, f.list.map(x => (x.id === c.id ? c : x)));
+      renderFinder();
+    });
+    if (f.run !== run || finder !== f) return; // a newer search owns the window, or it was closed
+    f.list = list; f.status = list.length ? '' : 'Nothing found. Try fewer or more common words.';
+  } catch (e) { if (f.run !== run || finder !== f) return; f.status = cleanErr(e); }
+  renderFinder();
+}
+function renderFinder() {
+  const host = $('#clip-body'), f = finder;
+  if (!host || !f) return;
+  const box = $('#clip-query'), typed = box && box.dataset.run === f.label ? box.value : f.label, focused = box && document.activeElement === box;
+  host.innerHTML = '<div class="row gap"><input class="input" id="clip-query" data-run="' + esc(f.label) + '" value="' + esc(typed) + '" spellcheck="false" aria-label="Search words"><button class="btn primary" data-action="clip-search">' + ic('search') + 'Search</button></div>' +
+    '<label class="mini" style="margin:8px 0"><input type="checkbox" id="clip-nocredit"' + (f.noCredit ? ' checked' : '') + '> Only clips that need no credit</label>' +
+    (f.status ? '<div class="hint">' + (f.status.endsWith('…') ? '<span class="spinner"></span> ' : '') + esc(f.status) + '</div>' : '') +
+    f.list.map((c, i) => '<div class="list-row' + (f.playing === c.id ? ' playing' : '') + '"><button class="round-play" data-action="clip-play" data-id="' + esc(c.id) + '" title="Test: hear it exactly as it will play">' + ic('play') + '</button>' +
+      '<div class="meta"><b>' + esc(c.title) + '</b><span>' + (c.seconds < 10 ? c.seconds.toFixed(1) : Math.round(c.seconds)) + ' s · ' + esc(c.creator) + ' · ' + esc(c.licenseName) + (c.license === 'by' ? ' (credit required)' : '') + '</span></div>' +
+      (i === 0 && c.stats && c.match >= Clips.GOOD ? '<span class="pill run">Best match</span>' : '') +
+      (c.error ? '<span class="pill err" title="' + esc(c.error) + '">Unavailable</span>' : clipProblems(c).map(p => '<span class="pill err">' + esc(p) + '</span>').join('') || (c.stats ? '<span class="pill ok" title="Measured: no distortion, good level">Tested</span>' : c.job ? '<span class="pill" title="Still downloading">Loading</span>' : '')) +
+      (c.quality >= 8 && !c.error ? '<span class="pill" title="Full bandwidth and a quiet background">HQ</span>' : '') +
+      '<button class="btn sm" data-action="clip-use" data-id="' + esc(c.id) + '"' + (c.error || (c.stats && !c.wav) ? ' disabled' : '') + '>' + (f.cue ? 'Use' : 'Add') + '</button></div>').join('') +
+    (f.list.length ? '<div class="hint">Free recordings from Freesound, found through Openverse. Ranked by how well they match, then measured for distortion, level and silence. Stored as 24-bit 48 kHz WAV: loudness matched by ear, silence trimmed. <b>' + hkLabel('source') + '</b> plays the next one.</div>' : '');
+  if (focused) { const q = $('#clip-query'); q.focus(); q.setSelectionRange(q.value.length, q.value.length); }
+}
+Object.assign(ACTIONS, {
+  'find-clips': el => openFinder(el.dataset.label, el.dataset.kind === 'music' ? 'music' : 'sfx', el.dataset.cue ? el.dataset.label : ''),
+  'clip-board-search': () => { const q = $('#clip-q').value.trim(); return q ? openFinder(q, 'sfx', '') : toast('Describe the sound first.'); },
+  'clip-search': () => { const q = $('#clip-query').value.trim(); if (!q) return; finder.label = q; finder.noCredit = $('#clip-nocredit').checked; return searchClips(finder); },
+  'clip-play': async el => {
+    const f = finder, c = f && f.list.find(x => x.id === el.dataset.id);
+    if (!c) return;
+    Sound.stopAll();
+    if (!c.stats) { el.disabled = true; await testClip(c); el.disabled = false; if (finder !== f) return; if (c.error) renderFinder(); }
+    if (!c.wav) return toast(c.error || 'This clip is silent.', 'err');
+    f.playing = c.id;
+    $$('#clip-body .list-row').forEach(r => r.classList.toggle('playing', r.contains($('#clip-body [data-action="clip-play"][data-id="' + CSS.escape(c.id) + '"]'))));
+    const url = URL.createObjectURL(new Blob([c.wav], { type: 'audio/wav' }));
+    Sound.play({ id: 'clip-test', url }, 20).then(() => URL.revokeObjectURL(url));
+  },
+  'clip-use': async el => {
+    const f = finder, c = f && f.list.find(x => x.id === el.dataset.id);
+    if (!c) return;
+    el.disabled = true;
+    await testClip(c); // a clip further down the list has not been measured yet
+    if (!c.wav) { renderFinder(); return toast(c.error || 'This clip is silent.', 'err'); }
+    await addClip(c, f.cue || f.label, f.cue, f.proj);
+    if (finder === f) closeFinder();
+    toast('“' + c.title + '” ' + (f.cue ? 'now plays for “' + f.cue + '”' : 'added to your library') + (c.license === 'by' ? '. Credit the creator when you publish (Copy credits).' : ''), 'ok');
+  },
+  'find-all-clips': async el => {
+    const proj = state.project, todo = silentCues(), missed = [];
+    let done = 0, added = 0;
+    el.disabled = true;
+    for (const c of todo) {
+      if (state.project !== proj) break;
+      el.innerHTML = '<span class="spinner"></span> ' + (++done) + ' / ' + todo.length;
+      let list;
+      try { list = await bestClips(c.label, c.kind === 'music' ? 'music' : 'sfx', false, clipApi.wait * 8); } catch (e) { toast(cleanErr(e), 'err'); break; } // offline or busy: the rest would fail too
+      const best = list.find(c => c.wav && c.match >= Clips.GOOD); // the best one that has arrived and passed
+      if (best) { await addClip(best, c.label, c.label, proj); added++; } else missed.push(c.label);
+    }
+    renderToolIf('cues');
+    if (done) toast(added + (added === 1 ? ' clip' : ' clips') + ' added.' + (missed.length ? ' No close match for: ' + missed.join(', ') + '. Use Find to choose one yourself.' : ' Press play to test them.'), added ? 'ok' : '');
+  },
+  'copy-credits': () => {
+    const list = usedCredits();
+    navigator.clipboard.writeText(list.map(s => s.source.credit || '"' + s.source.title + '" by ' + s.source.creator + ', ' + s.source.licenseName + ' ' + s.source.licenseUrl).map((t, i) => t + ' ' + list[i].source.page).join('\n'));
+    toast('Credits copied. Paste them into your description.', 'ok');
+  },
+});
 async function generateSound(desc, btn) {
   desc = String(desc || '').trim();
   if (!desc) return toast('Describe the sound first.');
@@ -1581,7 +1978,8 @@ async function generateSound(desc, btn) {
   if (out) out.innerHTML = '<span class="spinner"></span> ' + esc(pname(m.provider)) + ' is designing “' + esc(desc) + '”…';
   try {
     const p = K.soundRecipePrompt(desc);
-    const ask = () => callAI(m, p.system, p.user, null, null, { temperature: 0.7, maxTokens: 4000 });
+    // Stop sequences could cut the JSON, and a fixed seed would make the retry repeat the same garbled answer.
+    const ask = () => callAI(m, p.system, p.user, null, null, { temperature: 0.7, maxTokens: 8192, stop: '', seed: null });
     let recipe;
     try { recipe = K.parseSoundRecipe(await ask()); }
     catch { if (out) out.innerHTML = '<span class="spinner"></span> That design came back garbled — asking again…'; recipe = K.parseSoundRecipe(await ask()); } // small models: one retry
@@ -1597,7 +1995,7 @@ async function generateSound(desc, btn) {
   finally { if (btn) btn.disabled = false; }
 }
 Object.assign(ACTIONS, {
-  'deck-next': () => deckNext(), 'deck-replay': () => deckReplay(), 'deck-stop': () => deckStop(),
+  'deck-next': () => deckNext(), 'deck-source': () => nextSource(), 'deck-replay': () => deckReplay(), 'deck-stop': () => deckStop(),
   'deck-reset': () => { deck.i = 0; deck.last = -1; renderDeck(); },
   'deck-rec': () => {
     if (deck.rec) {
@@ -1930,7 +2328,7 @@ function remoteSnapshot() {
     cues: a.cues.filter(c => c.kind !== 'pause' && !seen.has(c.label.toLowerCase()) && seen.add(c.label.toLowerCase()))
       .map(c => { const m = cueMatch(c.label); return { label: c.label, kind: c.kind, match: m ? m.name : null }; }),
     library: state.sfxLib.map(s => ({ id: s.id, name: s.name })),
-    reading: state.reading, readingNow: state.reading ? state.readingNow || '' : '',
+    reading: state.reading || !!reader.token, readingNow: state.reading || reader.token ? state.readingNow || '' : '',
     prompter: { open: !$('#prompter').classList.contains('hidden'), playing: pr.playing, speed: Number($('#pr-speed').value) },
     generating: !!state.genRun, busy: state.liveRuns.size > 0,
     live: live ? { name: live.name, words: K.countWords(live.text), tail: live.text.slice(-1500) } : null,
@@ -2013,6 +2411,7 @@ async function init() {
   api.onHotkey(runHotkey);
   applyHotkeys().catch(() => {});
   api.onRemoteCommand(cmd => { try { handleRemote(cmd); } catch (e) { toast(cleanErr(e), 'err'); } });
+  optimizeLibrary();
   await refreshRemoteProjects();
   await refreshRemoteStatus();
   setInterval(pushRemote, 500);
@@ -2065,12 +2464,300 @@ window.__scripty = {
     $('#mm-list [data-model="claude-opus-5-5"]').click();
     ok(state.settings.engine.single.model === 'claude-opus-5-5' && !$('#mm-list'), 'model picker saves the pick and closes');
     state.settings.engine.single.model = ''; renderBrief();
+    // ASMR scene & lore: typed in the brief, sent in the prompt, and never lost when the cast shrinks
+    const keepBrief = JSON.parse(JSON.stringify(brief())), type = (sel, v) => { const el = $(sel); el.value = v; el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); };
+    ok(!$('[data-bind="brief.scene.location"]') && !$('.char-lore'), 'scene card only for ASMR');
+    brief().type = 'asmr'; renderBrief();
+    type('[data-bind="brief.scene.location"]', 'a LIGHTHOUSE'); type('[data-bind="brief.scene.describe"]', 'feel SAFE'); type('[data-bind="brief.scene.context"]', 'SHIPWRECK');
+    type('[data-bind="brief.characters.1.lore"]', 'SECRETKEEPER');
+    const sent = () => K.buildPrompt(buildBriefForAI(true)).user;
+    ok(['LIGHTHOUSE', 'SAFE', 'SHIPWRECK', 'SECRETKEEPER'].every(x => sent().includes(x)), 'scene and lore are sent');
+    ACTIONS.people({ dataset: { d: '-1' } });
+    ok(!sent().includes('SECRETKEEPER') && $$('.char-lore').length === 1, 'a removed person is not sent');
+    ACTIONS.people({ dataset: { d: '1' } });
+    ok(sent().includes('SECRETKEEPER') && $$('.char-lore')[1].value === 'SECRETKEEPER', 'their lore comes back');
+    ACTIONS.people({ dataset: { d: '1' } }); type('[data-bind="brief.characters.2.lore"]', 'OFFSTAGE'); type('[data-bind="brief.characters.2.name"]', 'Nobody');
+    ACTIONS['detect-cast']();
+    ok(['SECRETKEEPER', 'OFFSTAGE'].every(x => brief().characters.some(c => c.lore === x)) && brief().people === 2, 'detecting the cast keeps lore');
+    ok(normalizeProject({ brief: { type: 'asmr', scene: 'junk', characters: [{ name: 'A' }] } }).brief.scene.location === '' && normalizeProject({}).brief.scene.context === '', 'older projects load');
+    // one words-per-minute, shown in both places; out-of-range numbers are corrected on screen
+    type('#reader-wpm', '120');
+    ok(brief().wpm === 120 && $('#brief-body [data-bind="brief.wpm"]').value === '120' && targetPlan().wpm === 120, 'reader pace drives the length');
+    type('#reader-wpm', '9');
+    ok(brief().wpm === 40 && $('#reader-wpm').value === '40', 'pace is clamped where the user sees it');
+    type('#reader-wpm', '');
+    ok(wpm() === 95 && $('#reader-wpm').placeholder === '95', 'blank pace = the ASMR default');
+    type('#reader-wpm', '110'); type('[data-bind="brief.type"]', 'podcast');
+    ok(brief().type === 'podcast' && wpm() === 110 && $('#reader-wpm').value === '110', 'changing the script type keeps your pace: ' + wpm());
+    state.project.brief = keepBrief; renderBrief(); refreshAnalysis();
+    const readerErr = await this.readerCheck();
+    ok(!readerErr, 'reader: ' + readerErr);
+    const clipErr = await this.clipCheck();
+    ok(!clipErr, 'clips: ' + clipErr);
+    // the sound engine itself, rendered for real: nothing clips, textures are stereo, and stop fades instead of clicking
+    const peakOf = b => Math.max(...[0, 1].map(c => b.getChannelData(c).reduce((m, v) => Math.max(m, Math.abs(v)), 0)));
+    const width = b => { const l = b.getChannelData(0), r = b.getChannelData(1); let d = 0, s = 0; for (let i = 0; i < l.length; i++) { d += (l[i] - r[i]) ** 2; s += l[i] ** 2 + r[i] ** 2; } return d / s; };
+    const boom = await Sound.renderTest(['boom'], 1), rain = await Sound.renderTest(['rain'], 1), all = await Sound.renderTest(['thunder', 'boom', 'knock', 'drumroll', 'rain', 'applause'], 1);
+    ok(peakOf(boom) <= 1 && peakOf(all) <= 1 && peakOf(all) > 0.85, 'nothing clips, alone or together: ' + peakOf(boom).toFixed(3) + ' ' + peakOf(all).toFixed(3));
+    ok(width(rain) > 0.05 && width(rain) < 0.6, 'textures are stereo but hold together in mono: ' + width(rain).toFixed(2));
+    const cutOff = await Sound.renderTest(['rain'], 1, 1), x = cutOff.getChannelData(0), jump = (a, b) => { let m = 0; for (let i = a; i < b; i++) m = Math.max(m, Math.abs(x[i] - x[i - 1])); return m; };
+    ok(x.subarray(52800, 57600).every(v => Math.abs(v) < 1e-3) && x.subarray(40000, 47900).some(v => Math.abs(v) > 0.01) && x.subarray(48048, 48240).some(v => Math.abs(v) > 1e-3) && jump(47900, 50400) < 1.6 * jump(40000, 47900), 'stopping fades out without a click');
+    ok(Sound.has('rain') && Sound.renderTest !== undefined && peakOf(await Sound.renderTest(['rain'], 1)) > 0.05, 'and can be rendered again');
+    // hotkeys: the next audio source
+    const keep2 = { ov: state.project.sfxOverrides, lib: state.sfxLib, text: editor().value, play: Sound.play, hk: { ...state.settings.hotkeys }, toasts: $('#toasts').innerHTML }, heard = [];
+    const press = key => document.body.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+    Sound.play = t => { heard.push(t.id); return sleep(1); };
+    state.project.sfxOverrides = {}; state.settings.hotkeys.global = false;
+    ok(state.settings.hotkeys.source === 'F7', 'the key exists by default');
+    ok(withDefaults({ hotkeys: { next: 'F7' } }).hotkeys.source === '', 'and never takes a key already in use');
+    state.sfxLib = [{ id: 'k1', name: 'Knock one', keywords: ['door knock'] }, { id: 'k2', name: 'Knock two', keywords: ['knock'] }];
+    editor().value = '[SFX: door knock]\n[SFX: zzqx]'; refreshAnalysis(); deck.i = 0; deck.last = -1; lastCue = '';
+    press('F7'); const first = heard.at(-1);
+    ok(first === 'k2', 'before anything played it offers the next cue’s alternatives: ' + heard.join());
+    heard.length = 0; press('F9'); ok(heard.join() === 'k1', 'the next-cue key still plays the cue: ' + heard.join());
+    const n = cueSources('door knock').length; heard.length = 0; for (let i = 0; i < n; i++) press('F7');
+    ok(n >= 3 && new Set(heard).size === n && heard.at(-1) === 'k1', 'each press plays another source, then starts over: ' + heard.join());
+    ok(cueMatch('door knock').id === 'k1', 'listening changes nothing');
+    heard.length = 0; document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'F7', repeat: true, bubbles: true })); ok(!heard.length, 'holding the key does not machine-gun');
+    press('F7'); [...$$('#toasts button')].find(b => b.textContent === 'Keep').click();
+    ok(cueMatch('door knock').id === 'k2' && state.project.sfxOverrides['door knock'] === 'k2', 'Keep assigns the one being heard');
+    heard.length = 0; playCueLabel('zzqx'); lastCue = 'zzqx'; press('F7'); ok(!heard.length && $('#toasts').textContent.includes('Find more'), 'no other source: offers to find one');
+    await setView('settings');
+    ok($$('[data-action="hk-capture"]').map(b => b.dataset.a).join() === 'next,source,replay,stop', 'the key can be changed in Settings');
+    $('[data-action="hk-capture"][data-a="source"]').click(); press('F9');
+    ok(state.settings.hotkeys.source === 'F9' && state.settings.hotkeys.next === '', 'a key belongs to one action only');
+    await setView('studio');
+    Object.assign(state.settings.hotkeys, keep2.hk); state.project.sfxOverrides = keep2.ov; state.sfxLib = keep2.lib; Sound.play = keep2.play; editor().value = keep2.text; refreshAnalysis(); deck.i = 0; deck.last = -1; lastCue = ''; $('#toasts').innerHTML = keep2.toasts; applyHotkeys();
+    // generation settings: every one has a control, a blank box means "model default", and every AI call sends them all
+    await setView('settings');
+    const keep = { ...state.settings };
+    const put = (id, v) => { const el = $('#ai-' + id); el.value = v; el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); };
+    for (const k of AI_KEYS) ok(k === 'maxTokens' || $('#ai-' + k), 'control for ' + k);
+    for (const pr of Object.values(state.providers)) for (const k of pr.params) ok(AI_KEYS.includes(k), 'setting for ' + pr.id + '.' + k);
+    put('temperature', '0'); put('seed', '0'); put('topP', '0.9'); put('effort', 'high'); put('stop', 'END');
+    let a = aiParams({});
+    ok(a.temperature === 0 && a.seed === 0 && a.topP === 0.9 && a.effort === 'high' && a.stop === 'END' && a.maxTokens > 0, 'settings reach the request: ' + JSON.stringify(a));
+    put('temperature', ''); put('topP', '5'); ok($('#ai-topP').value === '0.9', 'a refused value does not stay on screen: ' + $('#ai-topP').value);
+    a = aiParams({ seed: null, maxTokens: 9 });
+    ok(a.temperature === null && a.topP === 0.9 && a.seed === null && a.maxTokens === 9, 'blank = default, out of range refused, overrides win: ' + JSON.stringify(a));
+    for (const k of AI_KEYS) state.settings[k] = keep[k];
+    saveSettings(); await setView('studio');
     const p = K.buildPrompt(buildBriefForAI(true));
     ok(p.user.includes('Alex') && p.user.includes('words'), 'prompt built from brief');
     if (errs.length) { console.error('selfTest: ' + errs.join('; ')); return errs.join('; '); }
     return true;
   },
+  /** The clip finder end to end with a fake library and real audio decoding. No network. */
+  async clipCheck() {
+    const errs = [], ok = (c, m) => { if (!c) errs.push(m); };
+    const keep = { ...clipApi }, play0 = Sound.play, lib0 = state.sfxLib, text = editor().value, ov0 = state.project.sfxOverrides, toast0 = $('#toasts').innerHTML;
+    const wav = f => { // one second, 16-bit mono
+      const n = 8000, b = new DataView(new ArrayBuffer(44 + n * 2)), str = (o, s) => [...s].forEach((c, i) => b.setUint8(o + i, c.charCodeAt(0)));
+      str(0, 'RIFF'); b.setUint32(4, 36 + n * 2, true); str(8, 'WAVEfmt '); b.setUint32(16, 16, true); b.setUint16(20, 1, true); b.setUint16(22, 1, true); b.setUint32(24, n, true); b.setUint32(28, n * 2, true); b.setUint16(32, 2, true); b.setUint16(34, 16, true); str(36, 'data'); b.setUint32(40, n * 2, true);
+      for (let i = 0; i < n; i++) b.setInt16(44 + i * 2, 32767 * f(i / n), true);
+      return new Uint8Array(b.buffer);
+    };
+    const tone = a => t => a * Math.sin(2 * Math.PI * 440 * t), DATA = { silent: wav(() => 0), late: wav(t => (t < 0.5 ? 0 : 0.6 * Math.sin(2 * Math.PI * 440 * t))), fine: wav(tone(0.1)), off: wav(tone(0.1)) };
+    const clip = (id, title, o) => ({ id, title, seconds: 1, creator: '<b>Ann</b>', license: 'cc0', licenseName: 'CC0', licenseUrl: '', page: 'https://freesound.org/x', credit: 'C ' + id, tags: [], score: 0, ...o });
+    const gets = [], adds = [], plays = [], heardRows = [];
+    clipApi.search = async (label, kind, o) => { if (label === 'offline') throw new Error('Could not reach the sound library.'); if (label === 'nothing') return [];
+      return label.includes('zzqx') ? [clip('off', 'Dog bark')] : [clip('silent', 'Zither gliss'), clip('late', 'Zither gliss', { license: 'by', licenseName: 'CC BY 4.0' }), clip('broken', 'Zither gliss'), clip('off', 'Dog bark')].filter(c => !(o && o.noCredit) || c.license !== 'by'); };
+    clipApi.get = async id => { gets.push(id); if (id === 'broken') throw new Error('gone'); return DATA[id]; };
+    const pcm = w => Float32Array.from({ length: (w.length - 44) / 3 }, (_, i) => ((w[44 + i * 3] | w[45 + i * 3] << 8 | w[46 + i * 3] << 16) << 8 >> 8) / 8388608);
+    const db = w => { const x = pcm(w); return 10 * Math.log10(x.reduce((s, v) => s + v * v, 0) / x.length); };
+    clipApi.add = async (id, wav, label) => { adds.push({ id, label, loud: Wav.loudness([pcm(wav)]), ...Wav.check(wav) }); return { id: 'lib-' + id, lib: [...state.sfxLib, { id: 'lib-' + id, name: id, volume: 1, opt: 2, keywords: [label], path: 'C:/x/' + id + '.wav', source: clip(id, id, { license: 'by', licenseName: 'CC BY 4.0' }) }] }; };
+    Sound.play = (t, max) => { plays.push({ ...t, max }); return sleep(1); };
+    const rows = () => $$('#clip-body .list-row').map(r => r.querySelector('[data-action="clip-play"]').dataset.id + ':' + [...r.querySelectorAll('.pill')].map(p => p.textContent).join('+'));
+    try {
+      // the converter, on real decoding: what it keeps and what it drops
+      const N = 48000, make = f => Float32Array.from({ length: N }, (_, i) => f(i / N, i)), hz = (a, f) => t => a * Math.sin(2 * Math.PI * f * t);
+      const conv = async (chs, o) => { const r = await toWav(Wav.encode(chs, N), o); return { ...Wav.check(r.wav), bytes: r.wav.length, db: db(r.wav) }; };
+      const low = make(hz(0.3, 440)), air = make(t => hz(0.3, 440)(t) + hz(0.02, 19000)(t)), noise = make(() => Math.random() * 0.4 - 0.2);
+      let w = await conv([low, low]);
+      ok(w.rate === 48000 && w.channels === 1 && w.bytes < 150000, 'a dual-mono sound is stored once: ' + w.rate + '/' + w.channels + '/' + w.bytes);
+      ok(Math.abs(w.db - 20 * Math.log10(0.3 / Math.SQRT2)) < 0.3, 'your own files keep their loudness: ' + w.db);
+      w = await conv([low, make(hz(0.3, 660))]); ok(w.channels === 2, 'binaural stereo is kept');
+      // what matters is what comes out of the speakers: decode the stored file the way the player does and compare every octave
+      for (const rate of [8000, 22050, 44100, 48000]) for (const k of [0.1, 0.3, 0.44]) {
+        const f = rate * k, src = Wav.encode([Float32Array.from({ length: rate }, (_, i) => 0.3 * Math.sin(2 * Math.PI * f * i / rate))], rate), r = await toWav(src);
+        const heard = (await new OfflineAudioContext(1, 1, 48000).decodeAudioData(r.wav.slice().buffer)).getChannelData(0).subarray(4000, 40000);
+        const change = 20 * Math.log10(Math.sqrt(heard.reduce((s, v) => s + v * v, 0) / heard.length) / (0.3 / Math.SQRT2));
+        ok(Math.abs(change) < 0.2, rate + ' Hz source, ' + Math.round(f) + ' Hz tone is heard ' + change.toFixed(1) + ' dB off');
+        let c = 0, q = 0, p = 0; heard.forEach((v, i) => { const w = 2 * Math.PI * f * i / 48000; c += v * Math.cos(w); q += v * Math.sin(w); p += v * v; });
+        const rest = 10 * Math.log10(Math.max(1e-12, 1 - 2 * (c * c + q * q) / (heard.length * p)));
+        ok(rest < -45, rate + ' Hz source, ' + Math.round(f) + ' Hz tone comes with ' + rest.toFixed(0) + ' dB of something else');
+      }
+      ok((await toWav(Wav.encode([air], N))).stats.air >= 15000 && (await toWav(Wav.encode([low], N))).stats.air === 0, 'bandwidth is measured');
+      ok((await toWav(Wav.encode([new Float32Array(N)], N))).wav === null, 'a silent file has no WAV');
+      for (const junk of [new Uint8Array(0), new TextEncoder().encode('<html>not audio</html>')]) { let m = ''; try { await toWav(junk); } catch (e) { m = e.message; } ok(/not an audio file/.test(m), 'junk is refused: ' + m); }
+      // playing a WAV from memory really works with this page's security policy
+      const url = URL.createObjectURL(new Blob([Wav.encode([low.map(v => v * 0)], N)], { type: 'audio/wav' })), t1 = performance.now();
+      Sound.play = play0; await Sound.play({ id: 'blob-test', url }, 3); ok(performance.now() - t1 > 500, 'a WAV in memory plays: ' + Math.round(performance.now() - t1) + ' ms'); URL.revokeObjectURL(url);
+      Sound.play = (t, max) => { plays.push({ ...t, max }); return sleep(1); };
+      state.project.sfxOverrides = {};
+      setEditorMode('edit'); await setView('studio'); setTool('cues');
+      editor().value = '[SFX: crystal zither gliss]\n[SFX: zzqx wobble]\n[SFX: door knock]'; refreshAnalysis();
+      ok($$('[data-action="find-clips"]').length === 3 && /2 unmatched/.test($('[data-action="find-all-clips"]').textContent), 'every cue can be searched; unmatched ones are counted: ' + silentCues().length);
+      await openFinder('zither gliss', 'sfx', 'crystal zither gliss');
+      ok(rows().join(' ') === 'late:Best match+Tested off:Tested silent:Silent broken:Unavailable', 'tested and ranked: ' + rows().join(' '));
+      ok(!$('#clip-body .meta b b') && !$('#clip-body .meta span b'), 'titles and creators are shown as text');
+      ok(gets.length === 4, 'the best ones were downloaded');
+      $('[data-action="clip-play"][data-id="late"]').click(); await sleep(30);
+      ok(plays.length === 1 && /^blob:/.test(plays[0].url), 'test plays the WAV that would be stored: ' + JSON.stringify(plays[0]));
+      ok(gets.length === 4, 'testing again does not download again');
+      plays.length = 0; for (let i = 0; i < 3; i++) { document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'F7', bubbles: true })); await sleep(30); heardRows.push($('#clip-body .list-row.playing [data-action="clip-play"]').dataset.id); }
+      ok(plays.length === 3 && heardRows.join() === 'off,late,off', 'the source key walks through the tested clips: ' + heardRows.join());
+      $('#clip-nocredit').checked = true; $('#clip-nocredit').dispatchEvent(new Event('change', { bubbles: true })); await sleep(200);
+      ok(rows().every(r => !r.startsWith('late')), 'no-credit filter: ' + rows().join(' '));
+      await openFinder('zither gliss', 'sfx', 'crystal zither gliss');
+      $('[data-action="clip-use"][data-id="late"]').click(); await sleep(60);
+      ok(adds.length === 1 && adds[0].label === 'crystal zither gliss' && adds[0].rate === 48000 && adds[0].channels === 1 && Math.abs(adds[0].seconds - 0.52) < 0.04 && Math.abs(adds[0].loud + 20) < 0.6, 'use stores a 48 kHz 24-bit WAV, matched by ear, past its silence: ' + JSON.stringify(adds));
+      ok(cueMatch('crystal zither gliss').id === 'lib-late' && !$('#clip-body') && silentCues().length === 1, 'the cue now plays the clip');
+      ok(/Copy credits \(1\)/.test($('#tool-body').textContent), 'credit is offered');
+      await ACTIONS['find-all-clips']($('[data-action="find-all-clips"]'));
+      ok(adds.length === 1 && silentCues().length === 1, 'a poor match is never added by itself');
+      editor().value = '[SFX: a soft zither gliss]'; state.sfxLib = []; state.project.sfxOverrides = {}; refreshAnalysis();
+      await ACTIONS['find-all-clips']($('[data-action="find-all-clips"]'));
+      ok(adds.length === 2 && adds[1].id === 'late' && !silentCues().length, 'one click fills a silent cue with the best tested clip: ' + JSON.stringify(adds[1]));
+      // a slow download must not hold up the others, is fetched once, and takes its place when it arrives
+      let release; const get0 = clipApi.get, wait0 = clipApi.wait;
+      clipApi.wait = 150; clipApi.get = async id => { if (id === 'late') { gets.push('slow'); await new Promise(r => { release = r; }); } return get0(id); };
+      const ts = performance.now(); gets.length = 0; await openFinder('zither gliss', 'sfx', '');
+      ok(performance.now() - ts < 1500 && rows().some(r => r === 'off:Tested') && rows().includes('late:Loading'), 'a slow clip does not block the rest: ' + Math.round(performance.now() - ts) + ' ms ' + rows().join(' '));
+      $('[data-action="clip-play"][data-id="late"]').click(); await sleep(30);
+      ok(gets.filter(g => g === 'slow').length === 1, 'pressing play on it does not download it twice');
+      $('#clip-query').value = 'half typed';
+      release(); await sleep(300);
+      ok(rows()[0] === 'late:Best match+Tested', 'it takes its place when it arrives: ' + rows().join(' '));
+      ok($('#clip-query').value === 'half typed', 'and does not disturb what is being typed');
+      await openFinder('zither gliss', 'sfx', ''); const stale = release; await openFinder('nothing', 'sfx', ''); stale(); await sleep(150);
+      ok(!rows().length, 'a late clip never lands in a newer search: ' + rows().join(' '));
+      // switching project closes the finder; a clip still on its way goes to the project it was chosen for
+      const projA = state.project, saved = [], save0 = clipApi.save; clipApi.save = async p => { saved.push(p.id); };
+      await openFinder('zither gliss', 'sfx', 'my cue'); $('[data-action="clip-use"][data-id="late"]').click(); await sleep(30);
+      const projB = normalizeProject({ ...newProject('asmr') }); state.project = projB; closeFinder();
+      release(); await sleep(300);
+      ok(!$('#clip-body') && !finder, 'finder closed');
+      ok(projA.sfxOverrides['my cue'] === 'lib-late' && !projB.sfxOverrides['my cue'] && saved.join() === projA.id, 'the override is in the right project: ' + JSON.stringify([projA.sfxOverrides, projB.sfxOverrides, saved.length]));
+      state.project = projA; clipApi.save = save0;
+      // however the finder is closed, the sound stops and nothing starts playing afterwards
+      for (const how of ['[data-close]', 'esc', '.backdrop']) {
+        await openFinder('zither gliss', 'sfx', ''); const n = plays.length, before = release;
+        $('[data-action="clip-play"][data-id="late"]').click(); await sleep(20);
+        if (how === 'esc') document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        else if (how === '.backdrop') $('.backdrop').dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); else $(how).click();
+        ok(!finder && !$('#clip-body'), 'closed and released by ' + how);
+        before(); await sleep(200); ok(plays.length === n, 'nothing plays after closing by ' + how);
+      }
+      // filling cues: a slow clip at the top must not turn a good tested one into "no match"
+      const search0 = clipApi.search, ov1 = state.project.sfxOverrides, lib1 = state.sfxLib, text1 = editor().value; adds.length = 0;
+      clipApi.search = async () => [clip('late', 'Zither gliss'), clip('fine', 'Zither gliss', { license: 'by' })]; clipApi.wait = 40;
+      state.sfxLib = []; state.project.sfxOverrides = {}; editor().value = '[SFX: zither gliss]'; refreshAnalysis();
+      await ACTIONS['find-all-clips']($('[data-action="find-all-clips"]')); release();
+      ok(adds.map(a => a.id).join() === 'fine' && !silentCues().length, 'the best tested clip is used: ' + adds.map(a => a.id).join());
+      clipApi.search = search0; state.sfxLib = lib1; state.project.sfxOverrides = ov1; editor().value = text1; refreshAnalysis();
+      clipApi.get = get0; clipApi.wait = wait0;
+      for (const [q, want] of [['offline', /Could not reach/], ['nothing', /Nothing found/]]) { await openFinder(q, 'sfx', ''); ok(want.test($('#clip-body').textContent), q + ': ' + $('#clip-body').textContent.slice(0, 80)); }
+    } catch (e) { errs.push(e.message); } finally {
+      Object.assign(clipApi, keep); Sound.play = play0; state.sfxLib = lib0; state.project.sfxOverrides = ov0; editor().value = text; refreshAnalysis();
+      $('#modal-root').innerHTML = ''; $('#toasts').innerHTML = toast0; finder = null; setTool('runs');
+    }
+    return errs.join(' | ');
+  },
+  /** Runs the real reader on a small script with the sound engine stubbed. Returns '' or what went wrong. */
+  async readerCheck() {
+    const errs = [], ok = (c, m) => { if (!c) errs.push(m); };
+    const text = editor().value, wpm0 = brief().wpm, sfx0 = state.settings.readSfx, play0 = Sound.play, toast0 = $('#toasts').innerHTML;
+    const played = [];
+    Sound.play = t => { played.push({ id: t.id, t: performance.now() }); return sleep(150); };
+    const word = () => { const h = CSS.highlights.get('reader'); return h ? [...h][0].toString() : ''; };
+    const near = (ms, want, m) => ok(Math.abs(ms - want) < Math.max(120, want * 0.06), m + ': ' + Math.round(ms) + ' ms, expected ' + want);
+    const load = t => { readerStop(); editor().value = t; refreshAnalysis(); played.length = 0; };
+    try {
+      setEditorMode('perform');
+      state.settings.readSfx = true; brief().wpm = 300; // 200 ms a word
+      load('ALEX: (softly) one **two** three four\n[SFX: page turn]\n[SFX: door knock]\n[PAUSE 1s]\nSAM: five [SFX: rain] six\n[SFX: zzqx unmatched]');
+      let t0 = performance.now(), run = readerStart();
+      await sleep(100); ok(word() === 'one', 'starts on the first spoken word, not the direction: ' + word());
+      await sleep(200); ok(word() === 'two', 'moves on at the set pace: ' + word());
+      await run;
+      near(performance.now() - t0, 800 + 150 + 1000 + 400, 'whole script');
+      ok(played.map(p => p.id).join() === 'paper,knock,rain', 'every matched sound once, in order: ' + played.map(p => p.id).join());
+      near(played[0].t - t0, 800, 'first sound when its line is reached');
+      ok(played[1].t - played[0].t >= 140, 'back-to-back sounds take turns');
+      near(played[2].t - played[1].t, 1200, 'a sound inside a line lands between its words');
+      ok(!reader.token && !readerActive() && !word(), 'ends clean');
+      // drift: 40 words must take 40 x the word length
+      // (a busy main thread makes every timer late, which is what used to add up)
+      const busy = setInterval(() => { const e = performance.now() + 30; while (performance.now() < e); }, 45);
+      load('ALEX: ' + 'word '.repeat(30)); brief().wpm = 320; t0 = performance.now(); await readerStart(); clearInterval(busy);
+      ok(Math.abs(performance.now() - t0 - 30 * 187.5) < 120, 'no drift over 30 words: ' + Math.round(performance.now() - t0 - 30 * 187.5) + ' ms off');
+      // pause keeps the place, resume continues, a new pace applies at once
+      load('ALEX: one two three four five six seven eight'); brief().wpm = 300;
+      run = readerStart(); await sleep(300); readerPause(); await run;
+      const w = reader.w; await sleep(300);
+      ok(w === 1 && reader.w === w && word() === 'two' && $('[data-action="reader-play"]').textContent === 'Resume', 'pause holds the place: ' + w + ' ' + word());
+      setWpm(60); run = readerStart(); await sleep(250); ok(reader.w === 1, 'slower pace holds the word');
+      setWpm(320); await sleep(60); ok(reader.w === 2, 'a faster pace applies mid-word: ' + reader.w);
+      ok(word() === 'three', 'the mark survives the re-render: ' + word());
+      // Space and arrows
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true })); await run;
+      ok(!reader.token && readerActive(), 'Space pauses');
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })); ok(brief().wpm === 315, 'arrow changes the pace: ' + brief().wpm);
+      readerStop(); ok(!readerActive(), 'stop resets');
+      // pausing before the first word has gone by still counts as paused
+      load('[PAUSE 5s]\nALEX: one two'); run = readerStart(); await sleep(60); readerPause(); await run;
+      ok(readerActive() && $('[data-action="reader-play"]').textContent === 'Resume', 'paused at the very start');
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true })); await sleep(30); ok(!!reader.token, 'Space resumes from the very start');
+      readerStop(); await sleep(60); ok(!readerActive(), 'and stop clears it');
+      // with nothing running, a click on a line starts what was used last: the reader here, the table read after a table read
+      load('ALEX: one two\n\nSAM: three four five six'); $$('#perform .blk.speech')[1].click(); await sleep(80);
+      ok(!!reader.token && !state.reading && word() === 'three', 'an idle click reads from that line: ' + word());
+      readerStop(); await sleep(60); tableRead(0); stopRead(); $$('#perform .blk.speech')[1].click(); await sleep(30);
+      ok(state.reading && !reader.token, 'after a table read it is the table read'); stopRead(); readMode = 'reader';
+      // jump to a clicked line
+      load('ALEX: one two\n\nSAM: three four five six'); brief().wpm = 300;
+      run = readerStart(); await sleep(50); $$('#perform .blk.speech')[1].click(); await run; await sleep(50);
+      ok(word() === 'three', 'clicking a line jumps there: ' + word());
+      // sounds off
+      readerStop(); load('[SFX: page turn]\nALEX: one'); state.settings.readSfx = false; await readerStart(); ok(!played.length, 'sounds can be switched off'); state.settings.readSfx = true;
+      // editing, table read and leaving the view all stop it
+      load('ALEX: one two three four five six'); run = readerStart(); await sleep(50); editor().value += ' seven'; await sleep(150); ok(!readerActive(), 'an edit stops the reader'); readerStop(); await run;
+      load('ALEX: one two three four five six'); run = readerStart(); await sleep(50); await setView('projects'); ok(!readerActive(), 'leaving the studio stops the reader'); readerStop(); await run; await setView('studio');
+      ok(remoteSnapshot().reading === false, 'the phone sees it stopped');
+      readerFull(true); ok(getComputedStyle($('#rail')).display === 'none', 'full screen hides the rest'); readerFull(false); ok(getComputedStyle($('#rail')).display !== 'none', 'and brings it back');
+      load(''); await readerStart(); ok(!reader.token, 'an empty script does nothing');
+      load('[SFX: page turn]'); await readerStart(); ok(played.length === 1 && !readerActive(), 'a script of only sounds');
+      const full = load('ALEX: one') || exportHTML(); ok(!/id="pb0s/.test(full), 'exports carry no reader markup');
+    } catch (e) { errs.push(e.message); } finally {
+      readerStop(); Sound.play = play0; state.settings.readSfx = sfx0; brief().wpm = wpm0;
+      editor().value = text; refreshAnalysis(); syncWpm(); setEditorMode('edit'); $('#toasts').innerHTML = toast0;
+    }
+    return errs.join(' | ');
+  },
+  /** Called by the smoke run while the window is hidden: the pace must not fall back to throttled timers. */
+  async readerHidden() {
+    const text = editor().value, wpm0 = brief().wpm, play0 = Sound.play;
+    Sound.play = () => sleep(10);
+    try {
+      setEditorMode('perform'); editor().value = 'ALEX: ' + 'word '.repeat(16); brief().wpm = 320; refreshAnalysis();
+      const t0 = performance.now(), run = readerStart();
+      await run;
+      const ms = performance.now() - t0;
+      return Math.abs(ms - 3000) < 200 || Math.round(ms) + ' ms for 3000 ms of words (visibility ' + document.visibilityState + ')';
+    } finally { readerStop(); Sound.play = play0; brief().wpm = wpm0; editor().value = text; refreshAnalysis(); syncWpm(); setEditorMode('edit'); }
+  },
   async show(v) {
+    if (v === 'scene') {
+      const b = brief(); this.keep = JSON.parse(JSON.stringify(b));
+      b.type = 'asmr'; b.scene = { location: 'A lighthouse in a winter storm', describe: 'Someone kind looking after me until the storm passes. Cozy, safe, a little mysterious.', context: 'Last night your boat went down. You woke by the stove.' };
+      b.characters[0] = { name: 'Wren', notes: 'soft-spoken keeper', lore: 'Keeper of the lantern archive. Owes a debt to the sea and never says why.' };
+      await setView('studio'); renderBrief(); $('[data-bind="brief.scene.location"]').closest('.card').scrollIntoView(); return;
+    }
+    if (v === 'reader') {
+      if (this.keep) { state.project.brief = this.keep; renderBrief(); }
+      await setView('studio'); setEditorMode('perform'); readerStart(); await sleep(900); readerPause(); return;
+    }
     if (v === 'perform') { await setView('studio'); setEditorMode('perform'); setTool('cues'); return; }
     if (v === 'writers') {
       await setView('studio'); setEditorMode('edit');

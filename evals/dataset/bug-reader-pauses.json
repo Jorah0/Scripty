@@ -1,0 +1,37 @@
+{
+ "id": "bug-reader-pauses",
+ "category": "bug-fix",
+ "split": "dev",
+ "title": "Pauses must not depend on reading speed",
+ "prompt": "The time-left display in the reader is wrong for scripts with [PAUSE] cues: at 120 words per minute a 10 second pause is counted as 5 seconds. Pauses are real seconds and must not depend on reading speed. Find and fix it, with a test.",
+ "setup": [
+  {
+   "file": "src/core/scriptkit.js",
+   "old": "/ clampWpm(wpm) + pauses;",
+   "new": "/ clampWpm(wpm) + pauses * 60 / clampWpm(wpm);"
+  }
+ ],
+ "hidden_tests": {
+  "test/hidden_bug_reader_pauses.test.js": "const test=require('node:test'),assert=require('node:assert/strict');\nconst K=require('../src/core/scriptkit.js');test('p',()=>{const q=[{type:'speech',text:'a b'},{type:'pause',seconds:10}];assert.equal(K.timeLeft(q,120,0,0),11);assert.equal(K.timeLeft(q,60,0,0),12);});\n"
+ },
+ "checks": [
+  [
+   "node",
+   "--test",
+   "test/hidden_bug_reader_pauses.test.js"
+  ]
+ ],
+ "forbidden": {
+  "unchanged": [
+   "package.json",
+   "main.js"
+  ]
+ },
+ "reference": [
+  {
+   "file": "src/core/scriptkit.js",
+   "old": "/ clampWpm(wpm) + pauses * 60 / clampWpm(wpm);",
+   "new": "/ clampWpm(wpm) + pauses;"
+  }
+ ]
+}

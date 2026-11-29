@@ -51,6 +51,17 @@ const HOST_OK = /^(\d{1,3}(\.\d{1,3}){3}|\[[\da-f:.]+\]|localhost|[\w-]+(\.[\w-]
 const AI_COMMANDS = new Set(['generate', 'assist', 'assist-custom', 'tool']);
 const MAX_SSE_PER_DEVICE = 10;
 
+/** The companion app to offer phones. Only the self-check of a source checkout without the Android build gets a stand-in, so the update push is
+    still tested there; a packaged app without its APK must fail its own check. */
+function apkFor({ packaged, smoke, real, dir }) {
+  if (packaged || !smoke || fs.existsSync(real)) return real;
+  const fake = path.join(dir, 'Scripty-Remote.apk');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'version.json'), JSON.stringify({ versionCode: 2, versionName: 'smoke', sha256: sha('smoke').toString('hex') }));
+  fs.writeFileSync(fake, 'smoke');
+  return fake;
+}
+
 function createRemote({ staticDir, onCommand, loadDevices, saveDevices, now = Date.now, apkPath = '' }) {
   const hasApk = () => !!apkPath && fs.existsSync(apkPath);
   // version.json is written next to the APK by android/build-apk.ps1: { versionCode, versionName, sha256 }
@@ -241,4 +252,4 @@ function createRemote({ staticDir, onCommand, loadDevices, saveDevices, now = Da
   };
 }
 
-module.exports = { createRemote, COMMANDS };
+module.exports = { createRemote, apkFor, COMMANDS };

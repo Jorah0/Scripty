@@ -210,6 +210,15 @@ input[type=checkbox] { accent-color: var(--a1); }
 .cue.pause { cursor: default; padding-left: 10px; color: var(--muted); border-style: dashed; }
 .cue.nomatch .pi { background: var(--surface3); }
 .cue small { color: var(--muted); font-weight: 400; }
+.readbar .wpm { width: 68px; padding: 4px 6px; }
+.readbar .bar-sep { width: 1px; align-self: stretch; background: var(--border); }
+#reader-left { min-width: 74px; font-variant-numeric: tabular-nums; }
+::highlight(reader) { background-color: #7c5cff; color: #fff; }
+.list-row.playing { border-color: var(--a1); background: var(--soft); }
+.char-lore { grid-column: 1 / -1; }
+/* full-screen reading: only the script and the reader bar */
+.focus-read #titlebar, .focus-read #rail, .focus-read #brief, .focus-read #tools, .focus-read .editor-toolbar, .focus-read #statusbar { display: none; }
+.focus-read .perform { max-width: 1200px; font-size: calc(var(--editor-size) * 2); padding-bottom: 50vh; }
 .empty { text-align: center; color: var(--muted); padding: 30px 16px; }
 .empty svg.ic { width: 36px; height: 36px; color: var(--faint); margin-bottom: 10px; }
 

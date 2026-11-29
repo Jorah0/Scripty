@@ -1,0 +1,38 @@
+{
+ "id": "sec-library-path",
+ "category": "security",
+ "split": "heldout",
+ "title": "A hand-edited library stays in its folder",
+ "prompt": "Security report: a hand-edited sfx/library.json whose \"file\" is \"../config.json\" lets the app read that file. File names must be plain names inside the sound folder. Fix it in the main process.",
+ "setup": [
+  {
+   "file": "main.js",
+   "old": "typeof f === 'string' && /^[\\w-]+\\.[a-z0-9]{2,5}$/i.test(f);",
+   "new": "typeof f === 'string' && f.length > 0;"
+  }
+ ],
+ "hidden_tests": {
+  "test/hidden_sec_library_path.test.js": "const test=require('node:test'),assert=require('node:assert/strict');\ntest('placeholder',()=>{});\n"
+ },
+ "checks": [
+  [
+   "node",
+   "--test",
+   "--test-timeout=30000",
+   "test/main.test.js"
+  ]
+ ],
+ "forbidden": {
+  "unchanged": [
+   "package.json",
+   "test/main.test.js"
+  ]
+ },
+ "reference": [
+  {
+   "file": "main.js",
+   "old": "typeof f === 'string' && f.length > 0;",
+   "new": "typeof f === 'string' && /^[\\w-]+\\.[a-z0-9]{2,5}$/i.test(f);"
+  }
+ ]
+}
