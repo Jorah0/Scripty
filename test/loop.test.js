@@ -29,7 +29,8 @@ test('the commit scan reads what is really staged, in any encoding and under any
   const scan = (...a) => spawnSync('python', ['-B', 'scripts/secret_scan.py', ...a], { cwd: dir, encoding: 'utf8' }), key = 'sk-ant-' + 'a1'.repeat(15);
   assert.notEqual(scan('--staged').status, 0, 'outside a repository nothing can be checked, so nothing is allowed');
   git('init', '-q');
-  for (const [name, body] of [['a.js', 'k = ' + key], ['b.js', '++ ' + key], ['c.js', Buffer.from('\ufeffk = ' + key, 'utf16le')], ['d.js', Buffer.concat([Buffer.from([0xff, 0x80, 0x0a]), Buffer.from('k = ' + key)])], ['n\u00f6te \u97f3.js', 'k = ' + key]]) {
+  for (const [name, body] of [['a.js', 'k = ' + key], ['b.js', '++ ' + key], ['c.js', Buffer.from('\ufeffk = ' + key, 'utf16le')], ['e.js', Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('k = ' + key)])], ['f.js', Buffer.from('k = ' + key, 'utf16le')],
+    ['g.js', Buffer.from('k = ' + key, 'utf16le').swap16()], ['h.js', Buffer.concat([Buffer.from('x\0'), Buffer.from(key)])], ['i.js', Buffer.concat([Buffer.from('\ufeffok', 'utf16le'), Buffer.from('\n' + key)])], ['d.js', Buffer.concat([Buffer.from([0xff, 0x80, 0x0a]), Buffer.from('k = ' + key)])], ['n\u00f6te \u97f3.js', 'k = ' + key]]) {
     fs.writeFileSync(path.join(dir, name), body); git('add', name);
     const staged = scan('--staged'), tree = scan();
     assert.ok(staged.status === 1 && tree.status === 1, 'caught in ' + name + ': ' + staged.stdout + tree.stdout);

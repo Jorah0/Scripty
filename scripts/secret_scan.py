@@ -53,8 +53,10 @@ def git(*args) -> bytes:
     return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, check=True).stdout  # git failing is an error, never "clean"
 
 
-def decode(b: bytes) -> str:
-    return b.decode("utf-16" if b[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8", "replace")
+def scan_bytes(name: str, b: bytes) -> list[str]:
+    # As it is, and without NUL bytes (which is how a key looks in UTF-16): no encoding is guessed, so none can be faked.
+    views = [b] + ([b.replace(b"\0", b"")] if b"\0" in b else [])
+    return list(dict.fromkeys(h for v in views for h in scan_text(name, v.decode("utf-8", "replace"))))
 
 
 def tracked() -> list[Path]:
@@ -62,28 +64,28 @@ def tracked() -> list[Path]:
     return [ROOT / os.fsdecode(p) for p in git("ls-files", "-co", "--exclude-standard", "-z").split(b"\0") if p]
 
 
-def staged() -> list[tuple[str, str]]:
+def staged() -> list[tuple[str, bytes]]:
     """Every file about to be committed, as it is staged (not as it is on disk, and not through a diff that can hide it)."""
     names = [os.fsdecode(p) for p in git("diff", "--cached", "--name-only", "--no-renames", "--diff-filter=ACMRT", "-z").split(b"\0") if p]
-    return [(n, decode(git("show", ":" + n))) for n in names if Path(n).suffix.lower() not in SKIP_SUFFIX]
+    return [(n, git("show", ":" + n)) for n in names if Path(n).suffix.lower() not in SKIP_SUFFIX]
 
 
 def main(argv: list[str]) -> int:
     hits = []
     if "--staged" in argv:
-        for name, text in staged():
-            hits += scan_text(name, text)
+        for name, data in staged():
+            hits += scan_bytes(name, data)
     else:
         files = [Path(a) for a in argv if not a.startswith("--")] or tracked()
         for f in files:
             if f.suffix.lower() in SKIP_SUFFIX or not f.is_file():
                 continue
             try:
-                text = decode(f.read_bytes())
+                data = f.read_bytes()
             except OSError as e:
                 hits.append(f"{f.name}: could not be read ({type(e).__name__})")
                 continue
-            hits += scan_text(str(f.relative_to(ROOT)) if f.is_absolute() else str(f), text)
+            hits += scan_bytes(str(f.relative_to(ROOT)) if f.is_absolute() else str(f), data)
     for h in hits:
         print(h.encode("ascii", "backslashreplace").decode())  # any file name, on any console
     print(f"secret scan: {len(hits)} finding(s)" if hits else "secret scan: clean")
