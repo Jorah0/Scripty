@@ -23,6 +23,23 @@ test('the secret scan knows how keys look in JSON, config and env files, and lea
   const out = JSON.parse(py('-c', code, JSON.stringify([...found, ...fine])).stdout);
   out.forEach((n, i) => assert.equal(n > 0, i < found.length, [...found, ...fine][i].replace(v, '...')));
 });
+test('the secret scan sees a key that touches letters of any language, and stays fast on a huge line', () => {
+  const keys = ['sk-' + 'Ab1'.repeat(12), 'gsk_' + 'a1'.repeat(22), 'xai-' + 'a1'.repeat(22), 'hf_' + 'a1'.repeat(18), 'AKIA' + 'ABCD1234'.repeat(2), 'ghp_' + 'a1'.repeat(20), 'xox' + 'b-' + 'a1'.repeat(10), 'AIza' + 'b2'.repeat(17) + 'c'];
+  const code = 'import sys,json; sys.path.insert(0,"scripts"); import secret_scan as s; print(json.dumps([len(s.scan_bytes("src/x.js",x.encode())) for x in json.loads(sys.argv[1])]))';
+  const lines = keys.flatMap(k => ['\u00e9' + k, k + '\u00e9', '\u97f3' + k + '\u97f3']);
+  JSON.parse(py('-c', code, JSON.stringify(lines)).stdout).forEach((n, i) => assert.ok(n > 0, keys[Math.floor(i / 3)].slice(0, 4) + ' form ' + (i % 3)));
+  assert.deepEqual(JSON.parse(py('-c', code, JSON.stringify(['ask-' + 'a1'.repeat(20), 'x' + 'AKIA' + 'ABCD1234'.repeat(2)])).stdout), [0, 0], 'part of a longer word is not a key');
+  // Each 200 KB on one line, as minified or encoded files have: the commit hook must not hang on it.
+  const slow = 'import sys; sys.path.insert(0,"scripts"); import secret_scan as s\nfor x in ("a_","aB3_","smtp_pass","password","token=","SECRET_","sk-ant-","\\u97f3"," "): s.scan_bytes("src/x.js",(x*(200000//len(x))).encode())\nprint("done")';
+  assert.match(spawnSync('python', ['-B', '-c', slow], { cwd: root, encoding: 'utf8', timeout: 20000 }).stdout, /done/, 'finished in time');
+});
+test('GitHub runs the same command as this PC, with no secrets, no write access and pinned actions', () => {
+  const y = read('.github/workflows/verify.yml');
+  assert.match(y, /run: npm ci\b/); assert.match(y, /run: npm run verify\n/); assert.match(y, /^  pull_request:\n/m); assert.match(y, /branches: \[main\]/);
+  assert.match(y, /^permissions:\n  contents: read\n/m); assert.match(y, /persist-credentials: false/);
+  assert.ok(!/pull_request_target|secrets\.|: write|continue-on-error|github\.event|head_ref/.test(y));
+  const uses = y.match(/uses: .*/g); assert.ok(uses.length >= 3); for (const u of uses) assert.match(u, /@[0-9a-f]{40} # v\d/);
+});
 test('the commit scan reads what is really staged, in any encoding and under any name, and fails closed', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scripty-scan-')), git = (...a) => spawnSync('git', a, { cwd: dir, encoding: 'utf8' });
   fs.mkdirSync(path.join(dir, 'scripts')); fs.copyFileSync(path.join(root, 'scripts/secret_scan.py'), path.join(dir, 'scripts/secret_scan.py'));
@@ -33,21 +50,23 @@ test('the commit scan reads what is really staged, in any encoding and under any
   const env = 'MY_SEC' + 'RET=' + 'abcd1234'.repeat(2);
   const tricks = { utf8bom: Buffer.from('\ufeff' + env), utf16le: Buffer.from('\ufeff' + env, 'utf16le'), utf16be: Buffer.from('\ufeff' + env, 'utf16le').swap16(), nobom: Buffer.from(env, 'utf16le'),
     lines: Buffer.from('\ufeffa\u2028' + env + '\u2028b', 'utf16le'), fakebom: Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(env)]), double: Buffer.from('\ufeff\ufeff' + env), odd: Buffer.concat([Buffer.from('\ufeff' + env, 'utf16le'), Buffer.from([0x41])]) };
-  for (const [name, body] of Object.entries(tricks)) {
-    fs.writeFileSync(path.join(dir, name + '.env'), body); git('add', name + '.env');
-    assert.equal(scan('--staged').status, 1, 'an env secret is caught as ' + name);
-    fs.writeFileSync(path.join(dir, name + '.env'), 'clean'); git('add', name + '.env');
-  }
-  for (const [name, body] of [['a.js', 'k = ' + key], ['b.js', '++ ' + key], ['c.js', Buffer.from('\ufeffk = ' + key, 'utf16le')], ['e.js', Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('k = ' + key)])], ['f.js', Buffer.from('k = ' + key, 'utf16le')],
-    ['g.js', Buffer.from('k = ' + key, 'utf16le').swap16()], ['h.js', Buffer.concat([Buffer.from('x\0'), Buffer.from(key)])], ['i.js', Buffer.concat([Buffer.from('\ufeffok', 'utf16le'), Buffer.from('\n' + key)])], ['d.js', Buffer.concat([Buffer.from([0xff, 0x80, 0x0a]), Buffer.from('k = ' + key)])], ['n\u00f6te \u97f3.js', 'k = ' + key]]) {
-    fs.writeFileSync(path.join(dir, name), body); git('add', name);
-    const staged = scan('--staged'), tree = scan();
-    assert.ok(staged.status === 1 && tree.status === 1, 'caught in ' + name + ': ' + staged.stdout + tree.stdout);
-    assert.ok(!(staged.stdout + staged.stderr + tree.stdout).includes(key), 'never printed');
-    fs.writeFileSync(path.join(dir, name), 'clean');
-    assert.equal(scan('--staged').status, 1, 'the staged version counts, not the file on disk: ' + name);
-    git('add', name); assert.equal(scan('--staged').status, 0, name + ' is clean again: ' + scan('--staged').stdout);
-  }
+  // Nothing that cannot be seen may hide it, on any line and mixed with spaces.
+  for (const [i, c] of ['\ufeff', '\ufffd', '\u200b', '\u2060', '\u00ad', '\u202e', '\u0001', '\u00a0', ' \u200b \ufeff\t'].entries()) tricks['line2-' + i] = Buffer.from('a=1\n' + c + env + '\n');
+  tricks.exported = Buffer.from('a=1\n\u200bexport ' + env);
+  // Everything is staged at once (one scan per file took half a minute); each file must be named in the findings on its own.
+  const put = (name, body) => fs.writeFileSync(path.join(dir, name), body), bodies = Object.entries(tricks).map(([n, b]) => [n + '.env', b]);
+  bodies.push(['a.js', 'k = ' + key], ['b.js', '++ ' + key], ['c.js', Buffer.from('\ufeffk = ' + key, 'utf16le')], ['e.js', Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('k = ' + key)])], ['f.js', Buffer.from('k = ' + key, 'utf16le')],
+    ['g.js', Buffer.from('k = ' + key, 'utf16le').swap16()], ['h.js', Buffer.concat([Buffer.from('x\0'), Buffer.from(key)])], ['i.js', Buffer.concat([Buffer.from('\ufeffok', 'utf16le'), Buffer.from('\n' + key)])], ['d.js', Buffer.concat([Buffer.from([0xff, 0x80, 0x0a]), Buffer.from('k = ' + key)])], ['n\u00f6te \u97f3.js', 'k = ' + key]);
+  for (const [name, body] of bodies) put(name, body);
+  put('fine.js', 'const a = 1;'); git('add', '-f', '.');
+  const named = (r, name) => r.status === 1 && ('\n' + r.stdout.replace(/\r/g, '')).includes('\n' + name.replace('\u00f6', '\\xf6').replace('\u97f3', '\\u97f3') + ':');
+  const staged = scan('--staged'), tree = scan();
+  for (const [name] of bodies) assert.ok(named(staged, name) && named(tree, name), 'caught in ' + name + ': ' + staged.stdout + tree.stdout);
+  for (const r of [staged, tree]) assert.ok(!(r.stdout + r.stderr).includes(key) && !r.stdout.includes('abcd1234') && !r.stdout.includes('fine.js'), 'nothing printed, nothing innocent named');
+  for (const [name] of bodies) put(name, 'clean');
+  const again = scan('--staged');
+  for (const [name] of bodies) assert.ok(named(again, name), 'the staged version counts, not the file on disk: ' + name);
+  git('add', '-f', '.'); assert.equal(scan('--staged').status, 0, 'clean again: ' + scan('--staged').stdout);
 });
 test('the eval runner never runs the code of an agent that broke a rule, and sees every change', () => {
   const code = 'import sys,json,subprocess,tempfile; from pathlib import Path; sys.path.insert(0,"scripts"); import eval as e\n' +

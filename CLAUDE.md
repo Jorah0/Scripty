@@ -6,7 +6,7 @@ Electron desktop app (plain JavaScript, no framework or bundler) plus an Android
 ## Project contract
 
 - **Verify:** `npm run verify` (= `python scripts/verify.py`): secret scan, JS syntax, unit tests, the app's own smoke check. `--full` adds the
-  Android app. Read the output; a skipped step is not a pass.
+  Android app. Read the output; a skipped step is not a pass. GitHub runs the same command on every pull request (`.github/workflows/verify.yml`).
 - **Done** means: acceptance criteria met; a test that failed first; verify green on the current tree; `scripty-reviewer` run on the diff and its
   critical / important findings fixed test-first; README updated when behaviour changed. Say what was not checked.
 - **What the user runs is `dist/*.exe`, not the source.** After a change, rebuild (`npm run dist`, app closed) and compare the packaged

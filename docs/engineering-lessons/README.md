@@ -41,6 +41,6 @@ Approved by: <name, when adopted>
 
 | # | Lesson | Promoted to | Status |
 |---|---|---|---|
-| [0001](0001-check-the-built-app.md) | Check the app the user runs, not only the source | rule (CLAUDE.md, scripty-reviewer) | proposed |
-| [0002](0002-measure-audio-at-the-output.md) | Measure audio where it is heard | test (app self-check, test/wav.test.js) | proposed |
-| [0003](0003-a-mutation-run-needs-a-green-baseline.md) | A test that fails anyway proves nothing | rule (scripty-reviewer) | proposed |
+| [0001](0001-check-the-built-app.md) | Check the app the user runs, not only the source | rule (CLAUDE.md, scripty-reviewer) | adopted |
+| [0002](0002-measure-audio-at-the-output.md) | Measure audio where it is heard | test (app self-check, test/wav.test.js) | adopted |
+| [0003](0003-a-mutation-run-needs-a-green-baseline.md) | A test that fails anyway proves nothing | rule (scripty-reviewer) | adopted |

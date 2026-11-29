@@ -1,5 +1,5 @@
 # 0003: A test that fails anyway proves nothing
-Status: proposed
+Status: adopted
 Date: 2026-11-29
 Area: test/
 
@@ -9,4 +9,4 @@ Evidence: The same mutation run before and after adding the baseline check.
 Correction: Baseline asserted first; each survivor got a targeted test and was then caught.
 Lesson: Before trusting a failing test as evidence, see it pass on the unbroken code.
 Promoted to: rule (scripty-reviewer)
-Approved by:
+Approved by: Jorah (2026-11-29)
