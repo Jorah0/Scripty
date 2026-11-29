@@ -401,7 +401,7 @@ async function smokeRemote(errors) {
       await wait(400);
       if (SHOT_DIR) fs.writeFileSync(path.join(SHOT_DIR, 'phone-update.png'), (await phone.webContents.capturePage()).toPNG());
       await phone.webContents.executeJavaScript('document.getElementById("upd").classList.add("hidden"); delete window.ScriptyApp; true');
-    } else console.log('SMOKE note: no Android APK built, app-update push not exercised');
+    } else errors.push('remote update: not exercised, no app package');
     if (SHOT_DIR) {
       for (const t of ['control', 'sounds', 'script', 'assist']) {
         await phone.webContents.executeJavaScript('document.querySelector(\'[data-tab="' + t + '"]\').click()');
@@ -416,11 +416,19 @@ async function smokeRemote(errors) {
 
 // ---------- Remote Link (phone / tablet / other PC controls this app) ----------
 let remote = null, remoteError = '';
+function apkPath() {
+  const real = app.isPackaged ? path.join(process.resourcesPath, 'android', 'Scripty-Remote.apk') : path.join(__dirname, 'android', 'dist', 'Scripty-Remote.apk');
+  if (!SMOKE || fs.existsSync(real)) return real;
+  const fake = dataPath('android', 'Scripty-Remote.apk'); // a clone without the Android build (GitHub): the self-check still tests the update push
+  writeJSON(path.join(path.dirname(fake), 'version.json'), { versionCode: 2, versionName: 'smoke', sha256: require('crypto').createHash('sha256').update('smoke').digest('hex') });
+  fs.writeFileSync(fake, 'smoke');
+  return fake;
+}
 function initRemote() {
   remote = createRemote({
     staticDir: path.join(__dirname, 'src'),
     // Android companion app: bundled in resources\android when packaged, android\dist during development
-    apkPath: app.isPackaged ? path.join(process.resourcesPath, 'android', 'Scripty-Remote.apk') : path.join(__dirname, 'android', 'dist', 'Scripty-Remote.apk'),
+    apkPath: apkPath(),
     onCommand: (cmd) => { if (win && !win.isDestroyed()) win.webContents.send('remote:command', cmd); },
     loadDevices: () => config.remote.devices,
     saveDevices: (d) => { config.remote.devices = d; saveConfig(); },

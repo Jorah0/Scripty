@@ -22,7 +22,7 @@ PATTERNS = {
     "AWS access key": r"(?<![A-Za-z0-9_])AKIA[0-9A-Z]{16}(?![A-Za-z0-9_])",
     "GitHub token": r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})",
     "Slack token": r"(?<![A-Za-z0-9_])xox[abprs]-[A-Za-z0-9-]{10,}",
-    "Google API key": r"(?<![A-Za-z0-9_])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_])",
+    "Google API key": r"(?<![A-Za-z0-9_])AIza[0-9A-Za-z_-]{35}(?:(?<=-)|(?![A-Za-z0-9_]))",
     "Google OAuth client secret": r"(?<![A-Za-z0-9_])GOCSPX-[A-Za-z0-9_-]{20,}",
     "private key": r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?PRIVATE KEY-----",
     # NAME_PASSWORD="..." / password: '...' anywhere (a quoted literal of 8+ characters, not a __PLACEHOLDER__), and an
@@ -30,7 +30,7 @@ PATTERNS = {
     "password assignment": r"(?i)(?:password|passwd|_pass|secret|api_key|apikey|token)"
                            r"[\"']?\s*[=:]\s*[\"'](?!__\w+__[\"'])[^\"'\s]{8,}[\"']",
     "env secret": r"^[^!-~]*(?:export\s+)?[A-Z0-9_]*(?:PASSWORD|PASSWD|_PASS|SECRET|_KEY|TOKEN)\s*=\s*(?![\"'$%<])[^\s()\[\]{}]{8,}\s*$",
-    "app password": r"(?i)(?:app[_ ]?password|smtp_pass)\w{0,40}\s*[=:]\s*[\"']?[a-z]{4} [a-z]{4} [a-z]{4} [a-z]{4}",
+    "app password": r"(?i)(?:app[_ ]?password|smtp_pass)\w{0,200}\s*[=:]\s*[\"']?[a-z]{4} [a-z]{4} [a-z]{4} [a-z]{4}",
 }
 RX = {k: re.compile(v) for k, v in PATTERNS.items()}
 # a test fixture holding a fake key on purpose: allowed only under test/ and only with this marker on the line

@@ -28,6 +28,8 @@ test('the secret scan sees a key that touches letters of any language, and stays
   const code = 'import sys,json; sys.path.insert(0,"scripts"); import secret_scan as s; print(json.dumps([len(s.scan_bytes("src/x.js",x.encode())) for x in json.loads(sys.argv[1])]))';
   const lines = keys.flatMap(k => ['\u00e9' + k, k + '\u00e9', '\u97f3' + k + '\u97f3']);
   JSON.parse(py('-c', code, JSON.stringify(lines)).stdout).forEach((n, i) => assert.ok(n > 0, keys[Math.floor(i / 3)].slice(0, 4) + ' form ' + (i % 3)));
+  const edge = ['AIza' + 'b2'.repeat(17) + '-a', 'app_' + 'password' + '_x'.repeat(30) + ': abcd efgh ijkl mnop'];
+  assert.ok(JSON.parse(py('-c', code, JSON.stringify(edge)).stdout).every(n => n > 0), 'a key ending in a dash, and a long setting name');
   assert.deepEqual(JSON.parse(py('-c', code, JSON.stringify(['ask-' + 'a1'.repeat(20), 'x' + 'AKIA' + 'ABCD1234'.repeat(2)])).stdout), [0, 0], 'part of a longer word is not a key');
   // Each 200 KB on one line, as minified or encoded files have: the commit hook must not hang on it.
   const slow = 'import sys; sys.path.insert(0,"scripts"); import secret_scan as s\nfor x in ("a_","aB3_","smtp_pass","password","token=","SECRET_","sk-ant-","\\u97f3"," "): s.scan_bytes("src/x.js",(x*(200000//len(x))).encode())\nprint("done")';
