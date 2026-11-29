@@ -50,6 +50,9 @@ def nothing_ran(text: str) -> str:
         return f"all {ran[-1]} tests skipped (a tool or browser is missing)"
     if re.search(r"^\W*tests 0\s*$", text, re.M):
         return "ran 0 tests"
+    total, skip = re.findall(r"^\W*tests (\d+)\s*$", text, re.M), re.findall(r"^\W*skipped (\d+)\s*$", text, re.M)
+    if total and skip and int(skip[-1]) >= int(total[-1]):
+        return f"all {total[-1]} tests skipped"
     return ""
 
 
@@ -125,7 +128,7 @@ def main(argv: list[str]) -> int:
     skipped = [r["step"] for r in results if r["status"] == "SKIPPED"]
     print(f"\nverify: {len(results) - len(failed) - len(skipped)} passed, {len(failed)} failed, {len(skipped)} skipped"
           + (f" (failed: {', '.join(failed)})" if failed else ""))
-    return 1 if failed else 0
+    return 1 if failed else 2 if skipped else 0  # a skipped step is not a pass, for a script reading the exit code too
 
 
 if __name__ == "__main__":

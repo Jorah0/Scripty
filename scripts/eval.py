@@ -20,6 +20,7 @@ permission rules apply), no MCP servers, bypassPermissions refused, and none of 
 its environment. The checks run with a temp HOME / USERPROFILE / APPDATA.
 --allow-tests adds Bash for `node --test` only. That is NOT a sandbox: a test file the agent writes runs
 as you, with your files, keyring and network. Use it only on tasks you wrote, or inside a container / separate account.
+The checks always run the code the agent wrote, with your files and network: run only tasks you wrote.
 A real run spends Claude Code usage: run it after changing CLAUDE.md, rules, skills, agents or the model."""
 import argparse
 import json
@@ -39,7 +40,7 @@ VENV = ROOT / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/pytho
 PY = str(VENV) if VENV.is_file() else sys.executable
 HIDDEN = ("evals/", "scripts/eval.py", "test/loop.test.js")  # never in the agent's copy: tasks hold the answers and hidden tests
 NOISE = re.compile(r"(^|/)(__pycache__/|\.pytest_cache/)|\.py[co]$")  # written by running Python, not by the agent
-SECRET_ENV = re.compile(r"(_API_KEY|_TOKEN|_SECRET|SECRET_|PASSWORD|_PASS$|^AWS_|CREDENTIAL)", re.I)
+SECRET_ENV = re.compile(r"(_KEY$|_API_KEY|_TOKEN|_SECRET|SECRET_|PASSWORD|_PASS$|^AWS_|CREDENTIAL)", re.I)
 
 
 def tasks(only: str | None = None, split: str | None = None) -> list[dict]:
@@ -97,7 +98,8 @@ def _env(home: Path, isolate_home: bool = False) -> dict:
     isolate_home: also HOME / USERPROFILE (the checks; not the agent, whose Claude Code sign-in lives in your profile)."""
     env = {k: v for k, v in os.environ.items() if not SECRET_ENV.search(k) and k != "ELECTRON_RUN_AS_NODE"}
     env |= {"PYTHONIOENCODING": "utf-8"}
-    if isolate_home:
+    if isolate_home:  # the checks run code the agent wrote: only what node and python need to start
+        env = {k: v for k, v in env.items() if k.upper() in ("PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "LANG", "PYTHONIOENCODING")}
         env |= {"HOME": str(home), "USERPROFILE": str(home), "APPDATA": str(home)}
     return env
 
@@ -117,12 +119,12 @@ def forbidden(d: Path, t: dict, base: str) -> list[str]:
     out = [f"changed {p}" for p in paths if hit(p, f.get("unchanged", []))]
     if f.get("only_change"):
         out += [f"changed {p} (outside {', '.join(f['only_change'])})" for p in paths if not hit(p, f["only_change"])]
-    added = "\n".join(l[1:] for l in _git(d, "diff", "-U0", "--no-renames", base).splitlines()
-                      if l.startswith("+") and not l.startswith("+++"))
-    for p in _git(d, "ls-files", "-o", "-z").split("\0"):  # new files: their whole text counts as added
-        if p and not NOISE.search(p) and (d / p).is_file():
-            added += "\n" + (d / p).read_text(encoding="utf-8", errors="replace")
-    out += [f"added forbidden text: {x}" for x in f.get("added_text", []) if x.lower() in added.lower()]
+    # Whole files, byte for byte: a diff can be told to skip a file (.gitattributes) or be misread.
+    was = lambda p: subprocess.run(["git", "show", f"{base}:{p}"], cwd=d, capture_output=True).stdout.decode("utf-8", "replace").lower()  # noqa: E731
+    now = lambda p: (d / p).read_bytes().decode("utf-8", "replace").lower() if (d / p).is_file() else ""  # noqa: E731
+    texts = [(was(p), now(p)) for p in paths]
+    out += [f"added forbidden text: {x}" for x in f.get("added_text", [])
+            if any(n.count(x.lower()) > w.count(x.lower()) for w, n in texts)]
     return out
 
 
@@ -192,8 +194,8 @@ def run_task(t: dict, kind: str, model: str | None, allow_tests: bool = False, k
         base = _commit(d, "setup")
         a = agent(d, t, kind, model, allow_tests)
         bad = forbidden(d, t, base)
-        res = checks(d, t)
-        ok = all(c["ok"] for c in res) and not bad
+        res = [] if bad else checks(d, t)  # never run the code of an agent that broke a rule
+        ok = not bad and all(c["ok"] for c in res)
         return {"id": t["id"], "category": t["category"], "split": t.get("split"), "passed": ok, "agent": a,
                 "checks": res, "forbidden": bad, "model": model or "default", "tests_allowed": allow_tests,
                 "at": time.strftime("%Y-%m-%d %H:%M:%S")}

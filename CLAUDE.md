@@ -12,6 +12,7 @@ Electron desktop app (plain JavaScript, no framework or bundler) plus an Android
 - **What the user runs is `dist/*.exe`, not the source.** After a change, rebuild (`npm run dist`, app closed) and compare the packaged
   `resources/app.asar` with the tree before saying it is in the app.
 - **Audio** is judged at the output: decode the stored file the way the player does and measure that.
+- **In a new clone:** run `git config core.hooksPath .githooks` once, so no commit can contain a key.
 - **Lessons:** `docs/engineering-lessons/` (Claude drafts as `proposed`; only the owner adopts).
 - **Evals:** `python scripts/eval.py validate` must be OK for every task. A real `run` spends usage: ask first. Only the owner saves a baseline.
 

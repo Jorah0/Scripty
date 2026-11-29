@@ -3,6 +3,7 @@ with --staged, the staged diff before a commit) for the shapes real keys take. S
 scripts/verify.py with no install. Exit 1 with file:line for each hit; the value itself is never printed.
 
 usage: python scripts/secret_scan.py [--staged] [paths...]"""
+import os
 import re
 import subprocess
 import sys
@@ -25,8 +26,8 @@ PATTERNS = {
     # NAME_PASSWORD="..." / password: '...' anywhere (a quoted literal of 8+ characters, not a __PLACEHOLDER__), and an
     # .env-style line SMTP_PASS=value (the name starts the line). A variable, a call or an env lookup is no literal.
     "password assignment": r"(?i)(?:^|[^A-Za-z0-9])[A-Za-z0-9_]*(?:password|passwd|_pass|secret|api_key|apikey|token)"
-                           r"\s*[=:]\s*[\"'](?!__\w+__[\"'])[^\"'\s]{8,}[\"']",
-    "env secret": r"^\s*(?:export\s+)?[A-Z0-9_]*(?:PASSWORD|PASSWD|_PASS|SECRET|API_KEY|TOKEN)\s*=\s*(?![\"'$%<])[^\s()\[\]{}]{8,}\s*$",
+                           r"[\"']?\s*[=:]\s*[\"'](?!__\w+__[\"'])[^\"'\s]{8,}[\"']",
+    "env secret": r"^\s*(?:export\s+)?[A-Z0-9_]*(?:PASSWORD|PASSWD|_PASS|SECRET|_KEY|TOKEN)\s*=\s*(?![\"'$%<])[^\s()\[\]{}]{8,}\s*$",
     "app password": r"(?i)(?:app[_ ]?password|smtp_pass)\w*\s*[=:]\s*[\"']?[a-z]{4} [a-z]{4} [a-z]{4} [a-z]{4}",
 }
 RX = {k: re.compile(v) for k, v in PATTERNS.items()}
@@ -48,42 +49,43 @@ def scan_text(name: str, text: str) -> list[str]:
     return hits
 
 
+def git(*args) -> bytes:
+    return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, check=True).stdout  # git failing is an error, never "clean"
+
+
+def decode(b: bytes) -> str:
+    return b.decode("utf-16" if b[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8", "replace")
+
+
 def tracked() -> list[Path]:
     # tracked and new files alike (never ignored ones): a key is caught before `git add`, not after
-    out = subprocess.run(["git", "ls-files", "-co", "--exclude-standard", "-z"], cwd=ROOT, capture_output=True, text=True,
-                         check=True).stdout
-    return [ROOT / p for p in out.split("\0") if p]
+    return [ROOT / os.fsdecode(p) for p in git("ls-files", "-co", "--exclude-standard", "-z").split(b"\0") if p]
 
 
-def staged_text() -> str:
-    return subprocess.run(["git", "diff", "--cached", "-U0"], cwd=ROOT, capture_output=True, text=True,
-                          encoding="utf-8", errors="replace").stdout
+def staged() -> list[tuple[str, str]]:
+    """Every file about to be committed, as it is staged (not as it is on disk, and not through a diff that can hide it)."""
+    names = [os.fsdecode(p) for p in git("diff", "--cached", "--name-only", "--no-renames", "--diff-filter=ACMRT", "-z").split(b"\0") if p]
+    return [(n, decode(git("show", ":" + n))) for n in names if Path(n).suffix.lower() not in SKIP_SUFFIX]
 
 
 def main(argv: list[str]) -> int:
     hits = []
-    if "--staged" in argv:  # the added lines per file, under their own names (the test/ fake marker needs the name)
-        added: dict[str, list[str]] = {}
-        name = None
-        for line in staged_text().splitlines():
-            if line.startswith("+++ "):
-                name = line[6:] if line.startswith("+++ b/") else None
-            elif line.startswith("+") and name and Path(name).suffix.lower() not in SKIP_SUFFIX:
-                added.setdefault(name, []).append(line[1:])
-        for name, lines in added.items():
-            hits += [f"{h} (added line)" for h in scan_text(name, "\n".join(lines))]
+    if "--staged" in argv:
+        for name, text in staged():
+            hits += scan_text(name, text)
     else:
         files = [Path(a) for a in argv if not a.startswith("--")] or tracked()
         for f in files:
             if f.suffix.lower() in SKIP_SUFFIX or not f.is_file():
                 continue
             try:
-                text = f.read_text(encoding="utf-8")
-            except (UnicodeDecodeError, OSError):
+                text = decode(f.read_bytes())
+            except OSError as e:
+                hits.append(f"{f.name}: could not be read ({type(e).__name__})")
                 continue
             hits += scan_text(str(f.relative_to(ROOT)) if f.is_absolute() else str(f), text)
     for h in hits:
-        print(h)
+        print(h.encode("ascii", "backslashreplace").decode())  # any file name, on any console
     print(f"secret scan: {len(hits)} finding(s)" if hits else "secret scan: clean")
     return 1 if hits else 0
 
