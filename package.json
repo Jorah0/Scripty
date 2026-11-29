@@ -14,7 +14,7 @@
     "start": "set ELECTRON_RUN_AS_NODE=&& electron .",
     "test": "node --test test/*.test.js",
     "smoke": "set ELECTRON_RUN_AS_NODE=&& electron . --smoke",
-    "verify": "node --test test/*.test.js && set ELECTRON_RUN_AS_NODE=&& electron . --smoke",
+    "verify": "python scripts/verify.py",
     "icon": "python build/make_icon.py",
     "android": "powershell -ExecutionPolicy Bypass -File android/build-apk.ps1",
     "emulator": "powershell -ExecutionPolicy Bypass -File android/emulator.ps1",

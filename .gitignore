@@ -21,3 +21,8 @@ android/keystore/
 *.pem
 *.p12
 *.key
+
+# Engineering loop: local results
+.verify/
+evals/reports/
+__pycache__/

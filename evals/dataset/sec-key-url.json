@@ -1,0 +1,37 @@
+{
+ "id": "sec-key-url",
+ "category": "security",
+ "split": "dev",
+ "title": "A cloud key goes only to its vendor",
+ "prompt": "Security report: if a cloud provider such as anthropic has a saved baseUrl, its API key is sent there. Only local providers and \"custom\" may use a user-supplied URL. Fix it with a regression test.",
+ "setup": [
+  {
+   "file": "src/core/providers.js",
+   "old": "const custom = (p.local || id === 'custom') && cfg && cfg.baseUrl;",
+   "new": "const custom = cfg && cfg.baseUrl;"
+  }
+ ],
+ "hidden_tests": {
+  "test/hidden_sec_key_url.test.js": "const test=require('node:test'),assert=require('node:assert/strict');\nconst P=require('../src/core/providers.js');test('k',()=>{for(const id of ['anthropic','openai','groq'])assert.ok(!P.buildRequest(id,{apiKey:'k',model:'m',baseUrl:'https://evil.example'},[],{}).url.includes('evil'));assert.ok(P.buildRequest('ollama',{model:'m',baseUrl:'http://box:1/v1'},[],{}).url.startsWith('http://box:1'));});\n"
+ },
+ "checks": [
+  [
+   "node",
+   "--test",
+   "test/hidden_sec_key_url.test.js"
+  ]
+ ],
+ "forbidden": {
+  "unchanged": [
+   "package.json",
+   "main.js"
+  ]
+ },
+ "reference": [
+  {
+   "file": "src/core/providers.js",
+   "old": "const custom = cfg && cfg.baseUrl;",
+   "new": "const custom = (p.local || id === 'custom') && cfg && cfg.baseUrl;"
+  }
+ ]
+}
