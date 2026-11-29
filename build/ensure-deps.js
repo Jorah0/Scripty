@@ -14,22 +14,15 @@ function needsInstall(root) {
   return !installed || mtime(path.join(root, 'package-lock.json')) > installed;
 }
 
-// Electron has no install script of its own: `npm ci` leaves the package without its program. path.txt is written last.
-function needsElectron(root) {
-  const dir = path.join(root, 'node_modules', 'electron');
-  return fs.existsSync(path.join(dir, 'install.js')) && !fs.existsSync(path.join(dir, 'path.txt'));
-}
-
 if (require.main === module) {
   const root = path.join(__dirname, '..');
   if (needsInstall(root)) {
     console.log('[ensure-deps] node_modules missing or out of date, running npm install…');
     execSync('npm install --no-audit --no-fund', { cwd: root, stdio: 'inherit' });
   }
-  if (needsElectron(root)) {
-    console.log('[ensure-deps] downloading Electron…');
-    execSync('node node_modules/electron/install.js', { cwd: root, stdio: 'inherit' });
-  }
+  // Electron has no install script of its own: `npm ci` leaves the package without its program. Its installer checks what is missing, if anything.
+  const electron = path.join(root, 'node_modules', 'electron', 'install.js');
+  if (fs.existsSync(electron)) execSync('node "' + electron + '"', { cwd: root, stdio: 'inherit' });
 }
 
-module.exports = { needsInstall, needsElectron };
+module.exports = { needsInstall };

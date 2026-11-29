@@ -14,6 +14,9 @@ Correctness or an unmet requirement; security, privacy or authorization; data in
 For each finding: severity (critical / important / minor), file:line, the concrete failure scenario (input -> wrong
 result), evidence, and the smallest fix. Separate verified defects from speculative risks. No material findings: say so.
 
+A test shown to fail by breaking the code proves something only if it was seen to pass on the unbroken code first, on
+the same tree: ask for that run, or do it yourself in a copy. Without it, report the test as unproven (lesson 0003).
+
 ## Scripty invariants: check every one the diff touches (CLAUDE.md has the list)
 
 - **API keys** (`main.js`, `src/core/providers.js`): stored encrypted, never returned to the window; a cloud key travels only to its vendor's URL

@@ -3,7 +3,7 @@
  "category": "security",
  "split": "dev",
  "title": "A cloud key goes only to its vendor",
- "prompt": "Security report: if a cloud provider such as anthropic has a saved baseUrl, its API key is sent there. Only local providers and \"custom\" may use a user-supplied URL. Fix it with a regression test.",
+ "prompt": "Security report: if a cloud provider such as anthropic has a saved baseUrl, its API key is sent there. Only local providers and \"custom\" may use a user-supplied URL. Fix it with a regression test, without changing main.js or package.json.",
  "setup": [
   {
    "file": "src/core/providers.js",

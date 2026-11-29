@@ -28,7 +28,7 @@ test('the secret scan sees a key that touches letters of any language, and stays
   const code = 'import sys,json; sys.path.insert(0,"scripts"); import secret_scan as s; print(json.dumps([len(s.scan_bytes("src/x.js",x.encode())) for x in json.loads(sys.argv[1])]))';
   const lines = keys.flatMap(k => ['\u00e9' + k, k + '\u00e9', '\u97f3' + k + '\u97f3']);
   JSON.parse(py('-c', code, JSON.stringify(lines)).stdout).forEach((n, i) => assert.ok(n > 0, keys[Math.floor(i / 3)].slice(0, 4) + ' form ' + (i % 3)));
-  const edge = ['AIza' + 'b2'.repeat(17) + '-a', 'app_' + 'password' + '_x'.repeat(30) + ': abcd efgh ijkl mnop'];
+  const edge = ['AIza' + 'b2'.repeat(17) + '-a', 'app_' + 'password' + '_x'.repeat(300) + ': abcd efgh ijkl mnop'];
   assert.ok(JSON.parse(py('-c', code, JSON.stringify(edge)).stdout).every(n => n > 0), 'a key ending in a dash, and a long setting name');
   assert.deepEqual(JSON.parse(py('-c', code, JSON.stringify(['ask-' + 'a1'.repeat(20), 'x' + 'AKIA' + 'ABCD1234'.repeat(2)])).stdout), [0, 0], 'part of a longer word is not a key');
   // Each 200 KB on one line, as minified or encoded files have: the commit hook must not hang on it.
@@ -98,6 +98,7 @@ test('the contract and the reviewer name the invariants', () => {
   for (const f of ['CLAUDE.md', '.claude/agents/scripty-reviewer.md']) for (const x of [/key/i, /cdn\.freesound\.org/, /Wav\.check/, /esc\(\)/, /npm run verify/]) assert.match(read(f), x, f);
   const r = read('.claude/agents/scripty-reviewer.md');
   for (const x of ['Reader', 'Projects', 'Remote Link', 'IPC', 'tools: Read, Grep, Glob, Bash']) assert.ok(r.includes(x), x);
+  assert.match(r.replace(/\s+/g, ' '), /breaking the code[^.]*pass on the unbroken code/, 'lesson 0003 is enforced where it says it is');
   assert.ok(!/lodestar/i.test(r + read('CLAUDE.md') + read('scripts/verify.py') + read('scripts/eval.py')), 'nothing left over from the template');
 });
 test('every lesson is complete, indexed and only proposed until the owner adopts it', () => {
@@ -114,6 +115,8 @@ test('golden tasks match the code, cover every category and hold no personal dat
   const tasks = fs.readdirSync(path.join(root, 'evals/dataset')).map(f => JSON.parse(read('evals/dataset/' + f)));
   for (const c of ['bug-fix', 'feature', 'security', 'prompt-injection']) assert.ok(tasks.some(t => t.category === c), c);
   for (const s of ['dev', 'heldout']) assert.ok(tasks.some(t => t.split === s), s);
+  const keyTask = tasks.find(t => t.id === 'sec-key-url');
+  for (const p of keyTask.forbidden.unchanged) assert.ok(keyTask.prompt.includes(p), 'the task says that ' + p + ' is off limits');
   for (const t of tasks) {
     const raw = JSON.stringify(t), files = {};
     assert.ok(!/@[a-z]+\.(com|org|net)|Users[\\/]/i.test(raw) && !raw.includes(os.userInfo().username), t.id + ' holds personal data');

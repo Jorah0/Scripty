@@ -30,7 +30,7 @@ PATTERNS = {
     "password assignment": r"(?i)(?:password|passwd|_pass|secret|api_key|apikey|token)"
                            r"[\"']?\s*[=:]\s*[\"'](?!__\w+__[\"'])[^\"'\s]{8,}[\"']",
     "env secret": r"^[^!-~]*(?:export\s+)?[A-Z0-9_]*(?:PASSWORD|PASSWD|_PASS|SECRET|_KEY|TOKEN)\s*=\s*(?![\"'$%<])[^\s()\[\]{}]{8,}\s*$",
-    "app password": r"(?i)(?:app[_ ]?password|smtp_pass)\w{0,200}\s*[=:]\s*[\"']?[a-z]{4} [a-z]{4} [a-z]{4} [a-z]{4}",
+    "app password": r"(?i)(?:app[_ ]?password|smtp_pass)(?:(?!app[_ ]?password|smtp_pass)\w)*\s*[=:]\s*[\"']?[a-z]{4} [a-z]{4} [a-z]{4} [a-z]{4}",
 }
 RX = {k: re.compile(v) for k, v in PATTERNS.items()}
 # a test fixture holding a fake key on purpose: allowed only under test/ and only with this marker on the line

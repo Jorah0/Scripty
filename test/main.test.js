@@ -18,18 +18,33 @@ let blockers = new Set(), nextBlocker = 0;
 const electron = { app, BrowserWindow, ipcMain: { handle: (c, f) => { handlers[c] = f; }, on: noop }, dialog: { showOpenDialog: async () => ({ canceled: !pick.length, filePaths: pick }) }, shell: {}, nativeTheme: {},
   Menu: { setApplicationMenu: noop }, globalShortcut: { unregisterAll: noop }, safeStorage: { isEncryptionAvailable: () => false },
   powerSaveBlocker: { start: () => { blockers.add(++nextBlocker); return nextBlocker; }, stop: id => blockers.delete(id) } };
-const load = Module._load;
-Module._load = function (id, ...a) { return id === 'electron' ? electron : id === 'qrcode' ? {} : load.call(this, id, ...a); };
+const load = Module._load, realExists = fs.existsSync, repo = path.join(__dirname, '..');
+let remoteOpts = null;
+Module._load = function (id, ...a) { return id === 'electron' ? electron : id === 'qrcode' ? {} : id === './src/core/remote.js' ? { ...load.call(this, id, ...a), createRemote: o => { remoteOpts = o; return require('../src/core/remote.js').createRemote(o); } } : load.call(this, id, ...a); };
 let answer = null;
 global.fetch = async (u, o) => answer(String(u), o);
+fs.existsSync = p => !String(p).endsWith('.apk') && realExists(p); // as in a clone without the Android build
 require('../main.js');
 ready();
+fs.existsSync = realExists;
 const e = { sender: { setBackgroundThrottling: v => log.push(v), isDestroyed: () => false, send: noop } };
 const call = async (ch, ...a) => handlers[ch](e, ...a);
 const lib = () => JSON.parse(fs.readFileSync(path.join(sfx, 'library.json'), 'utf8'));
 const setLib = l => fs.writeFileSync(path.join(sfx, 'library.json'), JSON.stringify(l));
 const wav = (n = 100) => W.encode([new Float32Array(n).fill(0.1)], W.RATE);
 test.after(() => { Module._load = load; fs.rmSync(root, { recursive: true, force: true }); });
+
+test('the stand-in phone app exists only for the self-check of a source checkout', () => {
+  const { apkFor } = require('../src/core/remote.js'), real = path.join(root, 'none', 'Scripty-Remote.apk'), dir = path.join(root, 'stub');
+  for (const [packaged, smoke] of [[true, true], [true, false], [false, false]]) assert.equal(apkFor({ packaged, smoke, real, dir }), real, 'packaged ' + packaged + ', self-check ' + smoke);
+  assert.ok(!fs.existsSync(dir), 'and nothing was written');
+  const fake = apkFor({ packaged: false, smoke: true, real, dir }), v = JSON.parse(fs.readFileSync(path.join(dir, 'version.json'), 'utf8'));
+  assert.ok(path.dirname(fake) === dir && v.sha256 === require('crypto').createHash('sha256').update(fs.readFileSync(fake)).digest('hex'));
+  assert.equal(apkFor({ packaged: false, smoke: true, real: fake, dir: real }), fake, 'a real one is always used');
+  fs.rmSync(dir, { recursive: true });
+  assert.equal(remoteOpts.apkPath, path.join(repo, 'android', 'dist', 'Scripty-Remote.apk'), 'a normal run never gets it');
+  assert.ok(!fs.existsSync(path.join(data, 'android')));
+});
 
 test('a hand-edited library can never reach outside the sound folder', async () => {
   const secret = path.join(data, 'config.json'); fs.writeFileSync(secret, 'SECRET');
