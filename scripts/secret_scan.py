@@ -54,9 +54,11 @@ def git(*args) -> bytes:
 
 
 def scan_bytes(name: str, b: bytes) -> list[str]:
-    # As it is, and without NUL bytes (which is how a key looks in UTF-16): no encoding is guessed, so none can be faked.
-    views = [b] + ([b.replace(b"\0", b"")] if b"\0" in b else [])
-    return list(dict.fromkeys(h for v in views for h in scan_text(name, v.decode("utf-8", "replace"))))
+    # Every way the bytes could be read, leading byte-order marks removed. A hit in any view counts, so none can hide one.
+    texts = [b.decode("utf-8", "replace"), b.replace(b"\0", b"").decode("utf-8", "replace")]
+    if b"\0" in b or b[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        texts += [b.decode("utf-16-le", "replace"), b.decode("utf-16-be", "replace")]
+    return list(dict.fromkeys(h for t in texts for h in scan_text(name, t.lstrip("\ufeff\ufffd"))))
 
 
 def tracked() -> list[Path]:

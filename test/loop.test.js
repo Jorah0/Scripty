@@ -29,6 +29,15 @@ test('the commit scan reads what is really staged, in any encoding and under any
   const scan = (...a) => spawnSync('python', ['-B', 'scripts/secret_scan.py', ...a], { cwd: dir, encoding: 'utf8' }), key = 'sk-ant-' + 'a1'.repeat(15);
   assert.notEqual(scan('--staged').status, 0, 'outside a repository nothing can be checked, so nothing is allowed');
   git('init', '-q');
+  // An env line must start its line, so a marker in front of it (or a line break only UTF-16 has) must not hide it.
+  const env = 'MY_SEC' + 'RET=' + 'abcd1234'.repeat(2);
+  const tricks = { utf8bom: Buffer.from('\ufeff' + env), utf16le: Buffer.from('\ufeff' + env, 'utf16le'), utf16be: Buffer.from('\ufeff' + env, 'utf16le').swap16(), nobom: Buffer.from(env, 'utf16le'),
+    lines: Buffer.from('\ufeffa\u2028' + env + '\u2028b', 'utf16le'), fakebom: Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(env)]), double: Buffer.from('\ufeff\ufeff' + env), odd: Buffer.concat([Buffer.from('\ufeff' + env, 'utf16le'), Buffer.from([0x41])]) };
+  for (const [name, body] of Object.entries(tricks)) {
+    fs.writeFileSync(path.join(dir, name + '.env'), body); git('add', name + '.env');
+    assert.equal(scan('--staged').status, 1, 'an env secret is caught as ' + name);
+    fs.writeFileSync(path.join(dir, name + '.env'), 'clean'); git('add', name + '.env');
+  }
   for (const [name, body] of [['a.js', 'k = ' + key], ['b.js', '++ ' + key], ['c.js', Buffer.from('\ufeffk = ' + key, 'utf16le')], ['e.js', Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('k = ' + key)])], ['f.js', Buffer.from('k = ' + key, 'utf16le')],
     ['g.js', Buffer.from('k = ' + key, 'utf16le').swap16()], ['h.js', Buffer.concat([Buffer.from('x\0'), Buffer.from(key)])], ['i.js', Buffer.concat([Buffer.from('\ufeffok', 'utf16le'), Buffer.from('\n' + key)])], ['d.js', Buffer.concat([Buffer.from([0xff, 0x80, 0x0a]), Buffer.from('k = ' + key)])], ['n\u00f6te \u97f3.js', 'k = ' + key]]) {
     fs.writeFileSync(path.join(dir, name), body); git('add', name);
