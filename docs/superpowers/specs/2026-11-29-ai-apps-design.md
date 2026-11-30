@@ -1,6 +1,7 @@
 # Using AI plans instead of API calls: design
 
-Status: waiting for the owner's approval. Two independent parts, built in this order: A, then B.
+Status: approved by the owner on 2026-11-30 ("do the full list under 4", which was this design and the MIT LICENSE file). Two independent parts, built in
+this order: A, then B.
 
 ## Intent
 

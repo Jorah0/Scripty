@@ -202,17 +202,19 @@ function welcomeProject() {
 const saveSettings = debounce(() => api.setSettings(state.settings), 400);
 const saveSoon = debounce(() => saveNow(), 800);
 function markDirty() { state.dirty = true; const s = $('#save-state'); s.textContent = 'Unsaved'; s.classList.add('dirty'); saveSoon(); }
+let saver = api.saveProject; // swapped out by the self-test
 async function saveNow() {
-  if (!state.project) return;
+  if (!state.project) return true;
   const p = state.project;
   p.content = editor().value;
   p.title = $('#project-title').value.trim() || 'Untitled script';
   p.updatedAt = Date.now();
   try {
-    await api.saveProject(p);
+    await saver(p);
     state.dirty = false;
     const s = $('#save-state'); s.textContent = 'Saved'; s.classList.remove('dirty');
-  } catch (e) { toast('Save failed: ' + cleanErr(e), 'err'); }
+    return true;
+  } catch (e) { toast('Save failed: ' + cleanErr(e), 'err'); return false; }
 }
 
 // ================= toasts, modals, menus =================
@@ -588,6 +590,8 @@ function snapshot(label, auto) {
   if (state.tool === 'history') renderTool();
   return id;
 }
+/** The button of a message can be pressed after another script was opened. */
+const undoFor = snapId => { const proj = state.project; return () => (state.project === proj ? undoTo(snapId) : toast('That change was in another script. Open it and use History.', 'err')); };
 /** Undo an AI change: keep the AI version as a snapshot, then put back what was there before (possibly an empty editor). */
 function undoTo(snapId) {
   if (snapId) return restoreSnapshot(snapId, true);
@@ -946,7 +950,7 @@ function checkReady(members) {
 function newRun(kind, title, strategy) {
   const r = { id: uid(), kind, title, strategy: strategy || '', createdAt: Date.now(), status: 'running', lanes: [], winner: null, activeLane: null, final: null };
   state.project.runs.unshift(r);
-  state.project.runs = state.project.runs.slice(0, 25);
+  state.project.runs = K.keepRuns(state.project.runs);
   state.liveRuns.add(r.id);
   setTool('runs');
   updateGhost();
@@ -975,10 +979,13 @@ async function runLane(r, lane, prompt) {
   return lane.status === 'done' && lane.text.trim() ? lane.text : null;
 }
 function finishRun(r, proj) {
-  if (proj && proj !== state.project) api.saveProject(proj); // finished after the user switched projects: save it to its own project
   r.status = r.cancelled ? 'cancelled' : r.lanes.some(l => l.status === 'done') ? 'done' : 'error';
   if (r.final) r.activeLane = r.final;
   state.liveRuns.delete(r.id);
+  if (proj && proj !== state.project) { // finished after the user switched projects: it belongs to its own
+    if (proj.id !== state.project.id) saver(proj);
+    else { const i = state.project.runs.findIndex(x => x.id === r.id); if (i < 0) state.project.runs = K.keepRuns([r, ...state.project.runs]); else state.project.runs[i] = r; } // opened again since: the copy on screen is newer
+  }
   renderToolIf('runs'); updateGhost(); markDirty();
 }
 function cancelRun(r) {
@@ -1095,7 +1102,7 @@ function applyLane(r, lane, how) {
   else snapId = replaceEditor(text, 'Before ' + r.title);
   r.applied = lane.id;
   if (state.lab.autoLearn) learn(r, lane);
-  toast('Script updated from ' + pname(lane.provider), 'ok', { label: 'Undo', fn: () => undoTo(snapId) });
+  toast('Script updated from ' + (r.app ? lane.name : pname(lane.provider)), 'ok', { label: 'Undo', fn: undoFor(snapId) });
 }
 async function assist(instruction, label, wholeOnly) {
   const ed = editor();
@@ -1119,7 +1126,7 @@ async function assist(instruction, label, wholeOnly) {
   else if (!hasSel && editor().value === whole) { snapId = replaceEditor(text, 'Before ' + label); r.applied = lane.id; }
   else return toast('The script changed while the AI was working, so nothing was replaced. Use the result in AI Runs.', 'err');
   if (state.lab.autoLearn) learn(r, lane);
-  toast(label + ' applied', 'ok', { label: 'Undo', fn: () => undoTo(snapId) });
+  toast(label + ' applied', 'ok', { label: 'Undo', fn: undoFor(snapId) });
 }
 async function runTool(key, extra) {
   const t = K.TOOL_ACTIONS[key] || { label: 'Answer', prompt: extra };
@@ -1279,6 +1286,7 @@ async function setView(v) {
   if (v === 'providers') renderProviders();
   if (v === 'settings') renderSettings();
   if (v === 'routing') await renderRouting();
+  if (v === 'aiapps') renderAiApps();
   if (v === 'remote') { renderRemote(); refreshRemoteStatus(); }
   if (v === 'lab') openLab();
   if (v !== 'studio') { stopRead(); readerFull(false); }
@@ -1369,6 +1377,7 @@ function renderSettings() {
 
 // ================= projects =================
 async function openProjectObj(p) {
+  if (state.project && !(await saveNow())) return false; // it is not left while its changes are not safe
   stopRead();
   closeFinder();
   lastCue = '';
@@ -1377,7 +1386,7 @@ async function openProjectObj(p) {
     if (pr && deck.rec.length) { if ((pr.cueTiming || []).length) pr.cueTimings = [deck.rec, ...(pr.cueTimings || [])]; else pr.cueTiming = deck.rec; }
     deck.rec = null;
   }
-  if (state.project) await saveNow();
+  if (state.project && !(await saveNow())) return false;
   state.project = p;
   state.settings.lastProjectId = p.id;
   saveSettings();
@@ -1396,7 +1405,7 @@ async function openProject(id) {
 }
 async function newScript(type) {
   const p = newProject(type || state.settings.defaultType);
-  await openProjectObj(p);
+  if ((await openProjectObj(p)) === false) return;
   toast('New ' + K.typeOf(p.brief.type).label + ' script — fill in the brief and press Generate, or start typing.');
 }
 
@@ -1409,7 +1418,7 @@ async function importFile(intoSource) {
   if (f.ext === 'json') {
     try {
       const j = JSON.parse(text);
-      if (j && typeof j.content === 'string' && j.brief) { await openProjectObj(normalizeProject({ ...j, id: uid(), updatedAt: Date.now() })); return toast('Project imported', 'ok'); }
+      if (j && typeof j.content === 'string' && j.brief) { if ((await openProjectObj(normalizeProject({ ...j, id: uid(), updatedAt: Date.now() }))) === false) return; return toast('Project imported', 'ok'); }
     } catch { /* plain JSON text */ }
   }
   if (f.ext === 'srt' || f.ext === 'vtt') text = text.replace(/^WEBVTT.*$/m, '').split(/\r?\n/).filter(l => !/^\d+$/.test(l.trim()) && !/-->/.test(l)).join('\n').replace(/\n{3,}/g, '\n\n').trim();
@@ -1420,7 +1429,7 @@ async function importFile(intoSource) {
   if (editor().value.trim()) {
     const p = newProject(brief().type);
     p.title = title; p.content = text; p.brief.mode = 'fix';
-    await openProjectObj(p);
+    if ((await openProjectObj(p)) === false) return;
   } else {
     setEditorValue(text);
     $('#project-title').value = title;
@@ -2499,6 +2508,7 @@ async function init() {
   await saveNow();
   api.onHotkey(runHotkey);
   startVoices().catch(() => {});
+  startAiApps().catch(() => {});
   startRouting().catch(e => toast('Sound routing: ' + cleanErr(e), 'err'));
   applyHotkeys().catch(() => {});
   api.onRemoteCommand(cmd => { try { handleRemote(cmd); } catch (e) { toast(cleanErr(e), 'err'); } });
@@ -2581,6 +2591,18 @@ window.__scripty = {
     type('#reader-wpm', '110'); type('[data-bind="brief.type"]', 'podcast');
     ok(brief().type === 'podcast' && wpm() === 110 && $('#reader-wpm').value === '110', 'changing the script type keeps your pace: ' + wpm());
     state.project.brief = keepBrief; renderBrief(); refreshAnalysis();
+    // work is never lost between scripts
+    { const p1 = state.project, keepSave = api.saveProject, keepText = editor().value;
+      const t1 = newProject('youtube'), t2 = newProject('youtube'); t1.title = 'one'; t2.title = 'two'; t2.content = 'TWO';
+      await openProjectObj(normalizeProject(t1)); replaceEditor('AI TEXT', 'Before x'); const undo = undoFor(''); await openProjectObj(normalizeProject(t2)); undo();
+      ok(editor().value === 'TWO', 'Undo belongs to the script it was made in: ' + editor().value);
+      saver = async () => { throw new Error('disk full'); }; editor().value = 'UNSAVED'; markDirty(); const stays = state.project; await openProjectObj(normalizeProject(t1)); ok(state.project === stays && editor().value === 'UNSAVED', 'a script that cannot be saved is not left');
+      const wrote = []; saver = async p => { wrote.push(p); return keepSave(p); }; await saveNow();
+      const old = state.project, run = newRun('assist', 'late'); const lane = addLane(run, { provider: 'ollama' }); lane.text = 'LATE'; lane.status = 'done'; run.final = lane.id;
+      await openProjectObj(normalizeProject(t1)); await openProjectObj(normalizeProject(await api.loadProject(old.id))); editor().value = 'NEWER'; await saveNow(); wrote.length = 0; finishRun(run, old);
+      ok(!wrote.some(p => p.content !== 'NEWER') && state.project.runs.some(x => x.id === run.id && x.status === 'done'), 'a run that ends late never saves an older copy over a newer one: ' + JSON.stringify(wrote.map(p => p.content)));
+      saver = keepSave; await openProjectObj(p1); ok(editor().value === keepText, 'and the script from before is back');
+      await api.deleteProject(t1.id); await api.deleteProject(t2.id); $('#toasts').innerHTML = ''; }
     const routeErr = await routeCheck(); ok(!routeErr, 'routing: ' + routeErr);
     const readerErr = await this.readerCheck();
     ok(!readerErr, 'reader: ' + readerErr);

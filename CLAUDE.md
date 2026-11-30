@@ -1,7 +1,7 @@
 # Scripty
 
 Electron desktop app (plain JavaScript, no framework or bundler) plus an Android companion. Main process: `main.js`; window: `src/app.js`,
-`src/sfx.js`, `src/routing-ui.js`, `src/voice-ui.js`; pure modules shared by both and by tests: `src/core/`; phone page: `src/remote/`. Features are listed in README.md.
+`src/sfx.js`, `src/routing-ui.js`, `src/voice-ui.js`, `src/aiapps-ui.js`; pure modules shared by both and by tests: `src/core/`; phone page: `src/remote/`. Features are listed in README.md.
 
 ## Project contract
 
@@ -25,6 +25,9 @@ Electron desktop app (plain JavaScript, no framework or bundler) plus an Android
   line the user had made by their AI voice service (`src/core/voice.js`): `https://api.elevenlabs.io` only, stored only as such a WAV in `voices/`.
 - Spend money by itself: an AI voice line is made only while AI voices are on and after the user pressed a button that showed the cost, and only once.
 - Let the window name a path or an address: files by dialog token or library id, clips by id from our own search.
+- Give an AI app (`src/core/aiapps.js`) more than its five tools: read a script, read the brief, add a draft or a new script. It never changes a text, the view
+  or the focus, never reaches settings, keys, files or sounds, never costs anything, and is off until the user switches it on. Its secret is kept as a hash
+  only; being in clear in that app's own setup is the one stated exception.
 - Put text from the AI, the network or a project file into HTML without `esc()`.
 - Lose user work: no delete without the user asking; a snapshot before every AI change; originals are kept.
 - Contact a paid API, publish, push or delete user data in tests.

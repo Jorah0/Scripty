@@ -30,6 +30,9 @@ the same tree: ask for that run, or do it yourself in a copy. Without it, report
 - **AI voices** (`src/core/voice.js`, `src/voice-ui.js`): off by default; off means no request and no change to a reading; made only from a button that showed the
   cost, each line once; key encrypted, only to `api.elevenlabs.io`, redirects refused, in no error; a setting the model does not take is not sent and the user is
   told; a missing or damaged line is read as before; a reading never waits for the service.
+- **AI apps** (`src/core/aiapps.js`, `src/bridge/`, `src/aiapps-ui.js`): off by default; 127.0.0.1, exact Host, no Origin, POST /mcp, one 256-bit secret per app kept
+  as a hash; arguments exactly as the schema; a draft only ever reaches AI Runs of the script it names (open: the window; closed: its file, never lost to a save);
+  its own limit of ten; never a Model Lab example; never an error that says something about this PC.
 - **Sound library**: every write passes `Wav.check`; file names pass `isSfxFile`, ids `SAFE_ID`; originals are kept; `library.json` is untrusted.
 - **IPC**: the window passes tokens and ids, never paths or addresses; arguments are validated in main.
 - **HTML**: every string from AI, network, library or project goes through `esc()`.

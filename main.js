@@ -14,6 +14,7 @@ const { createRouting, cleanEvent } = require('./src/core/routing.js');
 const { createRouteLink } = require('./src/core/routelink.js');
 const { createRemote, apkFor } = require('./src/core/remote.js');
 const { createVoice } = require('./src/core/voice.js');
+const { createAiApps } = require('./src/core/aiapps.js');
 const QRCode = require('qrcode');
 
 const SMOKE = process.argv.includes('--smoke');
@@ -366,6 +367,7 @@ function runSmoke() {
     await smokeRemote(errors);
     await smokeRouting(errors);
     await smokeLink(errors);
+    await smokeAiApps(errors);
     if (SHOT_DIR) {
       for (const view of ['studio', 'scene', 'reader', 'perform', 'writers', 'providers', 'sounds', 'projects', 'settings', 'remote', 'lab', 'lab-design', 'models', 'light']) {
         try { await win.webContents.executeJavaScript('window.__scripty.show(' + JSON.stringify(view) + ')'); } catch (e) { errors.push('show ' + view + ': ' + e.message); }
@@ -582,6 +584,49 @@ async function smokeRemote(errors) {
 
 // ---------- Remote Link (phone / tablet / other PC controls this app) ----------
 let remote = null, remoteError = '';
+/** End to end: the real server, asked over HTTP as an AI app would, against the real window. */
+async function smokeAiApps(errors) {
+  const ok = (c, m) => { if (!c) errors.push('ai apps: ' + m); }, js = s => win.webContents.executeJavaScript(s);
+  const made = [];
+  try {
+    ok(!aiApps.status().running, 'listening before it was switched on');
+    await js('setView("aiapps")'); await js('document.getElementById("apps-on").click(); sleep(300)');
+    ok(aiApps.status().running, 'the switch does not start it');
+    await js('document.querySelector("[data-app=codex] [data-action=app-connect]").click(); sleep(300)');
+    const toml = copied, secret = (/Bearer ([\w-]{43})"/.exec(toml) || [])[1]; ok(!!secret && toml.startsWith('[mcp_servers.scripty]'), 'setup text: ' + toml.replace(/Bearer [\w-]+/, 'Bearer ...'));
+    ok(!(await js('document.body.innerHTML + JSON.stringify(appsInfo)')).includes(secret), 'the secret reached the window');
+    ok(!fs.readFileSync(CONFIG(), 'utf8').includes(secret), 'the secret is in the settings');
+    await js('setView("studio")');
+    const call = async (name, args = {}) => { const r = await fetch('http://127.0.0.1:' + aiApps.status().port + '/mcp', { method: 'POST', headers: { authorization: 'Bearer ' + secret, 'content-type': 'application/json', 'mcp-protocol-version': '2025-06-18' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) }); const j = await r.json().catch(() => ({})); return j.result || { isError: true, content: [{ text: 'HTTP ' + r.status }] }; };
+    await js('window.__a = editor().value; editor().value = "ON SCREEN, NOT SAVED"; refreshAnalysis(); window.__runs = state.project.runs; state.project.runs = []; true');
+    const open = await js('state.project.id'), list = (await call('list_scripts')).structuredContent; ok(list && list.scripts.some(s => s.id === open && s.open), 'list: ' + JSON.stringify(list));
+    const read = (await call('read_script')).structuredContent; ok(read && read.text === 'ON SCREEN, NOT SAVED' && read.script_id === open, 'the open script as it is on screen');
+    const b = (await call('get_brief')).structuredContent; ok(b && /Scripty|script/i.test(b.instructions) && b.instructions.length > 200 && b.version === read.version, 'the brief');
+    const before = await js('JSON.stringify([state.view, state.tool, state.editorMode, editor().value, document.activeElement.id])');
+    const sent = await call('send_draft', { script_id: open, text: 'DRAFT <img src=x onerror="window.__xss=1">', title: '<b>T</b>' }); ok(!sent.isError, 'draft: ' + JSON.stringify(sent));
+    ok(await js('JSON.stringify([state.view, state.tool, state.editorMode, editor().value, document.activeElement.id])') === before, 'a draft changed the editor, the view or the focus');
+    ok(await js('setTool("runs"); state.project.runs.length === 1 && document.querySelector(".lane-body").textContent.includes("<img") && !document.querySelector(".lane-body img") && !document.querySelector(".run-head b b")'), 'it is shown as text in AI Runs');
+    await js('state.settings.autoApply = true; document.querySelector("[data-action=lane-use]").click(); sleep(50)'); ok((await js('editor().value')).startsWith('DRAFT'), 'Use applies it'); ok(!(await js('window.__xss')), 'and runs nothing');
+    ok(!(await js('!!document.querySelector("[data-action=lane-teach]")')), 'it is never offered to the Model Lab');
+    await js('[...document.querySelectorAll("#toasts .toast button")].pop().click(); sleep(50)'); ok(await js('editor().value') === 'ON SCREEN, NOT SAVED', 'and Undo takes it back');
+    for (let i = 0; i < 11; i++) await call('send_draft', { script_id: open, text: 'd' + i }); ok(await js('state.project.runs.filter(r => r.app).length') === 10, 'at most ten');
+    // one that is not open
+    const other = await js('(async () => { const p = newProject("asmr"); p.title = "Closed one"; p.content = "CLOSED"; await api.saveProject(p); return p.id; })()'); made.push(other);
+    ok(!(await call('send_draft', { script_id: other, text: 'for the closed one' })).isError, 'a draft for a closed script');
+    const file = readJSON(path.join(PROJECTS(), other + '.json'), {}); ok(file.content === 'CLOSED' && file.runs.length === 1 && file.runs[0].app === 'codex', 'is in its file, beside the text');
+    await js('(async () => { window.__p = state.project; await openProjectObj(normalizeProject(await api.loadProject(' + JSON.stringify(other) + '))); return true; })()'); ok(await js('editor().value === "CLOSED" && state.project.runs.length === 1 && state.project.runs[0].lanes[0].text === "for the closed one"'), 'and is there when it is opened');
+    // it arrives while that script is being opened
+    const race = await js('(async () => { const p = await api.loadProject(window.__p.id); return p.id; })()'); ok(!(await call('send_draft', { script_id: race, text: 'IN BETWEEN' })).isError, 'a draft in between');
+    await js('(async () => { await openProjectObj(window.__p); await sleep(100); return true; })()'); ok(await js('state.project.runs.some(r => r.lanes[0].text === "IN BETWEEN")'), 'is not lost when the window saves what it had read');
+    const fresh = (await call('new_script', { title: 'Made by an app', type: 'asmr', text: 'HELLO' })).structuredContent; made.push(fresh.script_id); ok(await js('state.project.id') === open, 'a new script does not open');
+    await js('(async () => { await openProjectObj(normalizeProject(await api.loadProject(' + JSON.stringify(fresh.script_id) + '))); return true; })()'); ok(await js('editor().value === "HELLO" && brief().type === "asmr" && $("#project-title").value === "Made by an app"'), 'and opens like any other');
+    await js('(async () => { await openProjectObj(window.__p); editor().value = window.__a; state.project.runs = window.__runs; refreshAnalysis(); await saveNow(); document.getElementById("toasts").innerHTML = ""; return true; })()');
+    await js('setView("aiapps")'); await js('document.querySelector("[data-app=codex] [data-action=app-disconnect]").click(); sleep(200)'); ok((await call('list_scripts')).content[0].text === 'HTTP 401', 'Disconnect ends it at once');
+    await js('document.querySelector("[data-app=claude-desktop] [data-action=app-connect]").click(); sleep(300)'); ok(fs.existsSync(dataPath('Scripty.mcpb')) && fs.statSync(dataPath('Scripty.mcpb')).size > 1000, 'the extension is saved');
+    await js('document.getElementById("apps-on").click(); sleep(300)'); ok(!aiApps.status().running, 'and off means off');
+    await js('setView("studio")');
+  } catch (e) { errors.push('ai apps threw: ' + e.message); } finally { for (const i of made) if (SAFE_ID.test(i)) fs.rmSync(path.join(PROJECTS(), i + '.json'), { force: true }); }
+}
 function initRemote() {
   remote = createRemote({
     staticDir: path.join(__dirname, 'src'),
@@ -653,6 +698,27 @@ function initVoice() {
 }
 const voiceStatus = () => ({ ...voice.status(), key: config.keys.elevenlabs && voiceKey() ? 'saved' : voiceKey() ? 'env' : 'none', made: voice.size() });
 
+// ---------- AI apps (Claude, ChatGPT / Codex over MCP) ----------
+let aiApps = null;
+const asks = new Map();
+/** One question to the window; its answer comes back by number. No window: nothing is open. */
+function askWindow(what, args) {
+  if (!win || win.isDestroyed()) return Promise.resolve({ id: null, open: false });
+  return new Promise(res => { const n = crypto.randomUUID(); asks.set(n, res); setTimeout(() => asks.delete(n), 20000); win.webContents.send('apps:ask', n, what, args); });
+}
+/** config.remote.aiApps: older versions keep what is inside config.remote and never read it. */
+function initAiApps() {
+  const tell = (ch, ...a) => { if (win && !win.isDestroyed()) win.webContents.send(ch, ...a); };
+  aiApps = createAiApps({
+    load: () => config.remote.aiApps, save: c => { config.remote.aiApps = c; saveConfig(); }, version: app.getVersion(), ask: askWindow,
+    store: { list: () => { try { return fs.readdirSync(PROJECTS()).filter(f => f.endsWith('.json')).map(f => f.slice(0, -5)).filter(i => SAFE_ID.test(i)); } catch { return []; } },
+      read: i => (SAFE_ID.test(i) ? readJSON(path.join(PROJECTS(), i + '.json'), null) : null),
+      write: p => { if (!p || !SAFE_ID.test(p.id)) throw new Error('Bad project'); writeJSON(path.join(PROJECTS(), p.id + '.json'), p); } },
+    late: (i, runs) => tell('apps:late', i, runs), onStatus: () => { if (aiApps) tell('apps:status', aiApps.status()); },
+    ...(SMOKE ? { port: 0 } : {}),
+  });
+}
+
 // ---------- IPC ----------
 const SAFE_ID = /^[a-z0-9-]{6,64}$/;
 function handle(ch, fn) { ipcMain.handle(ch, async (e, ...a) => fn(e, ...a)); }
@@ -703,10 +769,10 @@ function registerIPC() {
         words: (String(p.content || '').match(/\S+/g) || []).length, preview: String(p.content || '').slice(0, 220) };
     }).filter(Boolean).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
   });
-  handle('projects:load', (e, id) => { if (!SAFE_ID.test(id)) throw new Error('Bad id'); return readJSON(path.join(PROJECTS(), id + '.json'), null); });
+  handle('projects:load', (e, id) => { if (!SAFE_ID.test(id)) throw new Error('Bad id'); const p = readJSON(path.join(PROJECTS(), id + '.json'), null); aiApps.loaded(id); return p; });
   handle('projects:save', (e, proj) => {
     if (!proj || !SAFE_ID.test(proj.id)) throw new Error('Bad project');
-    writeJSON(path.join(PROJECTS(), proj.id + '.json'), proj);
+    writeJSON(path.join(PROJECTS(), proj.id + '.json'), aiApps.saving(proj)); // with any draft that arrived since the window read it
     return true;
   });
   handle('projects:delete', (e, id) => { if (!SAFE_ID.test(id)) throw new Error('Bad id'); fs.rmSync(path.join(PROJECTS(), id + '.json'), { force: true }); return true; });
@@ -931,6 +997,20 @@ function registerIPC() {
   handle('voice:save', (e, id, wav) => voice.save(id, wav));
   handle('voice:clear', () => { voice.clear(); return voice.size(); });
   if (SMOKE) handle('smoke:spoken', (e, id) => (id ? fs.readFileSync(voice.file(id)) : spoken));
+  handle('apps:status', () => aiApps.status());
+  handle('apps:enable', async (e, on) => { await aiApps.enable(on === true); return aiApps.status(); });
+  handle('apps:port', async (e, p) => { await aiApps.setPort(Number(p)); return aiApps.status(); });
+  handle('apps:disconnect', (e, kind) => { aiApps.disconnect(String(kind)); return aiApps.status(); });
+  /** The secret goes to the app's own setup, the clipboard or a file the user chose, never to the window. */
+  handle('apps:connect', async (e, kind) => {
+    kind = String(kind);
+    if (kind !== 'claude-desktop') { aiApps.setup(kind, ''); copyText(aiApps.setup(kind, aiApps.connect(kind))); return { done: true, status: aiApps.status() }; }
+    const r = SMOKE ? { filePath: dataPath('Scripty.mcpb') } : await dialog.showSaveDialog(win, { title: 'Save the Scripty extension for Claude', defaultPath: 'Scripty.mcpb', filters: [{ name: 'Claude extension', extensions: ['mcpb'] }] });
+    if (r.canceled || !r.filePath) return { done: false, status: aiApps.status() }; // nothing made: an earlier setup still works
+    fs.writeFileSync(r.filePath, aiApps.extension(kind, aiApps.connect(kind)));
+    return { done: true, status: aiApps.status() };
+  });
+  ipcMain.on('apps:answer', (e, n, r) => { const f = asks.get(n); if (f) { asks.delete(n); f(r && typeof r === 'object' ? r : {}); } });
   handle('remote:status', () => remoteStatus());
   handle('remote:enable', async (e, on) => {
     config.remote.enabled = !!on; saveConfig();
@@ -965,11 +1045,13 @@ else {
     initRemote();
     initVoice();
     initRouting();
+    initAiApps();
     Menu.setApplicationMenu(null);
     registerIPC();
     createWindow();
     if (config.remote.enabled && !SMOKE) startRemote();
     routing.sync();
+    aiApps.sync();
   });
   app.on('before-quit', () => { quitting = true; if (remote) remote.stop(); });
   app.on('will-quit', () => globalShortcut.unregisterAll());
