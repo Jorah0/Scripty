@@ -1,6 +1,7 @@
 # Audio routing: design
 
-Status: waiting for the owner's approval.
+Status: approved to build by the owner on 2026-11-29 ("continue with iplimentation"), then corrected after a design check; the corrections are the builder's calls
+and are marked (call).
 
 ## Intent
 
@@ -17,7 +18,8 @@ select the routing method."
 ## Non-goals and anti-goals
 
 - The read-aloud voice is not routed (it comes from Windows, not from Scripty's mixer). Nor are auditions: the clip finder, the next-source key, the AI
-  sound preview, the library and soundboard play buttons. They play on this PC only, so trying a sound never goes out on a stream.
+  sound preview, the library and soundboard play buttons (the phone's too), and the cue list's play buttons and "Play all in order" (call). They play on this PC's
+  chosen device whether or not This PC is on (call), and stopping one never stops a destination.
 - No Stream Deck plugin: its own Hotkey action is enough. No control of OBS (scenes, streaming). No internet relay. No Android change.
 - It is a failure if a destination that is slow or gone delays or stops the reading, if a sound plays late, or if a method is swapped without the user.
 
@@ -54,8 +56,9 @@ A new page, "Routing". With everything off, Scripty sounds exactly as today, by 
 
 ## What is routed
 
-Everything that plays through `playCueLabel`: the reader, the table read, the cue deck and its keys, timed playback, cue chips in Perform, and a phone's
-`play-cue`. Stopping sounds (key, Escape, pausing or stopping a reading) stops them everywhere.
+The reader, the table read, the cue deck and its keys, timed playback, cue chips in Perform, and a phone's `play-cue`. Stopping sounds (key, Escape, the deck's
+or the phone's Stop, pausing or stopping a reading) stops them everywhere. On a linked PC, Stop and Escape also silence what it is receiving (call). If a
+receiver loses the sender it fades everything out within 5 s, so nothing keeps playing with no way to stop it (call).
 
 The mixer keeps its own clock: how long a cue takes, and so when the reading moves on, is always decided on this PC and never waits for a destination.
 
@@ -64,13 +67,15 @@ The mixer keeps its own clock: how long a cue takes, and so when the reading mov
 Today the deck keeps its own place, so Next during a reading can replay the first cue. Changed, for both the paced reader and the table read:
 
 - When the reader plays a cue, Next moves to the one after it.
-- Next during a reading (running or paused) plays the first cue at or after the reading's place that has not played. The reader then passes that cue without
-  playing it or waiting for it.
+- Next during a reading (running or paused) plays the first unplayed cue at or after Next's place. The reader then passes that cue without playing it or
+  waiting for it. Cues the reader never reaches (in headings and VISUAL: lines) stay reachable by the key, in text order (call).
 - Starting, restarting, or jumping to a line forgets which cues were played and points Next at the first cue from there.
 - After the last cue, during a reading, it says so instead of going back to the first. Outside a reading it wraps, as today.
 - Replay repeats the last cue heard, from the key or the reader.
 - With "Play sound cues" off, the reader neither plays nor moves Next: the key is the only thing playing sounds.
-- If the script changes, the reader stops as today; places are never carried into a different script.
+- If the script changes, the paced reader stops as today, and so does the table read, which today carries on with a stale place (call). Opening another
+  script resets the deck. Places are never carried into a different script.
+- Record timing during a reading also records the cues the reader plays, so the saved timing has no holes. Restart then means "from the reading's place" (call).
 
 Stream Deck: System > Hotkey, set to the same key. F13 to F24 are suggested because nothing else uses them; capture and registration are checked for them.
 The button's help says "Work in other apps" must be on, and offers to turn it on. On a linked PC, "My sound keys control" sends Next, Replay and Stop to the
@@ -81,15 +86,16 @@ other Scripty instead of the local one. The next-source key stays local. If that
 **Play there.** The receiver (an OBS Browser Source page, or a linked Scripty) holds one event connection to the sender, reports what it has, and plays.
 - Files: fetched ahead by library id, the current script's cues first from Next onwards. At most 60 MB a sound and 256 MB in all; what does not fit is
   named on the row, with "use Live". Only files `Wav.check` accepts are offered. A changed or removed sound is dropped and fetched again.
-- Built-in and AI-made sounds are not sent as audio: the receiver runs the same recipe (AI recipes through `sanitizeRecipe` again) with the same pitch,
-  level and length. Their random detail differs between places, as it does between two plays today.
-- "Play" carries a number, what to play, variation, volume, the length limit, and the sender's time. The receiver remembers the smallest delay it has seen;
-  a message more than 500 ms slower than that, or a sound not ready within 500 ms, is skipped and reported as missed. Nothing is queued while offline.
+- Built-in and AI-made sounds are not sent as audio: the receiver runs the same recipe with the same pitch, level and length. An AI recipe is sent as layers
+  only, without its name or keywords, and goes through `sanitizeRecipe` again. The random detail differs between places, as between two plays today.
+- "Play" carries a number, what to play, variation, volume, the length limit, and the sender's time. The receiver keeps the clock difference by round trip
+  every 30 s (the fastest of the last 8). A message over 500 ms old, or a sound not ready within 500 ms, is skipped and reported as missed. Nothing is queued
+  while offline (call: the first version compared against an all-time minimum, which clock drift would have broken).
 - The receiver's own limiter applies, so overlapping sounds cannot crackle.
 
 **Live.** One `RTCPeerConnection` per receiver, made in the window; messages pass through main over the same authenticated connection.
-- Opus stereo at 256 kbps both ways of negotiation, no STUN or TURN servers, so nothing leaves the network. Addresses are sent only to linked receivers;
-  Scripty's side offers real local addresses, because hidden ones often do not resolve between PCs.
+- Opus stereo at 256 kbps, no STUN or TURN servers. Main rewrites every address in every message to that of the authenticated connection it came over, so
+  the window never names an address and a holder of a key cannot point Scripty at another machine (call).
 - No connection within 10 s: "Live could not connect" on the row, retried every 30 s. Never a silent change of method.
 
 **Windows device.** The chosen output plays the same mix, beside This PC. This PC's own device works the same way.
@@ -104,24 +110,29 @@ a second device plays at the same time, Live holds 257 kbps with about 31 ms of 
 
 ## Linking
 
-Uses the existing Remote Link server (same port, host check, limits) with a role per device. A device with no role is a phone, as today.
+A server of its own, `src/core/routing.js`, beside Remote Link and sharing its checks (call: an older Scripty would have treated a routing key in the phone
+list as a full phone). Its links are kept in `config.remote.routing`, which older versions keep and ignore. Port 47831, changeable if taken.
 
-| Role | May |
+| Kind | May |
 |---|---|
-| phone | what it may do today |
 | obs | receive sounds and report status |
-| scripty | the same, plus Next, Replay, Stop |
+| scripty | the same, plus Next, Replay, Stop, if "its keys work here" is on for that row |
 
-- The server runs while Remote Link is on or an OBS or Scripty row is on. Only OBS on this PC: it listens on 127.0.0.1 alone. With Remote Link off, pairing a
-  phone is refused and phones get 403. A role never opens another role's addresses, and a role cannot be changed after pairing.
+- It runs while an OBS or Scripty row is on or pairing is open. With only OBS on this PC it listens on 127.0.0.1 alone. Turning a row off ends its sound, not
+  its keys (call). A kind cannot change after pairing.
 - **OBS:** Copy link makes a new random key, stores only its hash, and main puts the address on the clipboard; the key is after the `#`, and never goes to the
   window. Making it again replaces the old one. The user adds a Browser Source with that address and turns on "Control audio via OBS". It keeps
   playing in other scenes unless "Shutdown source when not visible" is on. For another PC the link has this PC's address, and the page says it must be copied
   again if that changes.
-- **Scripty:** on the sender, "Let another Scripty connect" shows the 6-digit code for 10 minutes (same lockout as phones) and answers searches during that
-  time only. On the receiver, Find sends a search on the local network; main keeps the addresses and the window gets only an id and a name. Where searching is
-  blocked, the sender copies a link (address, no key) and the receiver's Paste link makes main read the clipboard itself, accept only a private IPv4 address
-  and ask with a native dialog. The code is needed either way. The receiver's key is stored encrypted, or for the session only without OS encryption.
+- **Scripty:** on the sender, "Let another Scripty connect" shows a 10-character code (50 bits, letters and digits that cannot be confused) for 10 minutes, with
+  5 tries, separate from the phone code. Find sends a search on the local network; main keeps the addresses and the window gets an id and a name. Where
+  searching is blocked, Paste link makes main read an address from the clipboard, accept only a private one (10/8, 172.16/12, 192.168/16, 169.254/16 and
+  Tailscale's 100.64/10), and ask with a native dialog.
+- The code itself is never sent. Both sides prove it with HMAC over fresh random values, and the key travels encrypted (AES-256-GCM) under a scrypt key made from
+  the code, so a machine pretending to be the sender learns neither (call).
+- Before a linked Scripty sends its key it asks the other side to prove it knows that link (HMAC over a fresh value, with the key's hash). When the sender's
+  address has changed, it searches with the link's id; a sender answers such a search only for a link it knows, and the proof is required again (call).
+- The receiver's key is stored encrypted, or for the session only without OS encryption.
 - Two PCs can each link to the other. A sound received from another Scripty is never routed on, so there is no loop.
 - Main makes every connection to another Scripty: private addresses only, no redirects, bounded sizes and times, JSON checked field by field.
 
@@ -129,22 +140,22 @@ Uses the existing Remote Link server (same port, host check, limits) with a role
 
 1. **A rule exception.** "Download audio from any host but `cdn.freesound.org`" gets: "or from a linked Scripty, for playing only: `Wav.check` first, in
    memory, never written to disk or added to the library". CLAUDE.md and the reviewer's copy say so.
-2. **Readable keys.** The OBS key is readable in OBS's settings. Scripty-to-Scripty and OBS messages are plain HTTP on the network, like Remote Link today,
+2. **Readable keys.** The OBS key is readable in OBS's settings. After linking, messages are plain HTTP on the network, like Remote Link today,
    so someone on the same network who can watch traffic could copy a key: an obs key to hear the sounds, a scripty key also to press Next, Replay and Stop.
    Neither can read scripts, settings or API keys, or use AI. Live audio is encrypted, but someone able to alter network traffic could still intercept it.
-   Cue labels are not sent, only library ids, built-in names and recipes.
+   Cue labels are not sent, only library ids, built-in names and recipe layers.
 
 ## Testing
 
 Each item has a test that failed first; each security rule is broken once on purpose from a green baseline.
 
-- Unit: roles against every address and command, old devices without a role, bind address for each combination, key hashes, search replies only while
-  pairing is open, private-address check, no redirects, size and time limits, late and repeated messages, WAV and recipe checks on the receiver.
-- Self-check, in the real window with sound volume 0: the next-sound rules above for both readers; auditions never routed; everything off uses today's path;
+- Unit: both kinds against every address and command, Remote Link unchanged, bind address for each combination, key hashes, search replies only while
+  pairing is open, private-address check, no redirects, size and time limits, late and repeated messages, clock drift and steps, the pairing handshake against a wrong code and an impostor, WAV and recipe checks on the receiver.
+- Self-check, in the real window, silent by muting the window's output (volume 0 would leave nothing to measure): the next-sound rules above for both readers; auditions never routed; everything off uses today's path;
   a second window acting as OBS on the real page receives, plays, misses and reports; two Scripty servers in one process link both ways; Live level measured
   at the receiver with a known-good control; a missing device; a destination that stalls does not delay the reading.
 - Audio: tone level and distortion through the mixer are compared with the file played directly, at the output (lesson 0002).
-- By hand, by the owner: the physical Stream Deck, OBS, a second PC, the Windows firewall. Reported as not checked until then.
+- By hand, by the owner: the physical Stream Deck, OBS, a second PC, a real second output device, the Windows firewall. Reported as not checked until then.
 
 ## Build order
 
