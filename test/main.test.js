@@ -24,6 +24,7 @@ Module._load = function (id, ...a) { return id === 'electron' ? electron : id ==
 let answer = null;
 global.fetch = async (u, o) => answer(String(u), o);
 fs.existsSync = p => !String(p).endsWith('.apk') && realExists(p); // as in a clone without the Android build
+fs.writeFileSync(path.join(data, 'config.json'), JSON.stringify({ keys: { elevenlabs: { enc: false, data: Buffer.from('in-clear').toString('base64') } } })); // put there by hand
 require('../main.js');
 ready();
 fs.existsSync = realExists;
@@ -168,7 +169,8 @@ test('AI voices: the key is encrypted or refused, never shown; nothing is made w
   for (let i = 0; i < PCM.length / 2; i++) PCM.writeInt16LE(Math.round(5000 * Math.sin(i / 20)), i * 2);
   answer = async (u, o) => { asked.push([u, o]); return new Response(u.includes('/text-to-speech/') ? PCM : JSON.stringify({ voices: [{ voice_id: V, name: 'Ann' }], has_more: false }), { headers: { 'content-type': u.includes('/text-to-speech/') ? 'audio/pcm' : 'application/json' } }); };
   const conf = () => fs.readFileSync(path.join(data, 'config.json'), 'utf8'), L = { text: 'Hello', say: 'Hello', voice: V };
-  await assert.rejects(call('voice:setKey', KEY), /encrypt/i); assert.ok(!fs.existsSync(path.join(data, 'config.json')) || !conf().includes('elevenlabs'), 'no encryption, no key');
+  assert.equal((await call('voice:status')).key, 'none', 'a key kept in clear is not used'); await call('voice:setKey', '');
+  await assert.rejects(call('voice:setKey', KEY), /encrypt/i); assert.ok(!conf().includes('elevenlabs'), 'no encryption, no key');
   st.isEncryptionAvailable = () => true; st.encryptString = t => Buffer.from([...t].reverse().join('')); st.decryptString = b => [...b.toString()].reverse().join('');
   try {
     assert.equal((await call('voice:status')).key, 'none');
@@ -178,17 +180,18 @@ test('AI voices: the key is encrypted or refused, never shown; nothing is made w
     await assert.rejects(call('voice:make', L), /off/); assert.equal(asked.length, 0, 'off: nothing is sent');
     for (const on of ['yes', 1, {}]) { await call('config:setSettings', { aiVoice: on }); await assert.rejects(call('voice:make', L), /off/); }
     await call('config:setSettings', { aiVoice: true });
-    assert.equal((await call('voice:refresh')).voices[0].name, 'Ann');
+    assert.equal((await call('voice:refresh')).voices[0].name, 'Ann'); assert.equal(JSON.parse(conf()).voice.voices[0].name, 'Ann', 'the list is kept');
+    { const ok = answer; answer = async () => new Response(JSON.stringify({ detail: { code: 'invalid_text', message: 'no' } }), { status: 400 }); const bad = { ...L, text: 'Bad', say: 'Bad' }; await call('voice:cost', [bad]); assert.match((await call('voice:make', bad)).refused, /no/, 'a refused line is an answer'); answer = async () => new Response('{}', { status: 402 }); await assert.rejects(call('voice:make', bad), /credits/, 'no credits is not'); answer = ok; }
+    await assert.rejects(call('voice:make', L), /cost/, 'not before the cost was shown'); await call('voice:cost', [L]);
     const a = await call('voice:make', L); assert.ok(asked.every(([u, o]) => u.startsWith('https://api.elevenlabs.io/') && o.headers['xi-api-key'] === KEY));
     for (const bad of [Buffer.from('MZ'), new Uint8Array(100), null]) await assert.rejects(call('voice:save', a.id, bad));
     const done = await call('voice:save', a.id, wav(48000)); assert.equal(path.dirname(done.path), path.join(data, 'voices')); assert.deepEqual(fs.readdirSync(path.join(data, 'voices')), [a.id + '.wav']);
     assert.equal((await call('voice:find', [L]))[0].id, a.id); assert.equal((await call('voice:cost', [L])).lines, 0);
     const before = asked.length; assert.ok((await call('voice:make', L)).ready); assert.equal(asked.length, before, 'made once');
     await call('voice:setKey', ''); assert.equal((await call('voice:status')).key, 'none'); assert.ok(!conf().includes('elevenlabs'));
-    await assert.rejects(call('voice:make', { ...L, text: 'More' }), /key/i);
+    await call('voice:cost', [{ ...L, text: 'More' }]); await assert.rejects(call('voice:make', { ...L, text: 'More' }), /key/i);
     for (const id of ['elevenlabs', '__proto__', 'constructor']) await assert.rejects(call('config:setKey', id, 'x'));
-    // a key that was put in the file in clear by hand is not used
-    const c = JSON.parse(conf()); assert.ok(!c.keys.elevenlabs);
+    assert.ok(!JSON.parse(conf()).keys.elevenlabs);
     assert.equal((await call('voice:clear')).files, 0);
   } finally { Object.assign(st, keep); delete st.encryptString; delete st.decryptString; }
 });

@@ -22,7 +22,12 @@ function takeDrafts(runs) {
 }
 function startAiApps() {
   api.onAppAsk((n, what, a) => { let r = {}; try { r = answerApp(String(what), a); } catch (e) { console.warn(e); } api.appAnswer(n, r); });
-  api.onAppLate((id, runs) => { if (state.project && state.project.id === id) takeDrafts(runs); });
+  api.onAppLate((id, runs) => {
+    if (!state.project || state.project.id !== id) return;
+    const drafts = runs.filter(r => r.app);
+    for (const r of runs) if (!r.app) state.project.runs = K.mergeRun(state.project.runs, r);
+    if (drafts.length) takeDrafts(drafts); else { markDirty(); renderToolIf('runs'); }
+  });
   api.onAppStatus(gotApps);
   return api.appsStatus().then(gotApps);
 }
@@ -34,14 +39,14 @@ function renderAiApps() {
     const a = i.apps.find(x => x.kind === k.kind), file = k.kind === 'claude-desktop';
     const how = { 'claude-desktop': 'Save the file, then double-click it. Claude asks whether to install it.', codex: 'Paste it at the end of the file config.toml in the folder .codex of your user folder, then restart the app.', 'claude-code': 'Paste it into a terminal.' }[k.kind];
     return '<div class="list-row" data-app="' + esc(k.kind) + '"><div class="meta"><b>' + esc(k.name) + '</b><span>' + esc(a ? (a.used ? 'Used ' + timeAgo(a.used) : 'Set up, not used yet') : 'Not set up') + '</span><span class="hint">' + esc(how) + '</span></div>' +
-      '<button class="btn sm' + (a ? '' : ' primary') + '" data-action="app-connect" data-kind="' + esc(k.kind) + '">' + ic(file ? 'save' : 'copy') + (file ? 'Save extension…' : 'Copy setup') + '</button>' +
+      '<button class="btn sm' + (a ? '' : ' primary') + '"' + (i.running ? '' : ' disabled title="Switch AI apps on first"') + ' data-action="app-connect" data-kind="' + esc(k.kind) + '">' + ic(file ? 'save' : 'copy') + (file ? 'Save extension…' : 'Copy setup') + '</button>' +
       (a ? '<button class="btn sm ghost" data-action="app-disconnect" data-kind="' + esc(k.kind) + '">Disconnect</button>' : '') + '</div>';
   };
   $('#aiapps-body').innerHTML = '<div class="card"><h3>' + ic('link') + 'AI apps</h3><div class="hint">Use your Claude or ChatGPT plan from its own app. No API key needed. The app can read your scripts and the brief, and send drafts into AI Runs. You decide what to use: it cannot change a script, and it never sees your keys, settings, files or sounds.</div>' +
     '<div class="switch-row"><div><div>Let AI apps on this PC connect</div><div class="hint">' + esc(i.error || (i.running ? 'On, at 127.0.0.1:' + i.port + '. Only this PC can reach it.' : i.on ? 'Not running.' : 'Off.')) + '</div></div><label class="switch"><input type="checkbox" id="apps-on" aria-label="Let AI apps on this PC connect"' + (i.on ? ' checked' : '') + '><span></span></label></div></div>' +
     '<div class="card"><h3>' + ic('users') + 'Your apps</h3>' + i.kinds.map(row).join('') +
-      '<div class="hint">Making a setup again, or Disconnect, ends the earlier one. The setup holds a secret for this connection. It is in clear in the file, on the clipboard and in that app’s own settings, and lets a program on this PC read your scripts and send drafts. It costs nothing and is not an API key.</div></div>' +
-    (i.error || i.configuredPort !== 47836 ? '<div class="card"><div class="field"><label for="apps-port">Port</label><div class="row gap"><input class="input" id="apps-port" type="number" min="1024" max="65535" value="' + Number(i.configuredPort) + '" style="max-width:140px"><button class="btn sm" data-action="app-port">Use</button></div><div class="hint">After a change, set up your apps again.</div></div></div>' : '') +
+      '<div class="hint">Making a setup again, or Disconnect, ends the earlier one. The setup holds a secret for this connection. It is in clear in the file, on the clipboard and in that app’s own settings, and lets a program on this PC read your scripts and send drafts. It costs nothing and is not an API key. Claude desktop checks that it really is Scripty before it says anything; the other two cannot, so leave this off when you do not use it.</div></div>' +
+    (i.error ? '<div class="card"><div class="field"><label for="apps-port">Port</label><div class="row gap"><input class="input" id="apps-port" type="number" min="1024" max="65535" value="' + Number(i.configuredPort) + '" style="max-width:140px"><button class="btn sm" data-action="app-port">Use</button></div><div class="hint">After a change, set up your apps again.</div></div></div>' : '') +
     (i.last ? '<div class="hint">Last draft: from ' + esc(i.last.name) + ', ' + esc(timeAgo(i.last.at)) + ', for “' + esc(i.last.title) + '”</div>' : '');
 }
 Object.assign(ACTIONS, {

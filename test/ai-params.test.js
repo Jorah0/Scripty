@@ -81,7 +81,7 @@ test('Ollama uses its native API, the only one that can set the context window',
 test('blank, junk and out-of-range settings are omitted or clamped for every provider', () => {
   const blank = Object.fromEntries(Object.keys(ALL).map(k => [k, '']));
   for (const id of Object.keys(P.PROVIDERS)) for (const o of [{}, blank, { temperature: null, topP: 'x', seed: NaN, effort: 'evil', stop: [1, {}, '  '] }]) {
-    const extra = Object.keys(body(id, 'm', o)).filter(k => !['model', 'messages', 'stream', 'max_tokens'].includes(k));
+    const extra = Object.keys(body(id, 'm', o)).filter(k => !['model', 'messages', 'stream', 'max_tokens', 'input', 'store'].includes(k));
     assert.deepEqual(extra, [], id + ' ' + JSON.stringify(o));
   }
   assert.equal(body('openai', 'gpt-4o', { temperature: 99 }).temperature, 2);

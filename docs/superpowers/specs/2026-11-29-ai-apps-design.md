@@ -54,6 +54,10 @@ The owner chose 1 and 2 on 2026-11-29 ("Allow for a and b").
 (GET and DELETE answer 405).
 - A random 256-bit secret per app, so the caller is known and each can be disconnected alone, in `Authorization: Bearer`, compared in constant time.
   Scripty keeps only a hash. It is made when the setup is saved or copied, and making it again disconnects the old one.
+- Claude desktop's end is our own bridge, so nothing reusable is sent: it asks who is there (`/hello`), Scripty proves it knows the key for this port, and each
+  request is signed for its own body, once. The key is kept encrypted. ChatGPT / Codex and Claude Code can only send a fixed header: the port is random for each
+  installation, a setup is made only while Scripty holds it, and if another program is found on it those setups end. What remains: a program of the same PC
+  that takes the port while Scripty is closed and leaves before it opens could see that header.
 - The secret is not an API key: it lets a program on this PC read scripts and send drafts, nothing that costs money. It has to be readable by the AI
   app, so it is in clear in the extension file, on the clipboard and in that app's settings, and the page says so. This is a deliberate, stated exception
   to the "never in clear" rule, which stays in force for API keys and for B's tokens.
@@ -140,6 +144,14 @@ Read on 2026-11-29; read again before building, as B is a preview.
 - A: https://modelcontextprotocol.io/specification/2026-07-28 and /2025-11-25 ; https://learn.chatgpt.com/docs/extend/mcp.md ;
   https://github.com/modelcontextprotocol/mcpb/blob/main/MANIFEST.md
 - Rules: https://code.claude.com/docs/en/legal-and-compliance ; https://www.geminicli.com/docs/resources/tos-privacy
+
+## Changed while building
+
+- The sign-in's addresses are constants; OpenAI's discovery document is not read at run time. No `id_token_hint`: only the email goes along as a hint.
+- Sign out clears here first and revokes after that, so nothing more is sent; when revoking failed the user is told to disconnect in ChatGPT's settings.
+- A run that ends after its script was closed is written into the file as it is then, on its own: a stale copy is never saved over a newer one.
+- The official ChatGPT logo is not shipped; the buttons use OpenAI's wording without it.
+- Writers' rooms with a plan writer are not learned from at all, because the merged text holds plan text.
 
 ## For the owner to decide
 

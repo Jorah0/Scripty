@@ -8,9 +8,11 @@ const path = require('path');
 const zlib = require('zlib');
 const K = require('./scriptkit.js');
 
-const MODERN = '2026-07-28', LEGACY = ['2025-11-25', '2025-06-18'], PORT = 47836;
+const MODERN = '2026-07-28', LEGACY = ['2025-11-25', '2025-06-18'];
 const KINDS = { 'claude-desktop': 'Claude desktop', codex: 'ChatGPT / Codex', 'claude-code': 'Claude Code' };
-const MAX_BODY = 1024 * 1024, MAX_TEXT = 400000, PER_MINUTE = 60, WRONG_PER_MINUTE = 30, AT_ONCE = 4, NEW_PER_HOUR = 20;
+const MAX_BODY = 1024 * 1024, MAX_TEXT = 400000, PER_MINUTE = 60, WRONG_PER_MINUTE = 30, AT_ONCE = 4, NEW_PER_HOUR = 20, HELLO_PER_MINUTE = 150, HELLO_MS = 30000;
+const BRIDGE = 'claude-desktop'; // the one app whose other end is ours: nothing reusable is ever sent. The others can only send a fixed secret.
+const mac = (k, ...p) => crypto.createHmac('sha256', k).update(p.join('|')).digest('base64url');
 const SAFE_ID = /^[a-z0-9-]{6,64}$/, META = 'io.modelcontextprotocol/';
 const sha = s => crypto.createHash('sha256').update(s).digest();
 const versionOf = text => sha(String(text)).toString('hex').slice(0, 12);
@@ -60,12 +62,12 @@ function zip(files) {
 }
 
 /** store: the scripts on disk { list, read, write }. ask(what, args): the window (open, read, brief, draft). late(id, runs): drafts the window has not seen. */
-function createAiApps({ load, save, store, ask, late = () => {}, version, port: forced, onStatus = () => {}, now = Date.now, askMs = 10000, bodyMs = 10000 }) {
+function createAiApps({ load, save, store, ask, late = () => {}, encrypt = () => null, decrypt = () => '', version, port: forced, onStatus = () => {}, now = Date.now, askMs = 10000, bodyMs = 10000 }) {
   const raw = load(), c = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}, okPort = p => Number.isSafeInteger(p) && p >= 1024 && p <= 65535;
-  const cfg = { on: c.on === true, port: okPort(c.port) ? c.port : PORT,
-    apps: (Array.isArray(c.apps) ? c.apps : []).filter(a => a && typeof a === 'object' && Object.hasOwn(KINDS, a.kind) && typeof a.hash === 'string' && /^[0-9a-f]{64}$/.test(a.hash)).filter((a, i, all) => all.findIndex(x => x.kind === a.kind) === i).map(({ kind, hash, made }) => ({ kind, hash, made: Number(made) || 0 })) };
+  const cfg = { on: c.on === true, port: okPort(c.port) ? c.port : 20000 + crypto.randomInt(27000), // its own on every PC: nobody can be waiting on a well-known one
+    apps: (Array.isArray(c.apps) ? c.apps : []).filter(a => a && typeof a === 'object' && Object.hasOwn(KINDS, a.kind) && (a.kind === BRIDGE ? a.key && typeof a.key === 'object' : typeof a.hash === 'string' && /^[0-9a-f]{64}$/.test(a.hash))).filter((a, i, all) => all.findIndex(x => x.kind === a.kind) === i).map(({ kind, hash, key, made }) => ({ kind, ...(kind === BRIDGE ? { key } : { hash }), made: Number(made) || 0 })) };
   let server = null, error = '', last = null, queue = Promise.resolve();
-  const used = new Map(), hits = new Map(), pending = new Map(), made = []; let atOnce = 0;
+  const used = new Map(), hits = new Map(), pending = new Map(), made = [], hellos = new Map(), recent = new Map(); let atOnce = 0;
   const keep = () => { save(cfg); onStatus(); };
   const listening = () => (server && server.address() ? server.address().port : 0);
   const wanted = () => (forced !== undefined ? forced : cfg.port);
@@ -99,7 +101,10 @@ function createAiApps({ load, save, store, ask, late = () => {}, version, port: 
     async send_draft(a, kind) {
       if (!a.text.trim()) throw new Told('The draft is empty.');
       const before = await current(a.script_id), lane = crypto.randomUUID();
-      const run = { id: crypto.randomUUID(), kind: 'app', app: kind, title: (a.title || '').trim() || 'Draft', strategy: '', createdAt: now(), status: 'done', winner: null, activeLane: lane, final: lane, lanes: [{ id: lane, provider: kind, model: '', name: KINDS[kind], role: '', text: a.text, status: 'done' }] };
+      const key = sha([kind, a.script_id, a.title || '', a.text].join('\n')).toString('hex'); // an app that asks again because it got no answer does not store it twice
+      for (const [k, v] of recent) if (now() - v.at > 60000) recent.delete(k);
+      if (!recent.has(key)) recent.set(key, { id: crypto.randomUUID(), at: now() });
+      const run = { id: recent.get(key).id, kind: 'app', app: kind, title: (a.title || '').trim() || 'Draft', strategy: '', createdAt: now(), status: 'done', winner: null, activeLane: lane, final: lane, lanes: [{ id: lane, provider: kind, model: '', name: KINDS[kind], role: '', text: a.text, status: 'done' }] };
       const w = await window('draft', { id: a.script_id, run });
       let dropped;
       if (w && w.open) dropped = w.dropped;
@@ -161,7 +166,7 @@ function createAiApps({ load, save, store, ask, late = () => {}, version, port: 
   function caller(h) {
     const k = /^Bearer ([\w-]{1,200})$/.exec(h || ''), given = sha(k ? k[1] : '');
     let found = null;
-    for (const a of cfg.apps) if (crypto.timingSafeEqual(given, Buffer.from(a.hash, 'hex'))) found = a;
+    for (const a of cfg.apps) if (a.hash && crypto.timingSafeEqual(given, Buffer.from(a.hash, 'hex'))) found = a;
     return k ? found : null;
   }
   const often = (who, most) => { const t = now(), list = (hits.get(who) || []).filter(x => t - x < 60000); if (list.length >= most) { hits.set(who, list); return true; } list.push(t); hits.set(who, list); return false; };
@@ -180,13 +185,34 @@ function createAiApps({ load, save, store, ask, late = () => {}, version, port: 
       req.on('error', () => { clearTimeout(t); no(400); });
     });
   }
+  const same = (a, b) => a.length === b.length && crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
+  const keyOf = a => { try { return String(decrypt(a.key) || ''); } catch { return ''; } }; // stored on another PC or account: no use here
+  /** Before our bridge says anything it asks who is there. The proof names the port, so it cannot be passed on from another one. */
+  async function greet(req, res, no) {
+    const app = cfg.apps.find(a => a.kind === BRIDGE), key = app ? keyOf(app) : '';
+    if (!key) return no(404);
+    if (often('hello', HELLO_PER_MINUTE) || atOnce >= AT_ONCE) return no(429);
+    atOnce++;
+    try {
+      let n;
+      try { n = JSON.parse(await bodyOf(req)).n; } catch { return no(400); }
+      if (typeof n !== 'string' || !/^[\w-]{32,64}$/.test(n)) return send(res, 400);
+      const s = crypto.randomBytes(24).toString('base64url');
+      for (const [k, v] of hellos) if (now() - v.at > HELLO_MS) hellos.delete(k);
+      hellos.set(s, { app, key, n, at: now() });
+      send(res, 200, { s, proof: mac(key, 'server', n, s, listening()) });
+    } finally { atOnce--; }
+  }
   async function handle(req, res) {
     const p = listening(), no = (status, headers) => { req.resume(); send(res, status, undefined, { connection: 'close', ...headers }); };
     if (req.headers.host !== '127.0.0.1:' + p && req.headers.host !== 'localhost:' + p) return no(403);
     if (req.headers.origin !== undefined) return no(403); // a browser: no page may ever talk to this
-    if (req.url !== '/mcp') return no(404);
+    if (req.url !== '/mcp' && req.url !== '/hello') return no(404);
     if (req.method !== 'POST') return no(405, { allow: 'POST' });
-    const app = caller(req.headers.authorization);
+    if (req.url === '/hello') return greet(req, res, no);
+    const proof = /^Scripty ([\w-]{32})\.([\w-]{43})$/.exec(req.headers.authorization || ''), met = proof && hellos.get(proof[1]);
+    if (proof) hellos.delete(proof[1]); // each greeting is good for one request
+    const app = proof ? (met && now() - met.at <= HELLO_MS && cfg.apps.includes(met.app) ? met.app : null) : caller(req.headers.authorization);
     if (!app) return often('wrong', WRONG_PER_MINUTE) ? no(429) : no(401, { 'www-authenticate': 'Bearer' });
     if (often(app.kind, PER_MINUTE)) return no(429);
     if (!/^application\/json\s*(;|$)/i.test(req.headers['content-type'] || '')) return no(415);
@@ -196,6 +222,7 @@ function createAiApps({ load, save, store, ask, late = () => {}, version, port: 
       let text, m;
       try { text = await bodyOf(req); } catch (status) { send(res, status, undefined, { connection: 'close' }); return setTimeout(() => req.destroy(), 50); }
       const bad = (code, message) => send(res, 400, { jsonrpc: '2.0', id: null, ...fault(code, message) });
+      if (proof && !same(proof[2], mac(met.key, 'client', met.n, proof[1], sha(text).toString('base64url')))) return send(res, 401);
       try { m = JSON.parse(text); } catch { return bad(-32700, 'Parse error'); }
       if (!m || typeof m !== 'object' || Array.isArray(m) || m.jsonrpc !== '2.0' || typeof m.method !== 'string' || ('id' in m && typeof m.id !== 'string' && !Number.isSafeInteger(m.id))) return bad(-32600, 'Invalid request');
       if (!cfg.apps.includes(app)) return send(res, 401); // disconnected while it was sending
@@ -214,19 +241,28 @@ function createAiApps({ load, save, store, ask, late = () => {}, version, port: 
       const s = http.createServer({ requestTimeout: 30000, headersTimeout: 10000, maxHeaderSize: 16384 }, (q, r) => { handle(q, r); });
       s.maxConnections = 32;
       try { await new Promise((ok, no) => { s.once('error', no); s.listen(wanted(), '127.0.0.1', ok); }); s.on('error', () => {}); server = s; }
-      catch (e) { error = e.code === 'EADDRINUSE' ? 'Port ' + wanted() + ' is already in use. Pick another port.' : 'The connection for AI apps could not be opened.'; }
+      catch (e) {
+        error = e.code === 'EADDRINUSE' ? 'Port ' + wanted() + ' is already in use. Pick another port.' : 'The connection for AI apps could not be opened.';
+        const given = cfg.apps.filter(a => a.hash); // whoever holds the port may have been sent these: they end
+        if (given.length) { cfg.apps = cfg.apps.filter(a => !a.hash); save(cfg); error += ' Another program may have seen what ' + given.map(a => KINDS[a.kind]).join(' and ') + ' sends to it, so that setup has ended. Make it again.'; }
+      }
     }
     onStatus();
   }
   const sync = () => (queue = queue.then(run, run));
   const known = kind => { if (!Object.hasOwn(KINDS, kind)) throw new Error('Unknown app'); return kind; };
-  const url = () => 'http://127.0.0.1:' + (listening() || cfg.port) + '/mcp';
+  const url = () => { if (!listening()) throw new Error('Switch AI apps on first.'); return 'http://127.0.0.1:' + listening() + '/mcp'; }; // only an address that is ours right now
   return {
     sync, stop: () => (queue = queue.then(shut, shut)), address: () => (server ? server.address() : null),
     enable(on) { cfg.on = on === true; keep(); return sync(); },
-    setPort(p) { if (!okPort(p)) throw new Error('Pick a port between 1024 and 65535.'); cfg.port = p; keep(); return sync(); },
+    setPort(p) { if (!okPort(p)) throw new Error('Pick a port between 1024 and 65535.'); if (p !== cfg.port) cfg.apps = cfg.apps.filter(a => !a.hash); /* their setups name the old port, which is nobody's now */ cfg.port = p; keep(); return sync(); },
     /** A fresh secret for this app; an earlier one stops working. It is shown to nobody but the app's own setup. */
-    connect(kind) { known(kind); const secret = crypto.randomBytes(32).toString('base64url'); cfg.apps = [...cfg.apps.filter(a => a.kind !== kind), { kind, hash: sha(secret).toString('hex'), made: now() }]; used.delete(kind); keep(); return secret; },
+    connect(kind, hand = () => {}) {
+      known(kind); url();
+      const secret = crypto.randomBytes(32).toString('base64url'), key = kind === BRIDGE ? encrypt(secret) : null;
+      if (kind === BRIDGE && !key) throw new Error('This PC cannot encrypt the key, so Scripty does not keep it.');
+      hand(secret); // the file is written, or the text copied, before the earlier setup ends
+      cfg.apps = [...cfg.apps.filter(a => a.kind !== kind), { kind, ...(key ? { key } : { hash: sha(secret).toString('hex') }), made: now() }]; used.delete(kind); keep(); return secret; },
     disconnect(kind) { known(kind); cfg.apps = cfg.apps.filter(a => a.kind !== kind); used.delete(kind); keep(); },
     setup(kind, secret) {
       known(kind);
@@ -239,20 +275,28 @@ function createAiApps({ load, save, store, ask, late = () => {}, version, port: 
       return zip({
         'manifest.json': JSON.stringify({ manifest_version: '0.3', name: 'scripty', display_name: 'Scripty', version, description: 'Read your Scripty scripts and briefs, and send drafts you can apply with one click.', author: { name: 'Scripty' }, license: 'MIT',
           server: { type: 'node', entry_point: 'server/index.js', mcp_config: { command: 'node', args: ['${__dirname}/server/index.js'] } }, tools: TOOLS.map(t => ({ name: t.name, description: t.description })), compatibility: { platforms: ['win32'], runtimes: { node: '>=18.0.0' } } }, null, 2),
-        'server/config.json': JSON.stringify({ url: url(), secret }), 'server/index.js': fs.readFileSync(path.join(__dirname, '..', 'bridge', 'index.js'), 'utf8'),
+        'server/config.json': JSON.stringify({ url: url(), secret, about: { version, tools: TOOLS, instructions: INSTRUCTIONS, versions: [MODERN, ...LEGACY] } }), 'server/index.js': fs.readFileSync(path.join(__dirname, '..', 'bridge', 'index.js'), 'utf8'),
       });
     },
     status: () => ({ on: cfg.on, running: !!listening(), port: listening() || cfg.port, configuredPort: cfg.port, error, last: last && { ...last, name: KINDS[last.app] }, apps: cfg.apps.map(a => ({ kind: a.kind, made: a.made, used: used.get(a.kind) || 0 })), kinds: Object.entries(KINDS).map(([kind, name]) => ({ kind, name })) }),
+    /** A run of the user's that ended after they left its script: only the run is written, into the file as it is now. */
+    addRun(i, run) {
+      const p = onDisk(i);
+      if (!p || !run || typeof run !== 'object' || !/^[\w-]{1,64}$/.test(run.id) || !Array.isArray(run.lanes) || run.app) return false; // deleted since, or not a run
+      store.write({ ...p, runs: K.mergeRun(Array.isArray(p.runs) ? p.runs : [], run) });
+      pending.set(i, [...(pending.get(i) || []), run]);
+      return true;
+    },
     /** The window has read this script from its file: drafts written before are its own now. */
     loaded(i) { pending.delete(i); },
     /** The window saves a script. Drafts written to the file after the window read it are kept, and the window is told once. */
     saving(p) {
-      const add = (pending.get(p.id) || []).filter(r => !(Array.isArray(p.runs) ? p.runs : []).some(x => x && x.id === r.id));
+      const runs = Array.isArray(p.runs) ? p.runs : [], add = (pending.get(p.id) || []).filter(r => !r.app || !runs.some(x => x && x.id === r.id));
       pending.delete(p.id);
       if (!add.length) return p;
       late(p.id, add);
-      return { ...p, runs: add.reduce((runs, r) => K.addDraft(runs, r).runs, Array.isArray(p.runs) ? p.runs : []) };
+      return { ...p, runs: add.reduce(K.mergeRun, runs) };
     },
   };
 }
-module.exports = { createAiApps, KINDS, TOOLS, MODERN, LEGACY, PORT };
+module.exports = { createAiApps, KINDS, TOOLS, MODERN, LEGACY };

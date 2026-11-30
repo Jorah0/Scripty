@@ -21,7 +21,8 @@ function setup({ answers = [], opts = {} } = {}) {
   const calls = [], saved = {};
   const v = createVoice({ dir: path.join(tmp, 'd' + ++dirs), key: () => KEY, enabled: () => true, options: () => ({}), load: () => saved.v, save: x => { saved.v = x; }, wait: () => Promise.resolve(),
     fetchFn: async (u, o) => { calls.push({ u: String(u), o, body: o.body ? JSON.parse(o.body) : null }); const a = answers.length > 1 ? answers.shift() : answers[0]; return a ? a(u, o) : res(200, pcm()); }, ...opts });
-  return { v, calls, saved };
+  const ask = v.make; v.make = l => { v.cost([l]); return ask(l); }; // the cost is always shown first; `ask` is for what happens when it was not
+  return { v, calls, saved, ask };
 }
 const line = (text, o = {}) => ({ text, say: text, voice: VOICE, ...o });
 const store = async (v, l) => { const a = await v.make(l); return v.save(a.id, new Uint8Array(a.data)); };
@@ -152,7 +153,7 @@ test('what is not a sound, never ends, or is too large is refused and nothing is
   await assert.rejects(setup({ answers: [big] }).v.make(line('Hi')), /large/);
   const stuck = () => res(200, new ReadableStream({ pull() { return new Promise(() => {}); } }), 'audio/pcm');
   await assert.rejects(setup({ answers: [stuck], opts: { idleMs: 60 } }).v.make(line('Hi')), /stopped/);
-  const never = setup({ opts: { idleMs: 60, fetchFn: (u, o) => new Promise((_, no) => o.signal.addEventListener('abort', () => no(new Error('aborted')))) } });
+  const never = setup({ opts: { idleMs: 60, headMs: 60, fetchFn: (u, o) => new Promise((_, no) => o.signal.addEventListener('abort', () => no(new Error('aborted')))) } });
   await assert.rejects(never.v.make(line('Hi')), /stopped|reach/i);
   const { v } = setup({ opts: { options: () => ({ voiceModel: 'eleven_v3' }) } }); await assert.rejects(v.make(line('x'.repeat(5001))), /long/); await v.make(line('x'.repeat(5000)));
 });
@@ -197,4 +198,42 @@ test('deleting is only of made lines', async () => {
   assert.ok(v.size().files === 1 && v.size().bytes > 1000);
   assert.equal(v.clear(), 1);
   assert.deepEqual(fs.readdirSync(v.dir).sort(), ['mine.txt', 'voice-x.wav']);
+});
+
+test('only a line whose cost was shown, with the settings of then, can be made', async () => {
+  let o = {}; const { v, calls, ask } = setup({ opts: { options: () => o } });
+  await assert.rejects(ask(line('Hi')), /cost/); v.cost([line('Other')]); await assert.rejects(ask(line('Hi')), /cost/); assert.equal(calls.length, 0);
+  v.cost([line('Hi')]); o = { voiceSpeed: 1.1 }; await assert.rejects(ask(line('Hi')), /cost/, 'changed since'); o = {}; await ask(line('Hi')); assert.equal(calls.length, 1, 'control');
+  const many = Array.from({ length: 5010 }, (_, i) => line('Line ' + i)), c = v.cost(many); assert.ok(c.lines === 5000 && c.todo.length === 5000 && c.todo.at(-1) === 4999); await assert.rejects(ask(many[5005]), /cost/, 'beyond what was counted');
+  assert.deepEqual(v.cost([line('A one'), line('Hi'), line('A one'), line('B two')]).todo, [0, 1, 3], 'a paid line that is not stored yet can be fetched again, for nothing');
+});
+test('a line too long to be stored is never paid for, whatever the model takes', async () => {
+  for (const m of ['eleven_flash_v2_5', 'eleven_v4']) { const { v, calls } = setup({ opts: { options: () => ({ voiceModel: m }) } }), c = v.cost([line('x '.repeat(10000))]); assert.deepEqual([c.lines, c.tooLong], [0, 1]); await assert.rejects(v.make(line('x '.repeat(10000))), /long/); assert.equal(calls.length, 0); }
+});
+test('a long wait for the first byte is allowed; a silence in the middle is not', async () => {
+  const slow = () => new Promise(r => setTimeout(() => r(res(200, pcm())), 200));
+  assert.ok((await setup({ answers: [slow], opts: { idleMs: 50, headMs: 2000 } }).v.make(line('Hi'))).data);
+  await assert.rejects(setup({ answers: [slow], opts: { idleMs: 2000, headMs: 50 } }).v.make(line('Hi')), /stopped/, 'control');
+});
+test('a language code: cleaned, or said', async () => {
+  const run = async lang => { const { v, calls } = setup({ opts: { options: () => ({ voiceModel: 'eleven_v3', voiceLang: lang }) } }); await v.make(line('Hi')); return [calls[0].body.language_code, v.status().unused]; };
+  assert.deepEqual(await run(' EN '), ['en', []]); assert.deepEqual(await run('en-'), [undefined, ['Language code']]); assert.deepEqual(await run('english'), [undefined, ['Language code']]); assert.deepEqual(await run(''), [undefined, []]);
+});
+test('a refused setting is tried once, and only the service’s own naming of it counts', async () => {
+  const opts = { options: () => ({ voiceStability: 0.2 }) }, no = fail(400, 'invalid_voice_settings', { message: 'stability is wrong' });
+  const x = setup({ opts, answers: [no, () => res(200, pcm()), () => res(200, pcm())] }); assert.deepEqual((await x.v.make(line('One'))).dropped, ['Stability']); assert.deepEqual((await x.v.make(line('Two'))).dropped, []); assert.equal(x.calls.length, 3); assert.ok(!x.calls[2].body.voice_settings);
+  const y = setup({ opts: { options: () => ({ voiceSpeed: 1.1 }) }, answers: [fail(400, 'invalid_text', { message: 'not allowed: “full speed ahead”' })] }); await assert.rejects(y.v.make(line('Hi')), /invalid_text/); assert.equal(y.calls.length, 1, 'a word of the script is not a setting');
+});
+test('the key is in no part of an error; a line stored twice is no error; a file that cannot be read now is not bought again', async () => {
+  const x = setup({ answers: [fail(400, KEY + ' bad', { message: 'm ' + KEY, param: KEY })] }); await assert.rejects(x.v.make(line('Hi')), e => !e.message.includes(KEY));
+  const { v, calls } = setup(), a = await v.make(line('Hi')), s = v.save(a.id, new Uint8Array(a.data)); assert.equal(v.save(a.id, new Uint8Array(a.data)).path, s.path);
+  const open = fs.openSync; fs.openSync = (f, ...r) => { if (String(f) === s.path) throw Object.assign(new Error('busy'), { code: 'EBUSY' }); return open(f, ...r); };
+  try { await assert.rejects(v.make(line('Hi')), /cannot be read/); } finally { fs.openSync = open; } assert.equal(calls.length, 1);
+  fs.writeFileSync(path.join(v.dir, '..', 'x.wav'), fs.readFileSync(s.path)); assert.equal(v.file('../x'), null, 'a sound outside the folder is not a line'); assert.equal(v.file('voice-' + 'A'.repeat(40)), null);
+});
+test('a refused value is remembered for that value only, and the page says so', async () => {
+  let o = { voiceModel: 'eleven_flash_v2_5', voiceSpeed: 1.2 }; const { v, calls } = setup({ opts: { options: () => o }, answers: [fail(400, 'invalid_voice_settings', { message: 'speed is wrong' }), () => res(200, pcm())] });
+  assert.deepEqual((await v.make(line('One'))).dropped, ['Speed']); assert.deepEqual(v.status().unused, ['Speed']); await v.make(line('Two')); assert.ok(!calls.at(-1).body.voice_settings, 'not tried again');
+  o = { ...o, voiceSpeed: 1.1 }; assert.deepEqual(v.status().unused, []); await v.make(line('One')); assert.equal(calls.at(-1).body.voice_settings.speed, 1.1, 'another value is tried');
+  o = { ...o, voiceSpeed: 1.2 }; await v.make(line('One', { voice: 'another0Voice99' })); assert.equal(calls.at(-1).body.voice_settings.speed, 1.2, 'and so is another voice');
 });

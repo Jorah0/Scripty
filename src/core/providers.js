@@ -5,7 +5,7 @@
 const PROVIDERS = {
   anthropic: { label: 'Claude', vendor: 'Anthropic', kind: 'anthropic', baseUrl: 'https://api.anthropic.com/v1', needsKey: true, color: '#D97757',
     defaultModel: 'claude-sonnet-5-5', models: ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2'], keyUrl: 'https://console.anthropic.com/settings/keys' },
-  openai: { label: 'ChatGPT', vendor: 'OpenAI', kind: 'openai', baseUrl: 'https://api.openai.com/v1', needsKey: true, color: '#10A37F',
+  openai: { label: 'ChatGPT API', vendor: 'OpenAI', kind: 'openai', baseUrl: 'https://api.openai.com/v1', needsKey: true, color: '#10A37F',
     defaultModel: 'gpt-4o', models: [], keyUrl: 'https://platform.openai.com/api-keys' },
   gemini: { label: 'Gemini', vendor: 'Google', kind: 'openai', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', needsKey: true, color: '#4285F4',
     defaultModel: 'gemini-2.5-flash', models: [], keyUrl: 'https://aistudio.google.com/app/apikey' },
@@ -25,6 +25,8 @@ const PROVIDERS = {
     defaultModel: 'grok-3', models: [], keyUrl: 'https://console.x.ai' },
   together: { label: 'Together AI', vendor: 'Together', kind: 'openai', baseUrl: 'https://api.together.xyz/v1', needsKey: true, color: '#0F6FFF',
     defaultModel: 'meta-llama/Llama-3.3-70B-Instruct-Turbo', models: [], keyUrl: 'https://api.together.xyz/settings/api-keys' },
+  chatgpt: { label: 'ChatGPT plan', vendor: 'OpenAI', kind: 'responses', baseUrl: 'https://api.openai.com/v1', needsKey: false, plan: true, color: '#0E8F6E',
+    defaultModel: '', models: [], keyUrl: '' }, // no key: a sign-in (src/core/chatgpt.js), the user's own plan
   custom: { label: 'Custom (OpenAI-compatible)', vendor: 'Any', kind: 'openai', baseUrl: '', needsKey: false, color: '#14B8A6',
     defaultModel: '', models: [], keyUrl: '' },
 };
@@ -76,6 +78,7 @@ const PARAMS = {
   xai: [...STD, 'effort'],
   together: [...STD, 'topK', 'minP', 'repeatPenalty', 'effort'],
   custom: [...STD, 'topK', 'minP', 'repeatPenalty', 'effort'],
+  chatgpt: ['effort'], // this route refuses everything else
 };
 const WIRE = { temperature: 'temperature', topP: 'top_p', topK: 'top_k', minP: 'min_p', frequencyPenalty: 'frequency_penalty', presencePenalty: 'presence_penalty',
   repeatPenalty: 'repetition_penalty', seed: 'seed', stop: 'stop', effort: 'reasoning_effort', maxTokens: 'max_tokens' };
@@ -129,6 +132,11 @@ function buildRequest(id, cfg, messages, opts) {
     };
   }
   const headers = { 'content-type': 'application/json' };
+  if (p.kind === 'responses') {
+    const body = { model, ...(opts.system ? { instructions: opts.system } : {}), input: messages.map(m => ({ role: m.role, content: m.content })), store: false, stream: true };
+    if (a.effort) body.reasoning = { effort: a.effort };
+    return { url: base + '/responses', headers: { ...headers, Authorization: 'Bearer ' + ((cfg && cfg.apiKey) || '') }, body, stream: 'responses' };
+  }
   if (cfg && cfg.apiKey) headers.Authorization = 'Bearer ' + cfg.apiKey;
   if (id === 'openrouter') { headers['HTTP-Referer'] = 'https://scripty.app'; headers['X-Title'] = 'Scripty'; }
   const body = { model, messages: opts.system ? [{ role: 'system', content: opts.system }, ...messages] : messages, stream: true };
@@ -149,7 +157,7 @@ function buildRequest(id, cfg, messages, opts) {
 const named = w => new RegExp('["\'`]' + w + '["\'`]|\\b' + w + ' (parameter|field|value)|(parameter|field|argument)s?:? ["\'`]?' + w + '\\b');
 const DROPPABLE = { temperature: /\btemperature\b/, top_p: /\btop_p\b/, top_k: /\btop_k\b/, min_p: /\bmin_p\b/, frequency_penalty: /\bfrequency_?penalty\b/i,
   presence_penalty: /\bpresence_?penalty\b/i, repetition_penalty: /\brepetition_penalty\b/, repeat_penalty: /\brepeat_penalty\b/, random_seed: /\brandom_seed\b/,
-  reasoning_effort: /\breasoning_?effort\b/i, output_config: /\beffort\b|\boutput_config\b/, stop_sequences: /\bstop_sequences\b/,
+  reasoning_effort: /\breasoning_?effort\b/i, reasoning: /\breasoning\b/i, output_config: /\beffort\b|\boutput_config\b/, stop_sequences: /\bstop_sequences\b/,
   seed: named('seed'), stop: named('stop'), think: new RegExp(named('think').source + '|\\bthinking\\b|\\.think\\b') };
 const UNSUPPORTED = /unsupported|not (yet )?support|unknown|unrecogni[sz]ed|unexpected|not (permitted|allowed)|deprecated|must be one of|cannot unmarshal|cannot (both )?be (both )?specified/i;
 
@@ -157,7 +165,7 @@ const UNSUPPORTED = /unsupported|not (yet )?support|unknown|unrecogni[sz]ed|unex
 function dropRejected(body, status, text) {
   if (status !== 400 && status !== 422) return [];
   let param = '', msg = String(text || '');
-  try { const e = JSON.parse(msg).error; param = (e && e.param) || ''; if (e) msg = typeof e === 'string' ? e : String(e.message || msg); } catch { /* not JSON */ }
+  try { const e = JSON.parse(msg).error; param = (e && e.param) || ''; if (e) msg = typeof e === 'string' ? e : String(e.message || msg) + ' ' + String(e.code || ''); } catch { /* not JSON */ }
   if (!UNSUPPORTED.test(msg)) return [];
   const out = [];
   for (const box of [body, body.options || {}]) for (const k of Object.keys(DROPPABLE)) {
@@ -185,9 +193,11 @@ function parseModels(json) {
 // Returns push(chunkText) -> array of text deltas. Buffers partial SSE events between chunks.
 function createStreamParser(kind) {
   let buf = '';
+  push.done = false; // the responses route: only its own 'completed' or 'incomplete' ends a reply, not the end of the stream
   push.stop = ''; // normalized: 'length' = cut off by the output limit, 'refusal' = declined
   return push;
   function push(chunk) {
+    if (push.failed) throw push.failed;
     buf += chunk;
     const events = buf.split(kind === 'ollama' ? /\r?\n/ : /\r?\n\r?\n/); // Ollama streams one JSON object per line
     buf = events.pop();
@@ -197,6 +207,15 @@ function createStreamParser(kind) {
       if (!data || data === '[DONE]') continue;
       let obj;
       try { obj = JSON.parse(data); } catch { continue; }
+      if (kind === 'responses') {
+        const r = obj.response || {};
+        if (obj.type === 'response.output_text.delta' && typeof obj.delta === 'string') out.push(obj.delta);
+        else if (obj.type === 'response.refusal.delta') push.stop = 'refusal';
+        else if (obj.type === 'response.completed') push.done = true;
+        else if (obj.type === 'response.incomplete') { push.done = true; push.stop = (r.incomplete_details && r.incomplete_details.reason) === 'content_filter' ? 'refusal' : 'length'; }
+        else if (obj.type === 'response.failed' || obj.type === 'error') { const e = r.error || obj.error || obj; push.failed = Object.assign(new Error(e.message || 'Provider error'), { code: String(e.code || '') }); if (!out.length) throw push.failed; return out; } // what came with it is handed over first
+        continue;
+      }
       if (obj.error || obj.type === 'error') {
         const e = obj.error || {};
         throw new Error(e.message || (typeof e === 'string' ? e : 'Provider error'));
@@ -221,6 +240,7 @@ const stopReason = r => (r === 'max_tokens' || r === 'model_context_window_excee
 /** Text and stop reason of a whole (non-streamed) reply. */
 function parseReply(kind, j) {
   if (kind === 'anthropic') return { text: (j.content || []).map(c => c.text || '').join(''), stop: stopReason(j.stop_reason) };
+  if (kind === 'responses') return { text: (Array.isArray(j.output) ? j.output : []).flatMap(o => (o && Array.isArray(o.content) ? o.content : [])).map(c => (c && c.type === 'output_text' ? c.text || '' : '')).join(''), stop: j.status !== 'incomplete' ? '' : (j.incomplete_details && j.incomplete_details.reason) === 'content_filter' ? 'refusal' : 'length' };
   if (kind === 'ollama') return { text: (j.message && j.message.content) || '', stop: stopReason(j.done_reason) };
   const c = (j.choices && j.choices[0]) || {};
   return { text: (c.message && c.message.content) || '', stop: stopReason(c.finish_reason) };

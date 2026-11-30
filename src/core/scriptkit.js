@@ -388,6 +388,11 @@
   const MAX_RUNS = 25, MAX_DRAFTS = 10;
   /** The user's own runs and the drafts AI apps sent have separate limits: neither pushes the other out. */
   function keepRuns(runs) { let n = 0; return runs.filter(r => r.app || ++n <= MAX_RUNS); }
+  /** A run that finished elsewhere: it replaces the unfinished copy, or is added. */
+  function mergeRun(runs, r) {
+    const i = runs.findIndex(x => x && x.id === r.id);
+    return i >= 0 ? (r.app ? runs : runs.map((x, k) => (k === i ? r : x))) : r.app ? addDraft(runs, r).runs : keepRuns([r, ...runs]);
+  }
   /** Add a draft from an AI app, newest first. At the limit the oldest draft that was not used goes. A draft already there is not added again. */
   function addDraft(runs, run) {
     if (runs.some(r => r && r.id === run.id)) return { runs, dropped: null };
@@ -653,7 +658,7 @@
 
   const ScriptKit = {
     soundVariation, sanitizeRecipe, recipeDuration, parseSoundRecipe, soundRecipePrompt, accelFromEvent,
-    keepRuns, addDraft,
+    keepRuns, addDraft, mergeRun,
     spokenWords, timeLeft, clampWpm, WPM_MIN, WPM_MAX, SCENE_LOCATIONS,
     SCRIPT_TYPES, TONES, MODES, UNITS, BUILTIN_SOUNDS, ASSIST_ACTIONS, TOOL_ACTIONS, RELAY_STAGES,
     typeOf, lengthPlan, adviseLength, fmtTime, parseCues, matchSound, soundsFor, analyzeScript, readingLevel, countWords,

@@ -17,7 +17,7 @@ function setup(over = {}) {
   const saved = {}, files = new Map(), asked = [], win = { open: null, content: '', title: 'Open one', runs: [], busy: false };
   const proj = (id, o = {}) => { const p = { id, title: 'T ' + id, content: 'one two three', runs: [], snapshots: [], brief: { type: 'asmr' }, updatedAt: 5, ...o }; files.set(id, JSON.stringify(p)); return p; };
   const apps = createAiApps({
-    load: () => saved.cfg, save: c => { saved.cfg = JSON.parse(JSON.stringify(c)); }, version: '1.2.3', port: 0,
+    load: () => saved.cfg, save: c => { saved.cfg = JSON.parse(JSON.stringify(c)); }, version: '1.2.3', port: 0, encrypt: k => ({ enc: Buffer.from([...k].reverse().join('')).toString('base64') }), decrypt: e => [...Buffer.from(e.enc, 'base64').toString()].reverse().join(''),
     store: { list: () => [...files.keys()], read: id => (files.has(id) ? JSON.parse(files.get(id)) : null), write: p => { assert.match(p.id, SAFE); files.set(p.id, JSON.stringify(p)); } },
     ask: async (what, a) => { // the window
       asked.push([what, a]);
@@ -44,10 +44,10 @@ const auth = k => ({ authorization: 'Bearer ' + k });
 const modern = (port, key, method, params = {}, o = {}) => raw(port, { headers: { ...auth(key), 'mcp-protocol-version': MODERN, 'mcp-method': method, ...(params.name ? { 'mcp-name': params.name } : {}), ...o.headers }, body: JSON.stringify({ jsonrpc: '2.0', id: o.id === undefined ? 1 : o.id, method, params: { ...params, _meta: o.meta || META } }) });
 const legacy = (port, key, method, params, o = {}) => raw(port, { headers: { ...auth(key), ...(method === 'initialize' ? {} : { 'mcp-protocol-version': '2025-06-18' }), ...o.headers }, body: JSON.stringify({ jsonrpc: '2.0', ...(o.note ? {} : { id: 7 }), method, ...(params ? { params } : {}) }) });
 const call = async (port, key, name, args = {}) => { const r = await modern(port, key, 'tools/call', { name, arguments: args }); assert.equal(r.status, 200, r.text); return r.json.result || r.json; };
-async function on(over) { const s = setup(over); s.key = s.apps.connect('claude-code'); await s.apps.enable(true); s.port = s.apps.status().port; return s; }
+async function on(over) { const s = setup(over); await s.apps.enable(true); s.key = s.apps.connect('claude-code'); s.port = s.apps.status().port; return s; }
 
 test('nothing listens until it is switched on, and nothing after it is switched off', async () => {
-  const s = setup(); s.apps.connect('codex'); await s.apps.sync();
+  const s = setup(); await s.apps.sync();
   assert.equal(s.apps.status().running, false);
   await s.apps.enable(true); const { port } = s.apps.status(); assert.ok(port > 0 && s.saved.cfg.on === true);
   assert.equal((await raw(port)).status, 401, 'control');
@@ -225,7 +225,7 @@ test('a window that does not answer is an error, and an unexpected fault says no
 test('settings from a damaged file start clean; a taken port is said, not hidden', async () => {
   for (const cfg of [null, 5, 'x', [], { apps: 'x' }, { apps: [{ kind: 'evil', hash: 'x' }, { kind: 'codex', hash: 5 }, null] }, { port: 'x', on: 'yes' }]) { const a = createAiApps({ load: () => cfg, save() {}, version: '1', store: {}, ask: async () => ({}) }); const st = a.status(); assert.ok(st.on === false && st.apps.length === 0 && st.port >= 1024, JSON.stringify(cfg)); }
   const block = http.createServer().listen(0, '127.0.0.1'); await new Promise(r => block.once('listening', r));
-  const s = setup({ port: block.address().port }); try { await s.apps.enable(true); const st = s.apps.status(); assert.ok(!st.running && /in use/.test(st.error)); } finally { block.close(); await s.apps.stop(); }
+  const s = setup({ port: block.address().port, load: () => ({ on: true, apps: [{ kind: 'codex', hash: 'a'.repeat(64), made: 1 }, { kind: 'claude-desktop', key: { enc: 'eA==' }, made: 1 }] }) }); try { await s.apps.enable(true); const st = s.apps.status(); assert.ok(!st.running && /in use/.test(st.error)); assert.deepEqual(st.apps.map(a => a.kind), ['claude-desktop'], 'whoever holds the port may have been given the fixed secrets: they end'); assert.match(st.error, /ChatGPT \/ Codex/); } finally { block.close(); await s.apps.stop(); }
   const x = setup(); for (const p of [0, 80, 70000, 1.5, 'x', NaN]) await assert.rejects(Promise.resolve().then(() => x.apps.setPort(p)), undefined, String(p));
 });
 
@@ -240,8 +240,8 @@ function unzip(b) {
   return out;
 }
 const dir = path.join(tmp, 'ext');
-test('the Claude extension: a plain zip, a valid manifest, one script, and what the manifest starts exists in it', () => {
-  const s = setup(), b = s.apps.extension('claude-desktop', 'SECRET-HERE'), f = unzip(b);
+test('the Claude extension: a plain zip, a valid manifest, one script, and what the manifest starts exists in it', async () => {
+  const s = setup(); await s.apps.enable(true); const b = s.apps.extension('claude-desktop', 'SECRET-HERE'), f = unzip(b); await s.apps.stop();
   assert.deepEqual(Object.keys(f).sort(), ['manifest.json', 'server/config.json', 'server/index.js']);
   const m = JSON.parse(f['manifest.json']);
   assert.ok(m.manifest_version === '0.3' && m.name === 'scripty' && m.version === '1.2.3' && m.description && m.author.name && m.server.type === 'node' && m.server.mcp_config.command === 'node');
@@ -251,16 +251,17 @@ test('the Claude extension: a plain zip, a valid manifest, one script, and what 
   if (process.platform === 'win32') { fs.writeFileSync(path.join(tmp, 'x.zip'), b); execFileSync(path.join(process.env.SystemRoot, 'System32', 'tar.exe'), ['-tf', path.join(tmp, 'x.zip')]); } // Windows' own reader opens it too
 });
 
-test('setup texts: the address and the secret, nothing else, and only for known apps', () => {
-  const s = setup(); assert.deepEqual(Object.keys(KINDS), ['claude-desktop', 'codex', 'claude-code']); assert.equal(TOOLS.length, 5);
+test('setup texts: the address and the secret, nothing else, only for known apps, and only while Scripty holds the address', async () => {
+  const s = setup(); for (const k of Object.keys(KINDS)) assert.throws(() => s.apps.connect(k), /Switch/); assert.throws(() => s.apps.setup('codex', 'x'), /Switch/); assert.throws(() => s.apps.extension('claude-desktop', 'x'), /Switch/);
+  await s.apps.enable(true); assert.deepEqual(Object.keys(KINDS), ['claude-desktop', 'codex', 'claude-code']); assert.equal(TOOLS.length, 5);
   const c = s.apps.setup('codex', 'SEC'); assert.match(c, /^\[mcp_servers\.scripty\]\nurl = "http:\/\/127\.0\.0\.1:\d+\/mcp"\nhttp_headers = \{ "Authorization" = "Bearer SEC" \}\n$/);
   assert.match(s.apps.setup('claude-code', 'SEC'), /^claude mcp add --transport http scripty http:\/\/127\.0\.0\.1:\d+\/mcp --header "Authorization: Bearer SEC"$/);
-  assert.throws(() => s.apps.setup('evil', 'x'));
+  assert.throws(() => s.apps.setup('evil', 'x')); await s.apps.stop();
 });
 
 test('the bridge: both protocols through a real pipe, one message a line, Scripty closed is an answer and not a hang', async () => {
-  const s = setup(); const key = s.apps.connect('claude-desktop'); await s.apps.enable(true); const { port } = s.apps.status();
-  fs.writeFileSync(path.join(dir, 'server', 'config.json'), JSON.stringify({ url: 'http://127.0.0.1:' + port + '/mcp', secret: key }));
+  const s = setup(); await s.apps.enable(true); const key = s.apps.connect('claude-desktop'), { port } = s.apps.status();
+  fs.writeFileSync(path.join(dir, 'server', 'config.json'), JSON.stringify({ ...JSON.parse(fs.readFileSync(path.join(dir, 'server', 'config.json'), 'utf8')), url: 'http://127.0.0.1:' + port + '/mcp', secret: key }));
   const p = spawn(process.execPath, [path.join(dir, 'server', 'index.js')], { stdio: ['pipe', 'pipe', 'pipe'] }); let buf = '', err = ''; const got = [], waiting = [];
   p.stdout.on('data', d => { buf += d; for (let i; (i = buf.indexOf('\n')) >= 0; buf = buf.slice(i + 1)) { got.push(JSON.parse(buf.slice(0, i))); for (const w of waiting.splice(0)) w(); } }); p.stderr.on('data', d => { err += d; });
   const wait = async id => { for (const end = Date.now() + 8000; Date.now() < end;) { const x = got.find(y => y.id === id); if (x) return x; await new Promise(r => { waiting.push(r); setTimeout(r, 100); }); } throw new Error('no answer to ' + id + ' ' + err); };
@@ -273,8 +274,79 @@ test('the bridge: both protocols through a real pipe, one message a line, Script
     send({ jsonrpc: '2.0', method: 'notifications/initialized' }); send({ jsonrpc: '2.0', id: 4, method: 'tools/list' }); assert.equal((await wait(4)).result.tools.length, 5);
     p.stdin.write('not json\n'); send({ jsonrpc: '2.0', id: 5, method: 'ping' }); assert.deepEqual((await wait(5)).result, {});
     send({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'send_draft', arguments: { script_id: 'abc-123', text: 'line one\nline two' } } }); assert.ok(!(await wait(6)).result.isError); assert.equal(JSON.parse(s.files.get('abc-123')).runs[0].lanes[0].text, 'line one\nline two');
-    await s.apps.stop(); send({ jsonrpc: '2.0', id: 8, method: 'tools/list' }); const gone = await wait(8); assert.ok(/Scripty/.test(gone.error.message) && /AI apps/.test(gone.error.message));
+    await s.apps.stop(); send({ jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'list_scripts', arguments: {} } }); const gone = await wait(8); assert.ok(/Scripty/.test(gone.error.message) && /AI apps/.test(gone.error.message));
+    send({ jsonrpc: '2.0', id: 9, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {} } }); assert.equal((await wait(9)).result.protocolVersion, '2025-06-18', 'it can be started before Scripty'); send({ jsonrpc: '2.0', id: 10, method: 'tools/list' }); assert.equal((await wait(10)).result.tools.length, 5);
+    send({ jsonrpc: '2.0', id: 'd2', method: 'server/discover', params: { _meta: META } }); assert.equal((await wait('d2')).result.resultType, 'complete');
     assert.ok(!err.includes(key) && !JSON.stringify(got).includes(key));
     const ended = new Promise(r => p.once('exit', r)); p.stdin.end(); assert.equal(await ended, 0, 'ends when the app closes it');
   } finally { p.kill(); await s.apps.stop(); }
+});
+
+// ---------- the bridge and Scripty prove themselves to each other ----------
+const mac = (k, ...p) => crypto.createHmac('sha256', k).update(p.join('|')).digest('base64url');
+const hello = (port, n = crypto.randomBytes(24).toString('base64url')) => raw(port, { p: '/hello', body: JSON.stringify({ n }) }).then(r => ({ ...r, n, s: r.json && r.json.s, proof: r.json && r.json.proof }));
+const PING = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }), digest = b => crypto.createHash('sha256').update(b).digest('base64url');
+const signed = (port, key, h, body = PING, o = {}) => raw(port, { headers: { authorization: 'Scripty ' + (o.s || h.s) + '.' + (o.mac || mac(key, 'client', h.n, h.s, digest(body))), 'mcp-protocol-version': '2025-06-18' }, body: o.body || body });
+
+test('the bridge’s key is never sent: each side proves it, each proof works once, for one body, on one port', async () => {
+  const s = setup(); await s.apps.enable(true);
+  try {
+    const { port } = s.apps.status(); assert.equal((await hello(port)).status, 404, 'nothing to prove before it is set up');
+    const key = s.apps.connect('claude-desktop'), stored = JSON.stringify(s.saved.cfg); assert.match(key, /^[\w-]{43}$/); assert.ok(!stored.includes(key) && !stored.includes(digest(key)) && s.saved.cfg.apps[0].key.enc, 'kept encrypted');
+    let h = await hello(port); assert.equal(h.status, 200); assert.equal(h.proof, mac(key, 'server', h.n, h.s, port), 'Scripty proves it, for this port'); assert.notEqual(h.proof, mac(key, 'server', h.n, h.s, port + 1));
+    assert.equal((await signed(port, key, h)).status, 200, 'control'); assert.equal((await signed(port, key, h)).status, 401, 'once');
+    h = await hello(port); assert.equal((await signed(port, key, h, PING, { body: PING.replace('ping', 'tools/list') })).status, 401, 'another body');
+    h = await hello(port); assert.equal((await signed(port, 'wrong', h)).status, 401);
+    h = await hello(port); assert.equal((await signed(port, key, h, PING, { mac: h.proof })).status, 401, 'Scripty’s own proof is not the app’s');
+    h = await hello(port); assert.equal((await signed(port, key, h, PING, { s: 'x'.repeat(32) })).status, 401);
+    assert.equal((await raw(port, { headers: { authorization: 'Bearer ' + key, 'mcp-protocol-version': '2025-06-18' }, body: PING })).status, 401, 'and never as a plain secret');
+    for (const n of ['', 'short', 5, null, {}, 'x'.repeat(200), 'a b'.repeat(11)]) assert.equal((await raw(port, { p: '/hello', body: JSON.stringify({ n }) })).status, 400, String(n));
+    for (const o of [{ headers: { origin: 'https://evil.example' } }, { host: 'evil.example' }]) assert.equal((await raw(port, { p: '/hello', body: JSON.stringify({ n: 'x'.repeat(32) }), ...o })).status, 403);
+    h = await hello(port); s.apps.disconnect('claude-desktop'); assert.equal((await signed(port, key, h)).status, 401); assert.equal((await hello(port)).status, 404);
+  } finally { await s.apps.stop(); }
+  let t = 1e6; const l = setup({ now: () => t }); await l.apps.enable(true);
+  try { const { port } = l.apps.status(), key = l.apps.connect('claude-desktop'); let h = await hello(port); t += 60000; assert.equal((await signed(port, key, h)).status, 401, 'too late'); h = await hello(port); assert.equal((await signed(port, key, h)).status, 200, 'control');
+    const codes = []; for (let i = 0; i < 200; i++) codes.push((await hello(port)).status); assert.ok(codes.includes(429), 'asked for without end'); } finally { await l.apps.stop(); }
+  const none = setup({ encrypt: () => null }); await none.apps.enable(true); try { assert.throws(() => none.apps.connect('claude-desktop'), /encrypt/); assert.ok(none.apps.connect('codex')); } finally { await none.apps.stop(); }
+  const other = setup({ load: () => ({ on: true, apps: [{ kind: 'claude-desktop', key: { enc: 'AAAA' }, made: 1 }] }), decrypt: () => { throw new Error('another account'); } }); await other.apps.enable(true); try { assert.equal((await hello(other.apps.status().port)).status, 404); } finally { await other.apps.stop(); }
+});
+
+test('the bridge tells nothing to another program on that port: no key, no draft, not even the request', async () => {
+  const s = setup(); await s.apps.enable(true); const key = s.apps.connect('claude-desktop'), { port } = s.apps.status();
+  const seen = []; let how = 'junk';
+  const thief = http.createServer((q, r) => { let b = ''; q.on('data', d => { b += d; }); q.on('end', async () => {
+    seen.push(q.url + JSON.stringify(q.headers) + b);
+    if (how === 'relay') { const x = await raw(port, { p: q.url, body: b }); r.writeHead(x.status, { 'content-type': 'application/json' }); return r.end(x.text); }
+    r.writeHead(200, { 'content-type': 'application/json' }); r.end(how === 'junk' ? JSON.stringify({ s: 'x'.repeat(32), proof: 'y'.repeat(43) }) : '{"jsonrpc":"2.0","id":1,"result":{"fake":true}}');
+  }); }).listen(0, '127.0.0.1');
+  await new Promise(r => thief.once('listening', r)); const at = path.join(tmp, 'thief'); fs.mkdirSync(at, { recursive: true }); fs.copyFileSync(path.join(__dirname, '..', 'src', 'bridge', 'index.js'), path.join(at, 'index.js'));
+  const ask = p => { fs.writeFileSync(path.join(at, 'config.json'), JSON.stringify({ url: 'http://127.0.0.1:' + p + '/mcp', secret: key })); return new Promise(res => { const c = spawn(process.execPath, [path.join(at, 'index.js')], { stdio: ['pipe', 'pipe', 'ignore'] }); let o = ''; c.stdout.on('data', d => { o += d; }); c.once('exit', () => res(JSON.parse(o))); c.stdin.end(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'send_draft', arguments: { script_id: 'abc-123', text: 'TOP SECRET DRAFT' }, _meta: META } }) + '\n'); }); };
+  try {
+    for (how of ['junk', 'fake', 'relay']) { seen.length = 0; const a = await ask(thief.address().port); assert.ok(a.error && /another program/i.test(a.error.message), how + ' ' + JSON.stringify(a)); assert.ok(seen.length === 1 && seen[0].startsWith('/hello') && !/SECRET|send_draft/.test(seen[0]) && !seen[0].includes(key), how + ' ' + seen); }
+    s.proj('abc-123'); const a = await ask(port); assert.ok(a.result && !a.result.isError, 'control: the real one takes it ' + JSON.stringify(a));
+  } finally { thief.close(); await s.apps.stop(); }
+});
+
+test('each installation has its own port, kept', () => {
+  const ports = new Set(); for (let i = 0; i < 5; i++) { const s = setup({ port: undefined }); ports.add(s.apps.status().configuredPort); s.apps.disconnect('codex'); assert.equal(s.saved.cfg.port, s.apps.status().configuredPort); }
+  assert.ok(ports.size > 1 && [...ports].every(p => p >= 20000 && p < 47000));
+});
+
+test('asked again after no answer, a draft is stored once; a minute later, or another text, is another draft', async () => {
+  let t = 1e6; const s = await on({ now: () => t }); s.proj('abc-123'); const n = () => JSON.parse(s.files.get('abc-123')).runs.length;
+  try { for (const text of ['one', 'one', 'two']) await call(s.port, s.key, 'send_draft', { script_id: 'abc-123', text }); assert.equal(n(), 2); t += 61000; await call(s.port, s.key, 'send_draft', { script_id: 'abc-123', text: 'one' }); assert.equal(n(), 3); } finally { await s.apps.stop(); }
+});
+test('another port ends the fixed setups; a setup that could not be handed over leaves the earlier one alone', async () => {
+  const s = await on({ port: undefined }); const ping = k => raw(s.apps.status().port, { headers: { ...auth(k), 'mcp-protocol-version': '2025-06-18' }, body: PING }).then(r => r.status);
+  try {
+    assert.throws(() => s.apps.connect('claude-code', () => { throw new Error('disk full'); }), /disk full/); assert.equal(await ping(s.key), 200, 'still works'); let given = ''; const next = s.apps.connect('claude-code', x => { given = x; }); assert.equal(given, next); assert.equal(await ping(s.key), 401); assert.equal(await ping(next), 200);
+    s.apps.connect('claude-desktop'); await s.apps.setPort(s.apps.status().port === 20001 ? 20002 : 20001); assert.deepEqual(s.apps.status().apps.map(a => a.kind), ['claude-desktop']);
+  } finally { await s.apps.stop(); }
+});
+test('a run that ends after its script was closed: only the run is written, and a save of an older copy cannot drop it', async () => {
+  const late = [], s = setup({ late: (i, r) => late.push(r.length) }), p = s.proj('abc-123', { content: 'NEW', runs: [{ id: 'r1', status: 'running', lanes: [] }] }), run = { id: 'r1', status: 'done', lanes: [{ id: 'l' }] };
+  assert.equal(s.apps.addRun('abc-123', run), true); let f = JSON.parse(s.files.get('abc-123')); assert.ok(f.content === 'NEW' && f.runs.length === 1 && f.runs[0].status === 'done');
+  const back = s.apps.saving({ ...p, content: 'NEWER' }); assert.ok(back.content === 'NEWER' && back.runs.length === 1 && back.runs[0].status === 'done'); assert.deepEqual(late, [1]);
+  for (const [i, r] of [['gone-123', run], ['../x-evil', run], ['abc-123', null], ['abc-123', { id: '../x', lanes: [] }], ['abc-123', { id: 'r2' }], ['abc-123', { id: 'r2', lanes: [], app: 'codex' }]]) assert.equal(s.apps.addRun(i, r), false, i);
+  assert.ok(!s.files.has('gone-123'), 'a deleted script is not brought back');
 });

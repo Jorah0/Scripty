@@ -210,11 +210,11 @@ async function saveNow() {
   p.title = $('#project-title').value.trim() || 'Untitled script';
   p.updatedAt = Date.now();
   try {
+    state.dirty = false; // what changes while it is being written counts as new
     await saver(p);
-    state.dirty = false;
-    const s = $('#save-state'); s.textContent = 'Saved'; s.classList.remove('dirty');
+    if (!state.dirty) { const s = $('#save-state'); s.textContent = 'Saved'; s.classList.remove('dirty'); }
     return true;
-  } catch (e) { toast('Save failed: ' + cleanErr(e), 'err'); return false; }
+  } catch (e) { state.dirty = true; toast('Save failed: ' + cleanErr(e), 'err'); return false; }
 }
 
 // ================= toasts, modals, menus =================
@@ -376,11 +376,11 @@ function openModelMenu(btn) {
 }
 function memberRow(path, m, role, removeIdx) {
   const p = state.providers[m.provider];
-  const warn = p && !p.ready ? '<div class="member-warn">' + esc(p.label) + ' needs an API key · <a href="#" data-action="goto-providers">set up</a></div>' : '';
+  const warn = p && !p.ready ? '<div class="member-warn">' + esc(p.label) + (p.plan ? ' needs you to sign in · ' : ' needs an API key · ') + '<a href="#" data-action="goto-providers">set up</a></div>' : '';
   return '<div class="member">' + (role ? '<div class="role">' + esc(role) + '</div>' : '') +
     '<select class="input" data-bind="' + path + '.provider" data-rerender>' + providerOptions(m.provider) + '</select>' +
     modelCombo('<input class="input" data-bind="' + path + '.model" value="' + esc(m.model || '') + '" placeholder="' + esc(defModel(m.provider) || 'model') + '" spellcheck="false" title="Model (blank = provider default)">', m.provider) +
-    (removeIdx != null && state.settings.engine.room.length > 1 ? '<button class="icon-btn" data-action="room-rm" data-i="' + removeIdx + '" title="Remove writer">' + ic('x') + '</button>' : '<span></span>') + warn + '</div>';
+    (removeIdx != null && state.settings.engine.room.length > 1 ? '<button class="icon-btn" data-action="room-rm" data-i="' + removeIdx + '" title="Remove writer">' + ic('x') + '</button>' : '<span></span>') + warn + planNote(m.provider) + '</div>';
 }
 function engineCard() {
   const e = state.settings.engine, room = e.mode === 'room';
@@ -619,7 +619,7 @@ function fmtInline(s) { return esc(s).replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>').r
 function buildPerform(text, interactive) {
   const seq = [], html = [], colors = {};
   const cueAt = K.parseCues(text).filter(c => c.kind !== 'pause').map((c, i) => ({ start: c.start, i, label: c.label })); // the order the cue deck uses
-  let ci = 0, current = null, bid = 0, cid = 0, pos = 0, after = 0, here = [], held = ''; // held: a direction on its own line, for the line after it
+  let ci = 0, current = null, bid = 0, cid = 0, pos = 0, after = 0, here = [], held = null; // a direction on its own line, for that character's next line
   const next = () => (here.length ? here[0].i : after); // the first cue at or after this place in the text
   const color = n => colors[n] || (colors[n] = SPK_COLORS[ci++ % SPK_COLORS.length]);
   const chip = c => {
@@ -636,15 +636,15 @@ function buildPerform(text, interactive) {
     const line = raw.trim(), at = text.indexOf(raw, pos);
     pos = at + raw.length;
     here = cueAt.filter(c => c.start >= at && c.start < pos); after = cueAt.filter(c => c.start < pos).length;
-    if (!line) { current = null; held = ''; continue; }
-    if (/^#{1,6}\s/.test(line)) { html.push('<div class="blk blk-heading md">' + fmtInline(line.replace(/^#+\s*/, '')) + '</div>'); current = null; continue; }
-    if (/^(INT[./ ]|EXT[./ ]|I\/E[. ]|SCENE\s+\d|ACT\s+[IVX\d])/i.test(line)) { html.push('<div class="blk blk-heading">' + esc(line) + '</div>'); current = null; continue; }
+    if (!line) { current = null; held = null; continue; }
+    if (/^#{1,6}\s/.test(line)) { html.push('<div class="blk blk-heading md">' + fmtInline(line.replace(/^#+\s*/, '')) + '</div>'); current = null; held = null; continue; }
+    if (/^(INT[./ ]|EXT[./ ]|I\/E[. ]|SCENE\s+\d|ACT\s+[IVX\d])/i.test(line)) { html.push('<div class="blk blk-heading">' + esc(line) + '</div>'); current = null; held = null; continue; }
     const cues = K.parseCues(line);
     let rest = line;
     for (const c of cues.slice().reverse()) rest = rest.slice(0, c.start) + rest.slice(c.end);
     if (cues.length && !rest.replace(/[\s*_-]/g, '')) { html.push('<div class="blk blk-cue">' + cues.map(chip).join(' ') + '</div>'); continue; }
     if (NON_SPOKEN.test(line)) { html.push('<div class="blk blk-visual">' + fmtInline(line) + '</div>'); continue; }
-    if (/^[A-Z][A-Z0-9'. -]{1,28}(\s*\([^)]*\))?$/.test(line) && line.split(/\s+/).length <= 4) { current = line.replace(/\s*\(.*\)$/, '').trim(); held = ''; continue; }
+    if (/^[A-Z][A-Z0-9'. -]{1,28}(\s*\([^)]*\))?$/.test(line) && line.split(/\s+/).length <= 4) { current = line.replace(/\s*\(.*\)$/, '').trim(); held = null; continue; }
     let speaker = current, body = line;
     const sp = /^\s*(?:\*\*)?([A-Z][A-Za-z0-9'. -]{0,28}?)(?:\s*\(([^)]*)\))?(?:\*\*)?\s*:\s*(?:\*\*)?\s*(.*)$/.exec(line);
     if (sp && sp[1].trim().split(/\s+/).length <= 3) { speaker = sp[1].trim().toUpperCase(); body = (sp[2] ? '(' + sp[2] + ') ' : '') + sp[3]; }
@@ -653,8 +653,9 @@ function buildPerform(text, interactive) {
     const part = raw => {
       const t = speechText(raw), seg = id + 's' + seq.length;
       inner += t && interactive ? '<span id="' + seg + '">' + fmtInline(raw) + '</span>' : fmtInline(raw); // the reader finds its words inside this span
-      if (t) { seq.push({ type: 'speech', speaker: speaker || 'NARRATOR', text: t, say: held + raw.trim(), el: id, seg, next: next() }); held = ''; }
-      else if (/^\s*\([^()]{1,80}\)\s*$/.test(raw)) held += raw.trim() + ' ';
+      const who = speaker || 'NARRATOR', before = held && held.who === who ? held.text : '';
+      if (t) { seq.push({ type: 'speech', speaker: who, text: t, say: before + raw.trim(), el: id, seg, next: next() }); held = null; }
+      else if (/^\s*\([^()]{1,80}\)\s*$/.test(raw)) held = { who, text: before + raw.trim() + ' ' };
     };
     for (const c of K.parseCues(body)) { part(body.slice(last, c.start)); inner += chip(c); last = c.end; }
     part(body.slice(last));
@@ -829,13 +830,13 @@ async function readerStart(from) {
     }
   };
   try {
-    if (aiVoiceOn()) { await voicesReady(fresh); if (!live()) return; t = performance.now(); }
+    if (aiVoiceOn()) { await voicesReady(fresh); if (!live() || readingStale()) return; t = performance.now(); }
     for (; reader.i < state.readSeq.length; reader.i++, reader.w = 0) {
       const it = state.readSeq[reader.i];
       state.readingNow = it.type === 'speech' ? it.speaker + ': ' + it.text : it.type === 'pause' ? 'Pause ' + it.seconds + 's' : (it.type === 'music' ? 'MUSIC: ' : 'SFX: ') + it.label;
       if (it.type === 'speech') {
         let el = null, words = [];
-        const line = clipFor(it);
+        const line = reader.w ? null : clipFor(it); // one the user is in the middle of stays theirs
         if (line) { reader.w = 0; reader.line = true; t = performance.now(); playLine(line); }
         for (;; reader.w++) {
           if (!el || !el.isConnected) { el = document.getElementById(it.seg); words = el ? wordRanges(el) : []; } // the view re-renders when the pace changes
@@ -862,6 +863,7 @@ async function readerStart(from) {
 }
 function readerJump(i) {
   const playing = !!reader.token;
+  if (reader.line) Sound.stopAll(true); // a spoken line ends where it is left; cue sounds ring on as before
   readerHalt();
   reader.i = i; reader.w = 0;
   deckFrom(i);
@@ -929,6 +931,7 @@ function usedBy(k) {
 async function callAI(member, system, user, onChunk, reqId, o) {
   o = o || {};
   reqId = reqId || uid();
+  if (isPlan(member.provider)) planSettings(o);
   const off = api.onAI(d => { if (d.reqId === reqId && d.type === 'chunk' && onChunk) onChunk(d.text); });
   try {
     const r = await api.stream({ reqId, provider: member.provider, model: member.model || undefined, system, messages: [{ role: 'user', content: user }],
@@ -936,6 +939,9 @@ async function callAI(member, system, user, onChunk, reqId, o) {
     if (r.dropped && r.dropped.length) toast(pname(member.provider) + ' does not accept ' + r.dropped.join(', ') + ' with this model, so it ran without.');
     if (r.stop === 'length' && !r.cancelled) toast(pname(member.provider) + ' hit the output limit, so the text is cut off. Raise "Max output length" in Settings' + (state.providers[member.provider].params.includes('numCtx') ? ', and the context window if the script is long.' : '.'), 'err');
     return r.text || '';
+  } catch (e) {
+    if (isPlan(member.provider) && /usage limit reached/.test(e.message)) toast(cleanErr(e), 'err', manageUsage);
+    throw e;
   } finally { off(); }
 }
 function primaryMember() { const e = state.settings.engine; return e.mode === 'room' ? e.lead : e.single; }
@@ -943,7 +949,7 @@ function checkReady(members) {
   for (const m of members) {
     const p = state.providers[m.provider];
     if (!p) { toast('Unknown provider ' + m.provider, 'err'); return false; }
-    if (!p.ready) { toast(p.label + ' needs an API key before it can write.', 'err', { label: 'Set up', fn: () => setView('providers') }); return false; }
+    if (!p.ready) { toast(p.plan ? 'Sign in with ChatGPT before your plan can write.' : p.label + ' needs an API key before it can write.', 'err', { label: 'Set up', fn: () => setView('providers') }); return false; }
   }
   return true;
 }
@@ -983,8 +989,8 @@ function finishRun(r, proj) {
   if (r.final) r.activeLane = r.final;
   state.liveRuns.delete(r.id);
   if (proj && proj !== state.project) { // finished after the user switched projects: it belongs to its own
-    if (proj.id !== state.project.id) saver(proj);
-    else { const i = state.project.runs.findIndex(x => x.id === r.id); if (i < 0) state.project.runs = K.keepRuns([r, ...state.project.runs]); else state.project.runs[i] = r; } // opened again since: the copy on screen is newer
+    if (proj.id === state.project.id) state.project.runs = K.mergeRun(state.project.runs, r); // opened again since: the copy on screen is newer
+    else api.addRun(proj.id, r).catch(e => toast('A result could not be saved: ' + cleanErr(e), 'err')); // only this run goes into its file: what we hold of the script may be older
   }
   renderToolIf('runs'); updateGhost(); markDirty();
 }
@@ -1187,7 +1193,7 @@ function runCard(r) {
   const btn = (act, label, icon, cls) => '<button class="btn sm ' + (cls || '') + '" data-action="' + act + '" data-run="' + r.id + '" data-lane="' + active.id + '">' + (icon ? ic(icon) : '') + label + '</button>';
   const actions = active.status === 'done' && active.text ? '<div class="lane-actions">' +
     (r.kind !== 'tool' ? btn('lane-use', r.applied === active.id ? 'Applied' : 'Use in editor', 'check', 'primary') + btn('lane-insert', 'Insert at cursor') + btn('lane-append', 'Append') : btn('lane-insert', 'Insert at cursor')) +
-    btn('lane-copy', 'Copy', 'copy', 'ghost') + (lanePrompts.has(active.id) ? btn('lane-teach', 'Teach', 'bulb', 'ghost') : '') + '</div>' : '';
+    btn('lane-copy', 'Copy', 'copy', 'ghost') + (lanePrompts.has(active.id) && !fromPlan(r) ? btn('lane-teach', 'Teach', 'bulb', 'ghost') : '') + '</div>' : '';
   return '<div class="run"><div class="run-head">' + statusPill(r.status) + '<b>' + esc(r.title) + '</b>' + (r.strategy ? '<span class="pill">' + esc(r.strategy) + '</span>' : '') +
     '<span class="when">' + timeAgo(r.createdAt) + '</span>' +
     (r.status === 'running' ? '<button class="btn sm stop" data-action="cancel-run" data-run="' + r.id + '">' + ic('stop') + 'Stop</button>' : '<button class="icon-btn" data-action="rm-run" data-run="' + r.id + '" title="Remove">' + ic('x') + '</button>') + '</div>' +
@@ -1195,7 +1201,7 @@ function runCard(r) {
       '<span class="provider-dot" style="background:' + pcolor(l.provider) + '"></span>' + esc(l.role || pname(l.provider)) + (l.role ? ' · ' + esc(pname(l.provider)) : '') + ' ' + laneStatus(l) +
       (r.winner === l.id ? ' <span class="winner" title="Judge\'s pick">' + ic('crown') + '</span>' : '') + '</button>').join('') + '</div>' : '<div class="lanes"><span class="hint">' + esc(active.name) + '</span></div>') +
     '<div class="lane-body ' + (active.status === 'error' ? 'err' : '') + (active.status === 'running' ? ' caret' : '') + '" id="lb-' + active.id + '">' +
-      (active.status === 'error' ? esc(active.error) : active.text ? esc(active.text) : '<span class="muted">' + (active.status === 'waiting' ? 'Waiting for the previous step…' : 'Thinking…') + '</span>') + '</div>' + actions + '</div>';
+      (active.status === 'error' ? esc(active.error + (active.text ? '\n\n' + active.text : '')) : active.text ? esc(active.text) : '<span class="muted">' + (active.status === 'waiting' ? 'Waiting for the previous step…' : 'Thinking…') + '</span>') + '</div>' + actions + '</div>';
 }
 function renderRuns(body) {
   const runs = state.project.runs;
@@ -1318,6 +1324,7 @@ function renderSounds() {
 }
 function renderProviders() {
   $('#provider-grid').innerHTML = Object.values(state.providers).map(p => {
+    if (p.plan) return planCard(p);
     const st = p.local ? ['Local', 'run'] : p.keyStatus === 'saved' ? ['Key saved', 'ok'] : p.keyStatus === 'env' ? ['From env', 'ok'] : p.needsKey ? ['Needs key', 'err'] : ['Optional key', 'run'];
     return '<div class="pv"><div class="pv-head"><div class="pv-logo" style="background:' + p.color + (p.id === 'xai' ? ';color:#111' : '') + '">' + esc(p.label.slice(0, 2)) + '</div><div><b>' + esc(p.label) + '</b><span>' + esc(p.vendor) + (p.kind === 'openai' && p.id !== 'openai' ? ' · OpenAI-compatible' : '') + '</span></div><span class="pill ' + st[1] + '">' + st[0] + '</span></div>' +
       (!p.local ? '<div class="field"><label>' + ic('key') + 'API key</label><div class="row gap"><input class="input" type="password" id="key-' + p.id + '" placeholder="' + (p.keyStatus === 'saved' ? '•••••••• saved — paste to replace' : p.keyStatus === 'env' ? 'Using environment variable' : 'Paste your API key') + '" autocomplete="off" spellcheck="false">' +
@@ -1376,8 +1383,10 @@ function renderSettings() {
 }
 
 // ================= projects =================
+/** Saves until nothing has changed while it was saving. */
+async function saveAll() { do { if (!(await saveNow())) return false; } while (state.dirty); return true; }
 async function openProjectObj(p) {
-  if (state.project && !(await saveNow())) return false; // it is not left while its changes are not safe
+  if (state.project && !(await saveAll())) return false; // it is not left while its changes are not safe
   stopRead();
   closeFinder();
   lastCue = '';
@@ -1386,7 +1395,7 @@ async function openProjectObj(p) {
     if (pr && deck.rec.length) { if ((pr.cueTiming || []).length) pr.cueTimings = [deck.rec, ...(pr.cueTimings || [])]; else pr.cueTiming = deck.rec; }
     deck.rec = null;
   }
-  if (state.project && !(await saveNow())) return false;
+  if (state.project && !(await saveAll())) return false;
   state.project = p;
   state.settings.lastProjectId = p.id;
   saveSettings();
@@ -2185,7 +2194,7 @@ function renderLab() {
   const manual = '<div class="field"><label>Machine name</label><input class="input" data-lab="profile.manual.host" placeholder="e.g. Studio PC (RTX 4090)" value="' + esc(p.manual.host) + '"></div>' +
     '<div class="lab-arch">' + num('profile.manual.totalGiB', 'GPU memory (GiB)', 'min="0" step="1"') + num('profile.manual.freeGiB', 'Free GPU memory', 'min="0" step="0.5"') + num('profile.manual.ramGiB', 'System RAM (GiB)', 'min="0"') + '</div>' +
     '<div class="hint">To list and run that machine\'s models, point Ollama at it on the AI page → Ollama → Server URL (for example <code>http://192.168.1.20:11434/v1</code>), then press Installed below.</div>';
-  const teachers = Object.values(state.providers).filter(x => !x.local && x.id !== 'custom');
+  const teachers = Object.values(state.providers).filter(x => !x.local && !x.plan && x.id !== 'custom');
   $('#lab-body').innerHTML =
     '<div class="card"><h3>' + ic('monitor') + 'Your machine</h3>' +
       '<div class="seg full">' + [['local', 'This PC'], ['manual', 'Another machine']].map(([k, l]) => '<button data-action="lab-source" data-v="' + k + '" class="' + (p.source === k ? 'active' : '') + '">' + l + '</button>').join('') + '</div>' +
@@ -2297,7 +2306,7 @@ function renderLabPull() {
 const lanePrompts = new Map(); // laneId -> prompt; session-only so saved projects never grow
 function learn(r, lane) {
   const p = lanePrompts.get(lane.id);
-  if (!p || !lane.text) return false;
+  if (!p || !lane.text || fromPlan(r)) return false;
   api.labAddExample({ system: p.system, user: p.user, output: cleanOutput(lane.text), label: r.title, provider: lane.provider, model: lane.model })
     .then(ex => { if (ex && lab.examples) lab.examples.push(ex); }).catch(() => {});
   return true;
@@ -2335,7 +2344,7 @@ Object.assign(ACTIONS, {
   },
   'lab-distill': async el => {
     const t = state.lab.teacher, p = state.providers[t.provider];
-    if (!p || !p.ready) return toast('Pick a premium teacher that has an API key (AI page).', 'err', { label: 'Set up', fn: () => setView('providers') });
+    if (!p || !p.ready || p.plan) return toast('Pick a premium teacher that has an API key (AI page).', 'err', { label: 'Set up', fn: () => setView('providers') });
     lab.examples = await api.labExamples();
     const todo = lab.examples.filter(e => !e.teacher).slice(0, 10);
     if (!todo.length) return toast(lab.examples.length ? 'Every example already has a teacher answer.' : 'No examples yet. Turn on learning or press Teach on an AI result.');
@@ -2509,6 +2518,7 @@ async function init() {
   api.onHotkey(runHotkey);
   startVoices().catch(() => {});
   startAiApps().catch(() => {});
+  startPlan().catch(() => {});
   startRouting().catch(e => toast('Sound routing: ' + cleanErr(e), 'err'));
   applyHotkeys().catch(() => {});
   api.onRemoteCommand(cmd => { try { handleRemote(cmd); } catch (e) { toast(cleanErr(e), 'err'); } });
@@ -2598,14 +2608,24 @@ window.__scripty = {
       ok(editor().value === 'TWO', 'Undo belongs to the script it was made in: ' + editor().value);
       saver = async () => { throw new Error('disk full'); }; editor().value = 'UNSAVED'; markDirty(); const stays = state.project; await openProjectObj(normalizeProject(t1)); ok(state.project === stays && editor().value === 'UNSAVED', 'a script that cannot be saved is not left');
       const wrote = []; saver = async p => { wrote.push(p); return keepSave(p); }; await saveNow();
-      const old = state.project, run = newRun('assist', 'late'); const lane = addLane(run, { provider: 'ollama' }); lane.text = 'LATE'; lane.status = 'done'; run.final = lane.id;
+      const addLate = r => addLane(r, { provider: 'ollama' }), old = state.project, run = newRun('assist', 'late'); const lane = addLate(run); lane.text = 'LATE'; lane.status = 'done'; run.final = lane.id;
       await openProjectObj(normalizeProject(t1)); await openProjectObj(normalizeProject(await api.loadProject(old.id))); editor().value = 'NEWER'; await saveNow(); wrote.length = 0; finishRun(run, old);
       ok(!wrote.some(p => p.content !== 'NEWER') && state.project.runs.some(x => x.id === run.id && x.status === 'done'), 'a run that ends late never saves an older copy over a newer one: ' + JSON.stringify(wrote.map(p => p.content)));
+      // the same with the script closed again: only the run reaches its file
+      { const x0 = state.project, late = newRun('assist', 'late 2'), l = addLate(late); await openProjectObj(normalizeProject(t1)); await openProjectObj(normalizeProject(await api.loadProject(x0.id))); editor().value = 'NEWEST'; await openProjectObj(normalizeProject(t1));
+        l.text = 'LATE 2'; l.status = 'done'; late.final = l.id; finishRun(late, x0); await sleep(150); const f = await api.loadProject(x0.id); ok(f.content === 'NEWEST' && f.runs.some(x => x.id === late.id && x.status === 'done'), 'closed again: the text stays and the result is added: ' + f.content);
+        const gone = newProject('youtube'); await api.saveProject(gone); await api.deleteProject(gone.id); await api.addRun(gone.id, late); ok(!(await api.loadProject(gone.id)), 'a deleted script is not brought back');
+        // it ends between reading the file and showing it
+        const read = await api.loadProject(x0.id), between = { ...late, id: uid() }; await api.addRun(x0.id, between); await openProjectObj(normalizeProject(read)); await sleep(150); ok(state.project.runs.some(x => x.id === between.id) && (await api.loadProject(x0.id)).runs.some(x => x.id === between.id), 'a result that arrives while a script is being opened is kept'); }
+      // what arrives during the last save before a switch is saved too
+      { const x0 = state.project; let n = 0; saver = async p => { if (!n++) { takeDrafts([{ id: uid(), app: 'codex', title: 'mid-save', lanes: [{ id: 'l', provider: 'codex', name: 'App', text: 'T', status: 'done' }], createdAt: 1, status: 'done', kind: 'app' }]); editor().value += ' typed'; } return keepSave(p); }; await openProjectObj(normalizeProject(t1)); const f = await api.loadProject(x0.id); ok(f.runs.some(x => x.title === 'mid-save') && f.content.endsWith(' typed'), 'a draft and typing during the last save: ' + f.content); }
+      await api.deleteProject(old.id);
       saver = keepSave; await openProjectObj(p1); ok(editor().value === keepText, 'and the script from before is back');
       await api.deleteProject(t1.id); await api.deleteProject(t2.id); $('#toasts').innerHTML = ''; }
     const routeErr = await routeCheck(); ok(!routeErr, 'routing: ' + routeErr);
     const readerErr = await this.readerCheck();
     ok(!readerErr, 'reader: ' + readerErr);
+    const planErr = await planCheck(); ok(!planErr, 'ChatGPT plan: ' + planErr);
     const voiceErr = await voiceCheck(); ok(!voiceErr, 'AI voices: ' + voiceErr);
     const clipErr = await this.clipCheck();
     ok(!clipErr, 'clips: ' + clipErr);

@@ -27,7 +27,8 @@ that answer: ElevenLabs, and only the characters the user chooses.
 - Audio comes from `https://api.elevenlabs.io` only (a second exception to the download rule), at most 120 MB, and is stored only as a WAV that
   `Wav.check` accepts, in `<data>/voices/voice-<hash>.wav`. The hash covers text, voice, model and settings. Deleted only when the user presses Delete.
 - Nothing is spent unless the switch is on and the user pressed Make (or Try, which says what it costs). A line is never paid for twice: an answer that
-  could not be stored yet stays in memory; the same line asked twice at once is one request.
+  could not be stored yet stays in memory until Scripty closes; the same line asked twice at once is one request. Main makes only lines whose cost it
+  was asked for, with the settings of that moment. At most 12,000 characters a line, so that what is paid for can be stored.
 - Settings: model, stability, similarity, style, speed, speaker boost, seed, language, text normalization, directions as voice tags. A setting the model
   does not take is not sent, and the page says so. One it refuses anyway is left out and the user is told.
 - The window names a line by its text and a voice id (letters and digits only); never a path or an address.
@@ -51,7 +52,7 @@ Windows voices for some characters in the Reader, cloning voices, changing speec
 
 ## Acceptance criteria
 
-1. Off (the default): no request, no reading change, and main refuses to make a line.
+1. Off (the default): nothing is made, no reading changes, and main refuses to make a line. (Loading the list of voices is free and only when pressed.)
 2. The key never reaches the window, a file in clear, an error, or any other host.
 3. Make: the cost is shown first; each line is paid for once; Stop ends after the current line and keeps what was made.
 4. Reader and Table read: an AI line plays routed, unvaried, with its words marked over its real length; Pause repeats it from its start; editing,

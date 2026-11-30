@@ -233,8 +233,8 @@ function createRemote({ staticDir, onCommand, loadDevices, saveDevices, now = Da
     newPairing,
     /** Tell one linked device (only its open connections) to download and install the bundled app update. */
     pushUpdate(id) {
-      const v = apkVersion();
-      if (!v) return 0;
+      const v = apkVersion(), d = devices().find(x => x.id === id);
+      if (!v || (d && d.appVersion && d.appVersion >= v.versionCode)) return 0; // only when the versions differ
       let sent = 0;
       for (const c of clients) if (c.device === id) { c.res.write('event: app-update\ndata: ' + JSON.stringify(v) + '\n\n'); sent++; }
       return sent;

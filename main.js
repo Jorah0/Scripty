@@ -15,6 +15,7 @@ const { createRouteLink } = require('./src/core/routelink.js');
 const { createRemote, apkFor } = require('./src/core/remote.js');
 const { createVoice } = require('./src/core/voice.js');
 const { createAiApps } = require('./src/core/aiapps.js');
+const { createChatGPT } = require('./src/core/chatgpt.js');
 const QRCode = require('qrcode');
 
 const SMOKE = process.argv.includes('--smoke');
@@ -80,7 +81,7 @@ function publicProviders() {
     out[id] = { id, label: p.label, vendor: p.vendor, kind: p.kind, color: p.color, params: P.PARAMS[id], local: !!p.local, needsKey: p.needsKey, keyUrl: p.keyUrl,
       defaultBaseUrl: p.baseUrl, baseUrl: saved.baseUrl || '', model: saved.model || p.defaultModel, models: saved.models || p.models,
       enabled: saved.enabled != null ? saved.enabled : false, keyStatus,
-      ready: !p.needsKey || keyStatus !== 'none' };
+      plan: !!p.plan, ready: p.plan ? chatgpt.status().plan : !p.needsKey || keyStatus !== 'none' };
   }
   return out;
 }
@@ -91,6 +92,7 @@ const urlOverridable = id => !!(Object.hasOwn(P.PROVIDERS, id) && (P.PROVIDERS[i
 const running = new Map();
 function friendlyError(id, err, status, bodyText) {
   const p = P.PROVIDERS[id] || { label: id };
+  if (p.plan) return status ? chatgpt.explain(status, bodyText) : err && err.code ? chatgpt.explain(0, '', err.code) : 'ChatGPT plan: ' + String((err && err.message) || 'the request failed.').slice(0, 300);
   let msg = bodyText || (err && err.message) || 'Request failed';
   try { const j = JSON.parse(bodyText); msg = (j.error && (j.error.message || j.error)) || j.message || msg; } catch { /* not JSON */ }
   if (status === 401 || status === 403) return p.label + ': the API key was rejected (' + status + '). Check it on the Providers page.';
@@ -107,12 +109,21 @@ async function streamAI(sender, req) {
   if (!p) throw new Error('Unknown provider ' + provider);
   const cfg = providerCfg(provider, { ...(model ? { model } : {}), ...(baseUrl && urlOverridable(provider) ? { baseUrl } : {}) });
   if (p.needsKey && !cfg.apiKey) throw new Error(p.label + ' has no API key yet. Add one on the Providers page.');
-  const r = P.buildRequest(provider, cfg, messages, { ...params, system });
   const ctrl = new AbortController();
-  running.set(reqId, ctrl);
+  ctrl.plan = !!p.plan;
+  running.set(reqId, ctrl); // before anything is waited for: Stop has to find it
+  const stopped = text => { if (ctrl.signedOut) throw new Error('ChatGPT plan: you signed out before the reply was complete.'); return { text, cancelled: true }; };
+  let r;
+  try {
+    if (p.plan) cfg.apiKey = await chatgpt.access(); // the user's plan: never an API key in its place, and never the other way round
+    if (ctrl.signal.aborted) { running.delete(reqId); return stopped(''); }
+    r = P.buildRequest(provider, cfg, messages, { ...params, system });
+  } catch (e) { running.delete(reqId); throw e; }
   let full = '';
   const dropped = [];
+  let renewed = false;
   const done = stop => {
+    if (p.plan && stop === 'refusal') throw new Error('ChatGPT plan: the model declined to finish this reply.'); // only a complete reply counts
     if (!full.trim() && stop === 'length') throw new Error(p.label + ': the model used its whole output budget before writing anything. Raise "Max output length" or lower "Reasoning effort" in Settings.');
     if (!full.trim() && stop === 'refusal') throw new Error(p.label + ' declined this request.');
     return { text: full, stop, dropped };
@@ -122,10 +133,11 @@ async function streamAI(sender, req) {
     for (;;) {
       let errText;
       try {
-        res = await fetch(r.url, { method: 'POST', headers: r.headers, body: JSON.stringify(r.body), signal: ctrl.signal });
+        res = await (p.plan ? planFetch : fetch)(r.url, { method: 'POST', headers: r.headers, body: JSON.stringify(r.body), signal: ctrl.signal, ...(p.plan ? { redirect: 'error' } : {}) });
         if (res.ok) break;
         errText = await res.text();
-      } catch (e) { if (ctrl.signal.aborted) return { text: full, cancelled: true }; throw new Error(friendlyError(provider, e)); }
+      } catch (e) { if (ctrl.signal.aborted) return stopped(full); throw new Error(friendlyError(provider, e)); }
+      if (p.plan && res.status === 401 && !renewed) { renewed = true; cfg.apiKey = await chatgpt.access(cfg.apiKey); r.headers.Authorization = 'Bearer ' + cfg.apiKey; continue; }
       // Each pass removes at least one optional setting this model refused, so the loop ends.
       const bad = P.dropRejected(r.body, res.status, errText);
       if (!bad.length) throw new Error(friendlyError(provider, null, res.status, errText));
@@ -135,6 +147,7 @@ async function streamAI(sender, req) {
     if ((res.headers.get('content-type') || '').includes('application/json')) {
       const j = await res.json(); // server ignored stream:true
       const reply = P.parseReply(r.stream, j);
+      if (p.plan && j.status !== 'completed' && reply.stop !== 'length') throw new Error(j.error ? chatgpt.explain(0, JSON.stringify(j), String(j.error.code || '')) : 'ChatGPT plan: the reply ended before it was complete.');
       send(reply.text);
       return done(reply.stop);
     }
@@ -146,9 +159,10 @@ async function streamAI(sender, req) {
       }
       for (const t of parse(dec.decode() + '\n\n')) send(t);
     } catch (e) {
-      if (ctrl.signal.aborted) return { text: full, cancelled: true };
+      if (ctrl.signal.aborted) return stopped(full);
       throw new Error(friendlyError(provider, e));
     }
+    if (p.plan && !parse.done) throw new Error('ChatGPT plan: the reply ended before it was complete.');
     return done(parse.stop);
   } finally { running.delete(reqId); }
 }
@@ -366,6 +380,7 @@ function runSmoke() {
     if (SHOT_DIR) fs.mkdirSync(SHOT_DIR, { recursive: true });
     await smokeRemote(errors);
     await smokeRouting(errors);
+    await smokeVoice(errors);
     await smokeLink(errors);
     await smokeAiApps(errors);
     if (SHOT_DIR) {
@@ -680,6 +695,22 @@ function initRouting() {
 // ---------- AI voices (ElevenLabs) ----------
 let voice = null;
 const spoken = []; // self-check only: what would have been sent
+/** A spoken line reaches the page that OBS opens, as a file, like any other sound. */
+async function smokeVoice(errors) {
+  const js = c => win.webContents.executeJavaScript(c); let obs;
+  try {
+    await js('routeAdd("here")'); const row = routing.status().rows.at(-1), on = c => obs.webContents.executeJavaScript(c);
+    await js('routeRowSet(' + JSON.stringify(row.id) + ', { on: true })'); await js('routeCopy(' + JSON.stringify(row.id) + ')');
+    obs = new BrowserWindow({ show: false, webPreferences: { sandbox: true, backgroundThrottling: false, autoplayPolicy: 'no-user-gesture-required' } }); obs.webContents.setAudioMuted(true); await obs.loadURL(copied);
+    await on('window.__got = []; { const f = Sound.playAs; Sound.playAs = function (...a) { window.__got.push([a[0].id, a[0].blob ? a[0].blob.size : 0, a[2].pitch]); return f.apply(this, a); }; } true');
+    const id = await js('(async () => { window.__t = editor().value; window.__ai = state.project.aiVoices; gotVoice(await api.voiceSetKey("smoke-key")); state.settings.aiVoice = true; state.project.aiVoices = { SAM: { id: "smokeVoice0001", name: "x" } }; await setView("studio"); setEditorMode("perform"); editor().value = "SAM: A line for the receiver."; refreshAnalysis(); const l = lineOf(state.readSeq[0]); await api.setSettings(state.settings); await api.voiceCost([l]); const c = await makeLine(l); await voicesReady(); offerSounds(); return c.id; })()');
+    const until = async (f, ms) => { for (const t = Date.now(); Date.now() - t < ms; await new Promise(r => setTimeout(r, 50))) if (await f()) return true; return false; };
+    if (!(await until(() => routing.status().rows.at(-1).ready >= 1, 6000))) errors.push('routing: the page did not fetch the spoken line: ' + JSON.stringify(routing.status().rows.at(-1)));
+    await js('readerStart(0)'); if (!(await until(() => on('window.__got.some(g => g[0] === ' + JSON.stringify(id) + ' && g[1] > 10000 && g[2] === 1)'), 3000))) errors.push('routing: a spoken line did not play on the page: ' + JSON.stringify(await on('window.__got')));
+    await js('(async () => { readerStop(); state.settings.aiVoice = false; state.project.aiVoices = window.__ai; editor().value = window.__t; refreshAnalysis(); setEditorMode("edit"); await api.setSettings(state.settings); gotVoice(await api.voiceSetKey("")); voiceClips.clear(); await api.voiceClear(); return true; })()');
+    await js('routeRemove(' + JSON.stringify(row.id) + ')');
+  } catch (e) { errors.push('spoken line: ' + e.message); } finally { if (obs && !obs.isDestroyed()) obs.destroy(); }
+}
 /** The self-check's stand-in for the service: a tone as long as the text. */
 async function fakeSpeech(url, o) {
   spoken.push({ url, body: o.body ? JSON.parse(o.body) : null });
@@ -687,11 +718,12 @@ async function fakeSpeech(url, o) {
   if (url.includes('/v2/voices')) return json({ voices: [{ voice_id: 'smokeVoice0001', name: 'Test <b>voice</b>', category: 'premade' }], has_more: false });
   if (url.includes('/v1/models')) return json([{ model_id: 'eleven_multilingual_v2', name: 'Multilingual', can_do_text_to_speech: true, can_use_style: true, can_use_speaker_boost: true, maximum_text_length_per_request: 10000, model_rates: { character_cost_multiplier: 1 } }]);
   if (url.includes('/subscription')) return json({ tier: 'test', character_count: 0, character_limit: 5000 });
+  if (o.body.includes('REFUSE')) return new Response(JSON.stringify({ detail: { code: 'invalid_text', message: 'not this' } }), { status: 400, headers: { 'content-type': 'application/json' } });
   const n = Math.round(48000 * 0.02 * JSON.parse(o.body).text.length), b = Buffer.alloc(n * 2);
   for (let i = 0; i < n; i++) b.writeInt16LE(Math.round(8000 * Math.sin(i / 48000 * 2 * Math.PI * 1000)), i * 2);
   return new Response(b, { headers: { 'content-type': 'audio/pcm' } });
 }
-const voiceKey = () => { const k = config.keys.elevenlabs; return k && k.enc ? decKey(k) : envKey('elevenlabs'); }; // one stored in clear is never used
+const voiceKey = () => { const k = config.keys.elevenlabs; return k && k.enc ? decKey(k) : SMOKE ? '' : envKey('elevenlabs'); }; // one stored in clear is never used
 function initVoice() {
   voice = createVoice({ dir: dataPath('voices'), key: voiceKey, enabled: () => config.settings.aiVoice === true, options: () => config.settings,
     load: () => config.voice, save: v => { config.voice = v; saveConfig(); }, fetchFn: SMOKE ? fakeSpeech : (u, o) => fetch(u, o) });
@@ -710,13 +742,46 @@ function askWindow(what, args) {
 function initAiApps() {
   const tell = (ch, ...a) => { if (win && !win.isDestroyed()) win.webContents.send(ch, ...a); };
   aiApps = createAiApps({
-    load: () => config.remote.aiApps, save: c => { config.remote.aiApps = c; saveConfig(); }, version: app.getVersion(), ask: askWindow,
+    load: () => config.remote.aiApps, save: c => { config.remote.aiApps = c; saveConfig(); }, encrypt: k => (safeStorage.isEncryptionAvailable() ? encKey(k) : null), decrypt: e => (e.enc ? decKey(e) : ''), version: app.getVersion(), ask: askWindow,
     store: { list: () => { try { return fs.readdirSync(PROJECTS()).filter(f => f.endsWith('.json')).map(f => f.slice(0, -5)).filter(i => SAFE_ID.test(i)); } catch { return []; } },
       read: i => (SAFE_ID.test(i) ? readJSON(path.join(PROJECTS(), i + '.json'), null) : null),
       write: p => { if (!p || !SAFE_ID.test(p.id)) throw new Error('Bad project'); writeJSON(path.join(PROJECTS(), p.id + '.json'), p); } },
     late: (i, runs) => tell('apps:late', i, runs), onStatus: () => { if (aiApps) tell('apps:status', aiApps.status()); },
     ...(SMOKE ? { port: 0 } : {}),
   });
+}
+
+// ---------- ChatGPT plan ----------
+let chatgpt = null;
+const planFetch = (u, o) => (SMOKE ? fakeOpenAI(u, o) : fetch(u, o));
+function initChatGPT() {
+  chatgpt = createChatGPT({ load: () => config.remote.chatgpt, save: c => { config.remote.chatgpt = c; saveConfig(); }, encrypt: k => (safeStorage.isEncryptionAvailable() ? encKey(k) : null), decrypt: e => (e && e.enc ? decKey(e) : ''),
+    openBrowser: SMOKE ? fakeBrowser : u => shell.openExternal(u), fetchFn: planFetch, onChange: () => { if (chatgpt && win && !win.isDestroyed()) win.webContents.send('plan:status', planStatus()); } });
+}
+const planStatus = () => ({ status: chatgpt.status(), provider: publicProviders().chatgpt });
+// The self-check's stand-ins for OpenAI and for the browser.
+const fake = { keys: null, nonce: '', n: 0, refused: '' };
+async function fakeBrowser(url) { const q = new URL(url).searchParams, to = new URL(q.get('redirect_uri')); fake.nonce = q.get('nonce'); await fetch(to.href + '?code=c&client_id=oaiapp_smoke&state=' + encodeURIComponent(q.get('state'))); }
+async function fakeOpenAI(url, o) {
+  const json = (x, status = 200) => new Response(JSON.stringify(x), { status, headers: { 'content-type': 'application/json' } });
+  const k = fake.keys = fake.keys || crypto.generateKeyPairSync('rsa', { modulusLength: 2048 }), b64 = x => Buffer.from(JSON.stringify(x)).toString('base64url'), t = Math.floor(Date.now() / 1000);
+  if (url.endsWith('/jwks.json')) return json({ keys: [{ ...k.publicKey.export({ format: 'jwk' }), kid: 'k' }] });
+  if (url.endsWith('/oauth/revoke')) return new Response('');
+  if (url.endsWith('/oauth/token')) { const c = b64({ alg: 'RS256', kid: 'k' }) + '.' + b64({ iss: 'https://auth.openai.com', aud: 'oaiapp_smoke', sub: 's', email: 'me@example.test', nonce: fake.nonce, iat: t, exp: t + 600 }); fake.n++; return json({ access_token: 'acc-' + fake.n, refresh_token: 'ref-' + fake.n, expires_in: 3600, scope: 'openid chatgpt.tokens.use.direct', id_token: c + '.' + crypto.sign('RSA-SHA256', Buffer.from(c), k.privateKey).toString('base64url') }); }
+  if (url.endsWith('/v1/models')) return json({ models: [{ slug: 'gpt-x', visibility: 'list' }] });
+  if (o.redirect !== 'error') return json({ detail: 'redirects' }, 401);
+  const b = JSON.parse(o.body), ask = b.input[0].content, ev = (...l) => new Response(l.map(x => 'data: ' + JSON.stringify(x) + '\n\n').join(''), { headers: { 'content-type': 'text/event-stream' } }), d = delta => ({ type: 'response.output_text.delta', delta }), code = c => ({ error: { code: 'subscription_sharing_' + c, message: 'm' } });
+  if (ask === 'REFRESH' && !fake.refused) { fake.refused = o.headers.Authorization; return json({ detail: 'x' }, 401); }
+  if (o.headers.Authorization === fake.refused || !/^Bearer acc-\d+$/.test(o.headers.Authorization) || 'temperature' in b || b.store !== false) return json({ detail: 'x' }, 401);
+  if (ask === 'LIMIT') return json(code('usage_limit_exceeded'), 429);
+  if (ask === 'INELIGIBLE') return json(code('user_not_eligible'), 403);
+  if (ask === 'DOWN') return json(code('usage_unavailable'), 503);
+  if (ask === 'CUT') return ev(d('Half'));
+  if (ask === 'REFUSED') return ev(d('Half'), { type: 'response.incomplete', response: { incomplete_details: { reason: 'content_filter' } } });
+  if (ask === 'JSON FAILED') return json({ status: 'failed', error: { code: 'x', message: 'it failed' }, output: [{ content: [{ type: 'output_text', text: 'Half' }] }] });
+  if (ask === 'SLOW') return new Response(new ReadableStream({ start(c) { c.enqueue(Buffer.from('data: ' + JSON.stringify(d('Half')) + '\n\n')); o.signal.addEventListener('abort', () => c.error(new Error('aborted'))); } }), { headers: { 'content-type': 'text/event-stream' } });
+  if (ask === 'MID') return ev(d('Half'), { type: 'response.failed', response: code('usage_limit_exceeded') });
+  return ev(d('Plan '), d('says hi.'), { type: 'response.completed', response: {} });
 }
 
 // ---------- IPC ----------
@@ -742,13 +807,30 @@ function registerIPC() {
   });
   handle('config:setKey', (e, id, key) => {
     if (!Object.hasOwn(P.PROVIDERS, id)) throw new Error('Unknown provider');
+    if (P.PROVIDERS[id].plan) throw new Error('This one uses a sign-in, not a key.');
     key = String(key || '').trim();
     if (key) config.keys[id] = encKey(key); else delete config.keys[id];
     saveConfig();
     return publicProviders()[id];
   });
 
+  const planModels = async () => {
+    const models = await chatgpt.models(), was = config.providers.chatgpt || {};
+    config.providers.chatgpt = { ...was, models, model: was.model || models[0] || '' };
+    saveConfig();
+    return models;
+  };
+  handle('plan:status', () => planStatus());
+  handle('plan:signIn', async () => { await chatgpt.signIn(); if (chatgpt.status().plan) await planModels().catch(() => {}); return planStatus(); });
+  handle('plan:cancel', () => chatgpt.cancel());
+  handle('plan:signOut', async () => {
+    for (const x of running.values()) if (x.plan) { x.signedOut = true; x.abort(); }
+    const { revoked } = await chatgpt.signOut();
+    return { ...planStatus(), revoked };
+  });
+  handle('plan:noticed', () => { chatgpt.noticed(); return planStatus(); });
   handle('ai:models', async (e, id, baseUrl) => {
+    if (Object.hasOwn(P.PROVIDERS, id) && P.PROVIDERS[id].plan) return planModels();
     const cfg = providerCfg(id, baseUrl && urlOverridable(id) ? { baseUrl } : {});
     const r = P.modelsRequest(id, cfg);
     try {
@@ -775,6 +857,7 @@ function registerIPC() {
     writeJSON(path.join(PROJECTS(), proj.id + '.json'), aiApps.saving(proj)); // with any draft that arrived since the window read it
     return true;
   });
+  handle('projects:addRun', (e, id, run) => aiApps.addRun(String(id), run));
   handle('projects:delete', (e, id) => { if (!SAFE_ID.test(id)) throw new Error('Bad id'); fs.rmSync(path.join(PROJECTS(), id + '.json'), { force: true }); return true; });
 
   handle('file:import', async () => {
@@ -936,6 +1019,7 @@ function registerIPC() {
   handle('lab:examples', () => readExamples());
   handle('lab:addExample', (e, x) => {
     if (!x || !String(x.user || '').trim() || !String(x.output || '').trim()) return null;
+    if (Object.hasOwn(P.PROVIDERS, x.provider) && P.PROVIDERS[x.provider].plan) return null; // plan text never trains another model
     const list = readExamples();
     const ex = cleanExample(x);
     list.push(ex);
@@ -993,7 +1077,8 @@ function registerIPC() {
   handle('voice:refresh', async () => { await voice.refresh(); return voiceStatus(); });
   handle('voice:find', (e, lines) => voice.find(lines));
   handle('voice:cost', (e, lines) => voice.cost(lines));
-  handle('voice:make', (e, line) => voice.make(line));
+  /** A line the service refuses is an answer, so that the others still get made; everything else stops. */
+  handle('voice:make', async (e, line) => { try { return await voice.make(line); } catch (err) { if ([400, 404, 422].includes(err.status)) return { refused: err.message }; throw err; } });
   handle('voice:save', (e, id, wav) => voice.save(id, wav));
   handle('voice:clear', () => { voice.clear(); return voice.size(); });
   if (SMOKE) handle('smoke:spoken', (e, id) => (id ? fs.readFileSync(voice.file(id)) : spoken));
@@ -1004,10 +1089,11 @@ function registerIPC() {
   /** The secret goes to the app's own setup, the clipboard or a file the user chose, never to the window. */
   handle('apps:connect', async (e, kind) => {
     kind = String(kind);
-    if (kind !== 'claude-desktop') { aiApps.setup(kind, ''); copyText(aiApps.setup(kind, aiApps.connect(kind))); return { done: true, status: aiApps.status() }; }
+    aiApps.setup('codex', ''); // not running: said before anything is asked or made
+    if (kind !== 'claude-desktop') { aiApps.setup(kind, ''); aiApps.connect(kind, s => copyText(aiApps.setup(kind, s))); return { done: true, status: aiApps.status() }; }
     const r = SMOKE ? { filePath: dataPath('Scripty.mcpb') } : await dialog.showSaveDialog(win, { title: 'Save the Scripty extension for Claude', defaultPath: 'Scripty.mcpb', filters: [{ name: 'Claude extension', extensions: ['mcpb'] }] });
     if (r.canceled || !r.filePath) return { done: false, status: aiApps.status() }; // nothing made: an earlier setup still works
-    fs.writeFileSync(r.filePath, aiApps.extension(kind, aiApps.connect(kind)));
+    aiApps.connect(kind, s => fs.writeFileSync(r.filePath, aiApps.extension(kind, s)));
     return { done: true, status: aiApps.status() };
   });
   ipcMain.on('apps:answer', (e, n, r) => { const f = asks.get(n); if (f) { asks.delete(n); f(r && typeof r === 'object' ? r : {}); } });
@@ -1046,6 +1132,7 @@ else {
     initVoice();
     initRouting();
     initAiApps();
+    initChatGPT();
     Menu.setApplicationMenu(null);
     registerIPC();
     createWindow();

@@ -1,7 +1,7 @@
 # Scripty
 
 Electron desktop app (plain JavaScript, no framework or bundler) plus an Android companion. Main process: `main.js`; window: `src/app.js`,
-`src/sfx.js`, `src/routing-ui.js`, `src/voice-ui.js`, `src/aiapps-ui.js`; pure modules shared by both and by tests: `src/core/`; phone page: `src/remote/`. Features are listed in README.md.
+`src/sfx.js`, `src/routing-ui.js`, `src/voice-ui.js`, `src/aiapps-ui.js`, `src/chatgpt-ui.js`; pure modules shared by both and by tests: `src/core/`; phone page: `src/remote/`. Features are listed in README.md.
 
 ## Project contract
 
@@ -9,8 +9,8 @@ Electron desktop app (plain JavaScript, no framework or bundler) plus an Android
   Android app. Read the output; a skipped step is not a pass. GitHub runs the same command on every pull request (`.github/workflows/verify.yml`).
 - **Done** means: acceptance criteria met; a test that failed first; verify green on the current tree; `scripty-reviewer` run on the diff and its
   critical / important findings fixed test-first; README updated when behaviour changed. Say what was not checked.
-- **What the user runs is `dist/*.exe`, not the source.** After a change, rebuild (`npm run dist`, app closed) and compare the packaged
-  `resources/app.asar` with the tree before saying it is in the app.
+- **What the user runs is `dist/*.exe`, not the source.** It is rebuilt by itself only when the app's and the mobile version
+  differ (`build/autobuild.sh`); otherwise say it is not in the app yet. After a rebuild, compare the packaged `resources/app.asar` with the tree.
 - **Audio** is judged at the output: decode the stored file the way the player does and measure that.
 - **In a new clone:** run `git config core.hooksPath .githooks` once, so no commit can contain a key.
 - **Lessons:** `docs/engineering-lessons/` (Claude drafts as `proposed`; only the owner adopts).
@@ -25,9 +25,11 @@ Electron desktop app (plain JavaScript, no framework or bundler) plus an Android
   line the user had made by their AI voice service (`src/core/voice.js`): `https://api.elevenlabs.io` only, stored only as such a WAV in `voices/`.
 - Spend money by itself: an AI voice line is made only while AI voices are on and after the user pressed a button that showed the cost, and only once.
 - Let the window name a path or an address: files by dialog token or library id, clips by id from our own search.
+- Let a sign-in token of the ChatGPT plan (`src/core/chatgpt.js`) reach anything but `auth.openai.com` and `api.openai.com`, the window, a log, an error or a
+  file in clear; fall back from the plan to an API key or the other way round; or learn from text written on a plan.
 - Give an AI app (`src/core/aiapps.js`) more than its five tools: read a script, read the brief, add a draft or a new script. It never changes a text, the view
   or the focus, never reaches settings, keys, files or sounds, never costs anything, and is off until the user switches it on. Its secret is kept as a hash
-  only; being in clear in that app's own setup is the one stated exception.
+  (Claude desktop's, which is never sent, encrypted); being in clear in that app's own setup is the one stated exception.
 - Put text from the AI, the network or a project file into HTML without `esc()`.
 - Lose user work: no delete without the user asking; a snapshot before every AI change; originals are kept.
 - Contact a paid API, publish, push or delete user data in tests.

@@ -27,11 +27,14 @@ the same tree: ask for that run, or do it yourself in a copy. Without it, report
 - **Routing** (`src/core/routing.js`, `routelink.js`, `handshake.js`, `src/route/`): private addresses only; a key only as a hash on the sender, encrypted on
   the receiver, never in the window; an OBS link hears and reports, a Scripty link also presses Next / Replay / Stop if allowed; received sounds: `Wav.check`,
   memory only, never sent on; trying a sound never leaves this PC; the reading never waits for a destination; a lost sender means silence.
-- **AI voices** (`src/core/voice.js`, `src/voice-ui.js`): off by default; off means no request and no change to a reading; made only from a button that showed the
-  cost, each line once; key encrypted, only to `api.elevenlabs.io`, redirects refused, in no error; a setting the model does not take is not sent and the user is
+- **AI voices** (`src/core/voice.js`, `src/voice-ui.js`): off by default; off means nothing is made and no reading changes; made only from a button that showed the
+  cost (main refuses any other line), each line once; key encrypted, only to `api.elevenlabs.io`, redirects refused, in no error; a setting the model does not take is not sent and the user is
   told; a missing or damaged line is read as before; a reading never waits for the service.
+- **ChatGPT plan** (`src/core/chatgpt.js`, kind `responses` in `providers.js`): constant addresses, no redirects; state before anything else, PKCE, RS256 ID token
+  with issuer, audience, nonce and time; tokens encrypted or not kept, never in the window, a log or an error; one refresh at a time; success only on
+  `response.completed`; no fallback in either direction; never a Model Lab example or teacher.
 - **AI apps** (`src/core/aiapps.js`, `src/bridge/`, `src/aiapps-ui.js`): off by default; 127.0.0.1, exact Host, no Origin, POST /mcp, one 256-bit secret per app kept
-  as a hash; arguments exactly as the schema; a draft only ever reaches AI Runs of the script it names (open: the window; closed: its file, never lost to a save);
+  as a hash (the Claude extension's is encrypted and never sent: each side proves it); arguments exactly as the schema; a draft only ever reaches AI Runs of the script it names (open: the window; closed: its file, never lost to a save);
   its own limit of ten; never a Model Lab example; never an error that says something about this PC.
 - **Sound library**: every write passes `Wav.check`; file names pass `isSfxFile`, ids `SAFE_ID`; originals are kept; `library.json` is untrusted.
 - **IPC**: the window passes tokens and ids, never paths or addresses; arguments are validated in main.

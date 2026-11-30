@@ -155,6 +155,8 @@ test('app update: records phone app version, pushes the update only to the chose
     assert.match(s1.events(), /event: app-update\ndata: \{"versionCode":10200,"versionName":"1.2.0","sha256":"[0-9a-f]{64}"/);
     assert.doesNotMatch(s2.events(), /app-update/, 'other devices are not told to update');
     assert.equal(remote.pushUpdate('nope'), 0);
+    await req(port, '/api/state', { headers: { authorization: 'Bearer ' + phone, 'user-agent': 'x ScriptyRemoteApp/10200' } }); assert.equal(remote.pushUpdate(pixel.id), 0, 'a phone that already has this version is not updated');
+    await req(port, '/api/state', { headers: { authorization: 'Bearer ' + phone, 'user-agent': 'x ScriptyRemoteApp/10100' } }); assert.equal(remote.pushUpdate(pixel.id), 1, 'control: one with another version is');
     const info = await req(port, '/api/app-update', { headers: { authorization: 'Bearer ' + phone } });
     assert.equal(info.status, 200);
     assert.equal(info.body.sha256, sha);
