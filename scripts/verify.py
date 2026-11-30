@@ -66,7 +66,8 @@ def run(full: bool = False) -> list[dict]:
         t = time.time()
         p = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace",
                            env=os.environ | env)
-        tail = [l for l in (p.stdout + "\n" + p.stderr).strip().splitlines() if l.strip()][-6:]
+        lines = [l for l in (p.stdout + "\n" + p.stderr).strip().splitlines() if l.strip()]
+        tail = [l for l in lines[:-6] if l.startswith("SMOKE ")] + lines[-6:]  # the self-check says what is wrong in that line
         ok = p.returncode == 0
         if ok and (why := nothing_ran(p.stdout + "\n" + p.stderr)):  # exit 0 but nothing tested: never a pass
             results.append({"step": name, "status": "SKIPPED", "seconds": round(time.time() - t, 1), "detail": why})

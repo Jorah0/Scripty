@@ -46,3 +46,5 @@ Approved by: <name, when adopted>
 | [0003](0003-a-mutation-run-needs-a-green-baseline.md) | A test that fails anyway proves nothing | rule (scripty-reviewer) | adopted |
 | [0004](0004-never-send-the-secret-to-prove-it.md) | A proof before the secret does not protect the secret | test (test/routelink.test.js) | adopted |
 | [0005](0005-a-refusal-needs-an-accepted-control.md) | A test that something is refused needs a twin that is accepted | test (test/routelink.test.js, test/routing.test.js) | adopted |
+| [0006](0006-write-only-what-you-own.md) | Work that ends late writes only its own part | test (app self-check, test/aiapps.test.js) | proposed |
+| [0007](0007-cancel-covers-every-step.md) | Cancel covers every step, not only the wait | test (test/chatgpt.test.js, app self-check) | proposed |
