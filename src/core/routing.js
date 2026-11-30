@@ -103,6 +103,7 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
   function cut(id) { drop(id); for (const res of loads.get(id) || []) res.destroy(); }
 
   async function handle(req, res) {
+    if (!res.socket) return req.socket.destroy(); // queued behind an answer nobody has read: its limits and clean-up could not be relied on
     const from = addressOf(req);
     if (!isPrivate(from)) return send(res, 403, { error: 'Only from this network' });
     const h = String(req.headers.host || '');
@@ -144,11 +145,13 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
         W.check(head, s.size);
       } catch { if (fd >= 0) fs.closeSync(fd); return send(res, 404, { error: 'Not found' }); }
       loads.set(r.id, mine.add(res));
-      const idle = setInterval(() => { if (res.socket && res.socket.bytesWritten === seen) res.destroy(); else seen = res.socket ? res.socket.bytesWritten : -1; }, idleMs);
+      const file = fs.createReadStream('', { fd, start: 0, end: s.size - 1 }), sock = req.socket;
       let seen = -1;
-      res.on('close', () => { clearInterval(idle); mine.delete(res); });
+      const idle = setInterval(() => { if (sock.bytesWritten === seen) sock.destroy(); seen = sock.bytesWritten; }, idleMs);
+      const over = () => { clearInterval(idle); mine.delete(res); file.destroy(); sock.off('close', over); };
+      res.on('close', over); sock.on('close', over);
       res.writeHead(200, { 'Content-Type': 'audio/wav', 'Content-Length': s.size, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
-      return pipeline(fs.createReadStream('', { fd, start: 0, end: s.size - 1 }), res, () => {});
+      return pipeline(file, res, () => {});
     }
     if (req.method === 'POST' && p === '/api/route/status') {
       if (!String(req.headers['content-type'] || '').startsWith('application/json')) return send(res, 415, { error: 'JSON only' });

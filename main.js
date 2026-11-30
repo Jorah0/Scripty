@@ -406,6 +406,8 @@ async function smokeRouting(errors) {
     if ((await on('window.__got')).some(g => g[0] === 'playAs')) errors.push('routing: trying a sound reached the page');
     await js('Sound.play({ id: "not-there-1", path: "C:/nowhere/x.wav", volume: 1 }, 1, true)');
     if (!(await until(() => js('setView("routing").then(() => renderRouting()).then(() => document.querySelector("[data-route=\\"' + row.id + '\\"]").textContent.length > 0)'), 2000))) errors.push('routing: the row is not on the page');
+    const live = await js('setView("routing").then(() => /live/i.test(document.getElementById("routing-body").textContent) || !!document.querySelector("#routing-body option[value=live]"))');
+    if (live) errors.push('routing: a method that does not work yet is offered');
     // volume, off, and a replaced link
     await js('routeRowSet(' + JSON.stringify(row.id) + ', { volume: 0.5 })'); await js('Sound.setVolume(0.8); playCueLabel("door knock")');
     if (!(await until(async () => (await on('window.__got')).some(g => g[0] === 'playAs' && Math.abs(g[3] - 0.4) < 0.001), 2000))) errors.push('routing: the row volume was not used: ' + JSON.stringify(await on('window.__got')));

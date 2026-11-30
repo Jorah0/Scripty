@@ -64,18 +64,18 @@ async function renderRouting() {
   const r = routeSettings(), hk = state.settings.hotkeys || {};
   const pick = (d, first) => '<select class="input" data-route-set="device" style="width:230px" aria-label="Output device">' + deviceOptions(d.device, d.label, first) + '</select>';
   const linkWord = l => (!l.linked ? 'Copy the link, then add it in OBS' : !l.on ? 'Off' : !l.online ? 'Offline' : l.method === 'live' ? 'Live' : 'Ready, ' + l.ready + ' of ' + l.total + (l.total === 1 ? ' sound' : ' sounds')) +
-    (l.online && l.missed.length ? ' · missed: ' + l.missed.map(soundName).join(', ') : '') + (l.on && l.method === 'there' && routeLinks.tooBig.length ? ' · too large to send ahead: ' + routeLinks.tooBig.map(soundName).join(', ') + '. Use Live.' : '');
+    (l.online && l.missed.length ? ' · missed: ' + l.missed.map(soundName).join(', ') : '') + (l.on && l.method === 'there' && routeLinks.tooBig.length ? ' · too large to send ahead: ' + routeLinks.tooBig.map(soundName).join(', ') : '');
   const word = (d, v) => (!d.on ? 'Off' : !d.device ? 'Choose a device' : v === 'ok' ? 'Windows device · playing here' : v === 'missing' ? 'Not connected' : v ? 'Could not open it' : '');
   $('#routing-body').innerHTML = '<div class="card"><h3>' + ic('wave') + 'Where cue sounds play</h3>' +
     routeRow('local', 'This PC', r.local.on, r.local.volume, pick(r.local, 'Windows default'), !r.local.on ? 'Off: the reading keeps its timing, silently' : routeResult.local ? 'Device not available, using the Windows default' : '', false) +
     r.devices.map(d => routeRow(d.id, d.name, d.on, d.volume, pick(d, 'Choose…'), word(d, routeResult.devices[d.id]), true)).join('') +
     routeLinks.rows.map(l => routeRow(l.id, l.name, l.on, l.volume,
-      '<select class="input" data-route-set="method" style="width:130px" aria-label="Method">' + opts(['there', 'live'], l.method, ['Play there', 'Live']) + '</select>' +
+      '<select class="input" data-route-set="method" style="width:130px" aria-label="Method">' + opts(['there'], l.method, ['Play there']) + '</select>' +
       '<button class="btn sm" data-action="route-copy" data-id="' + esc(l.id) + '" title="Makes a new link. The old one stops working.">' + ic('copy') + (l.linked ? 'New link' : 'Copy link') + '</button>', linkWord(l), true)).join('') +
     (routeLinks.error ? '<div class="advice"><div class="warn">' + esc(routeLinks.error) + '</div></div>' : '') +
     '<div class="row gap wrap"><button class="btn sm" data-action="route-add" data-where="here">' + ic('plus') + 'OBS on this PC</button><button class="btn sm" data-action="route-add" data-where="lan">' + ic('plus') + 'OBS on another PC</button>' +
     '<button class="btn sm" data-action="route-add-device"' + (r.devices.length >= ROUTE_MAX ? ' disabled' : '') + '>' + ic('plus') + 'Windows device</button></div>' +
-    '<div class="hint"><b>Into OBS with a link:</b> copy the link, add a Browser Source with it in OBS, and tick “Control audio via OBS”. <b>Play there</b> sends your sounds ahead and plays the original quality on time. <b>Live</b> streams the mix as it plays. Copy the link again if this PC’s address changes.</div>' +
+    '<div class="hint"><b>Into OBS with a link:</b> copy the link, add a Browser Source with it in OBS, and tick “Control audio via OBS”. <b>Play there</b> sends your sounds ahead and plays the original quality on time. Copy the link again if this PC’s address changes.</div>' +
     '<div class="hint">Keep the link private: whoever has it can hear these sounds on your network. It cannot read scripts, change anything or use AI.</div>' +
     '<div class="hint">Cue sounds from the reader, the table read, the cue deck and Perform go to every row that is on. Trying a sound (the library, the clip finder, the cue list, the next-source key) stays on this PC.</div>' +
     '<div class="hint"><b>Into OBS with a Windows device:</b> choose a device nothing else plays on, then add an Audio Output Capture of it in OBS. If OBS also captures the device This PC plays on, you hear each sound twice.</div></div>' +

@@ -201,6 +201,17 @@ test('downloads: two at a time for a link, and they end with it', async () => {
   } finally { open.forEach(r => r.destroy()); await s.routing.stop(); }
 });
 
+test('requests queued behind an unread answer are refused', async () => {
+  const s = setup({ idleMs: 60000 }), a = await obsRow(s), open = []; s.sounds['sound-big'] = { buf: wav(60), ver: '1' }; s.routing.offer(['sound-big']);
+  const get = 'GET /api/route/sound/sound-big HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ' + a.key + '\r\n\r\n';
+  const raw = text => new Promise(resolve => { const k = require('net').connect(a.port, '127.0.0.1', () => { k.pause(); k.write(text); open.push(k); setTimeout(() => resolve(k), 80); }); k.on('error', () => {}); });
+  const hold = () => new Promise(resolve => { const r = http.get({ host: '127.0.0.1', port: a.port, path: '/api/route/sound/sound-big', agent: false, headers: { authorization: 'Bearer ' + a.key } }, res => { res.pause(); res.on('error', () => {}); open.push(r); resolve(res.statusCode); }); r.on('error', () => resolve(0)); });
+  try {
+    const k = await raw(get); assert.equal(await hold(), 200, 'control: one real download takes one slot'); open.pop().destroy(); await sleep(60);
+    k.write(get); await sleep(80); assert.equal(await hold(), 200, 'a queued request takes none'); assert.equal(await hold(), 200, 'and its connection was closed, with the download it was queued behind');
+  } finally { open.forEach(k => k.destroy()); await s.routing.stop(); }
+});
+
 test('settings from an older or edited file load safely', async () => {
   for (const bad of [null, 5, {}, { rows: 'x' }, { rows: [null, 5, { id: 1 }, { id: 'row-1', kind: 'phone' }, { id: 'row-2', kind: 'obs', volume: 'x', method: 'shell', where: 'internet', name: 5, on: 'yes', hash: 7 }] }]) {
     const routing = createRouting({ staticDir: '.', load: () => bad, save: () => {}, soundInfo: () => null, soundFile: () => null, port: 0 });
