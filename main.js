@@ -460,6 +460,11 @@ async function smokeLink(errors) {
     // a received sound is never sent on
     await js('window.__out = 0; { const was = Sound.onRouted(null); Sound.onRouted(m => { if (m.type === "play") window.__out++; was && was(m); }); } true'); other.send(cleanEvent({ type: 'play', n: 3, id: 'rain', v: { pitch: 1, gain: 1, offset: 0 }, volume: 1, max: 0 }));
     await until(() => js('window.__rx.some(x => x[1] === "rain")'), 2000); if (await js('window.__out')) errors.push('link: a received sound was sent on');
+    // Stop from a linked PC is a real Stop, also for a recorded timing
+    await js('window.__late = 0; deck.timers.push(setTimeout(() => { window.__late++; }, 400)); handleRemote({ type: "stop-sounds" }); true'); await wait(600); if (await js('window.__late')) errors.push('link: Stop from elsewhere let a recorded timing go on');
+    // a link that is missing at the moment does not hand its keys back to this script
+    await js('rxKeysTo(rxState.links[0].id); window.__s = rxState; gotRx({ links: [] }); true'); if (!(await js('state.settings.keysTo'))) errors.push('link: a missing link silently changed what the keys do'); await js('document.getElementById("toasts").innerHTML = ""; editor().value = "[SFX: rain]"; refreshAnalysis(); deckRestart(); gotRx(window.__s); state.settings.keysTo = "row-gone"; runHotkey("next"); true');
+    if (!(await until(() => js('/no longer exists/.test(document.getElementById("toasts").textContent) && deck.i === 0'), 3000))) errors.push('link: a key for a missing link played here, or said nothing'); await js('rxKeysTo("")');
     // the sound keys drive the other PC, and only when asked to
     await js('runHotkey("stop")'); await wait(150); if (pressed.length) errors.push('link: a key reached the other PC without being told to');
     await js('rxKeysTo(rxState.links[0].id); for (const k of ["next", "replay", "stop", "source"]) runHotkey(k); true'); if (!(await until(() => pressed.length === 3, 3000)) || pressed.sort().join() !== 'next-sound,replay-sound,stop-sounds') errors.push('link: the keys sent ' + pressed.join());
@@ -582,7 +587,7 @@ function initRouting() {
   routeLink = createRouteLink({
     load: () => config.remote.routeLinks, save: l => { config.remote.routeLinks = l; saveConfig(); },
     encrypt: k => (safeStorage.isEncryptionAvailable() ? encKey(k) : null), decrypt: decKey,
-    onEvent: (id, m) => tell('rx:event', id, m), onStatus: () => tell('rx:status', routeLink.status()),
+    onEvent: (id, m) => tell('rx:event', id, m), onStatus: () => tell('rx:status', routeLink.status()), onSearch: n => routing.ignore(n),
     ...(SMOKE ? { findPort: SMOKE_FIND, targets: () => ['127.0.0.1'], findMs: 400 } : {}),
   });
 }

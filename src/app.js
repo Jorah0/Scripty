@@ -2429,7 +2429,7 @@ function handleRemote(c) {
     case 'stop-generate': if (state.genRun) cancelRun(state.genRun); else for (const r of state.project.runs) if (state.liveRuns.has(r.id)) cancelRun(r); break;
     case 'play-sound': { const s = state.sfxLib.find(x => x.id === c.id) || K.BUILTIN_SOUNDS.find(x => x.id === c.id); if (s) Sound.play(s); break; }
     case 'play-cue': if (c.label) playCueLabel(c.label); break;
-    case 'stop-sounds': Sound.stopAll(true); break;
+    case 'stop-sounds': deckStop(); break;
     case 'read': studio(); stopRead(); setEditorMode('perform'); tableRead(Math.max(0, Number(c.from) || 0)); break;
     case 'read-stop': stopRead(); break;
     case 'prompter-open': openPrompter(); break;

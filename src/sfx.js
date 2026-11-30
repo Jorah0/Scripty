@@ -8,7 +8,9 @@
   // Routing. A routed (performed) sound also reaches `feed`, which exists only while something needs it; trying a sound never does.
   let local = { on: true, volume: 1, device: '' }, sink = '', wantMixer = false, onRouted = null, routeN = 0, routing = Promise.resolve();
   let localIn = null, feed = null, feedLimit = null, feedOut = null, live = null;
-  let rx = null, rx48 = false; const rxAudio = new Set(); // sounds received from another Scripty: apart from everything of our own
+  let rx48 = false; const rx = new Map(); // by link: { node, audio }.
+  const rxOf = g => { if (!rx.has(g)) rx.set(g, { node: gain(1, limiter), audio: new Set() }); return rx.get(g); };
+  // // sounds received from another Scripty: apart from everything of our own
   const lv = e => { const n = Number(e.volume); return e.volume == null || !Number.isFinite(n) ? 1 : Math.max(0, Math.min(4, n)) || 1; }; // library.json can hold anything
   const outs = new Map(); // extra Windows devices: id -> { device, trim, dest, el }
   const R = (a, b) => a + Math.random() * (b - a);
@@ -231,7 +233,7 @@
     if (wantMixer && ctx && ctx.sampleRate !== 48000) { // the mixer runs at the rate sounds are stored at
       closeFeed(); Sound.stopAll();
       const old = ctx;
-      ctx = master = limiter = localIn = rx = null; sink = '';
+      ctx = master = limiter = localIn = null; rx.clear(); sink = '';
       for (const k of Object.keys(noiseBufs)) delete noiseBufs[k];
       setTimeout(() => old.close(), 100);
     }
@@ -314,28 +316,26 @@
       if (ctx && master) { const old = master; fadeMaster(old, ctx.currentTime); setTimeout(() => old.disconnect(), 60); newMaster(); } // fade, then orphan every scheduled node (and every variation bus) at once
     },
     /** Play a received sound exactly as told: { id } built-in, { recipe } or { blob, level }. Resolves when it ends. */
-    playAs(target, maxSeconds, v, vol) {
+    playAs(target, maxSeconds, v, vol, group) {
       if (target.blob) {
         const level = vol * target.level * v.gain;
         if (!level) return Promise.resolve();
         rx48 = true; ac(); // a page that only receives runs at the rate sounds are stored at
-        rx = rx || gain(1, limiter);
-        const bus = gain(level, rx);
+        const mine = rxOf(group), bus = gain(level, mine.node);
         return new Promise(resolve => {
           const url = URL.createObjectURL(target.blob), a = new Audio(url);
           let timer = null;
-          const done = () => { clearTimeout(timer); rxAudio.delete(a); URL.revokeObjectURL(url); setTimeout(() => bus.disconnect(), 200); resolve(); };
+          const done = () => { clearTimeout(timer); mine.audio.delete(a); URL.revokeObjectURL(url); setTimeout(() => bus.disconnect(), 200); resolve(); };
           a.preservesPitch = false; a.playbackRate = v.pitch;
           ctx.createMediaElementSource(a).connect(bus); // through the limiter: overlapping sounds must not clip
-          rxAudio.add(a);
+          mine.audio.add(a);
           a.onended = done; a.onerror = done; a.onpause = done;
           if (maxSeconds) { bus.gain.setTargetAtTime(0, ctx.currentTime + maxSeconds, 0.005); timer = setTimeout(() => a.pause(), maxSeconds * 1000 + 40); } // faded by the engine: a hidden page's timers are too slow for it
           a.play().catch(done);
         });
       }
       ac();
-      rx = rx || gain(1, limiter);
-      const bus = out = gain(v.gain * vol, rx);
+      const bus = out = gain(v.gain * vol, rxOf(group).node);
       pf = v.pitch;
       let dur;
       try { const t = ctx.currentTime + 0.02 + v.offset; dur = target.recipe ? playRecipe(target.recipe, t) : RECIPES[target.id](t); }
@@ -343,11 +343,12 @@
       if (maxSeconds) { bus.gain.setTargetAtTime(0, ctx.currentTime + maxSeconds, 0.005); }
       return sleep(Math.min(dur, maxSeconds || dur) * 1000);
     },
-    stopReceived() {
-      const playing = [...rxAudio];
-      rxAudio.clear();
+    /** group: only what came from that PC. */
+    stopReceived(group) {
+      const gone = [...rx].filter(([g]) => group === undefined || g === group), playing = gone.flatMap(([, x]) => [...x.audio]);
+      for (const [g] of gone) rx.delete(g);
       setTimeout(() => { for (const a of playing) a.pause(); }, 40);
-      if (rx) { const old = rx; rx = null; fadeMaster(old, ctx.currentTime); setTimeout(() => old.disconnect(), 60); }
+      for (const [, x] of gone) { fadeMaster(x.node, ctx.currentTime); setTimeout(() => x.node.disconnect(), 60); }
     },
     onRouted(fn) { const was = onRouted; onRouted = fn; return was; },
     mixing: () => !!feed,

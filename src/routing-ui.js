@@ -46,7 +46,7 @@ function rxPlayer(id) {
     now: () => performance.now(), reportMs: 250,
     fetchSound: async s => new Blob([await api.rxSound(id, s.id, s.ver)], { type: 'audio/wav' }),
     report: r => api.rxReport(id, r).catch(() => false),
-    sound: { has: Sound.has, stopReceived: () => Sound.stopReceived(), playAs: (t, max, v, vol) => Sound.playAs(t, max, v, vol * ((rxState.links.find(l => l.id === id) || { volume: 1 }).volume)) },
+    sound: { has: Sound.has, stopReceived: () => Sound.stopReceived(id), playAs: (t, max, v, vol) => Sound.playAs(t, max, v, vol * ((rxState.links.find(l => l.id === id) || { volume: 1 }).volume), id) },
   }));
   return rxPlayers.get(id);
 }
@@ -61,11 +61,11 @@ async function rxEvent(id, m) {
 function gotRx(s) {
   rxState = s;
   for (const [id, p] of rxPlayers) if (!s.links.some(l => l.id === id)) { p.lost(); rxPlayers.delete(id); }
-  if (state.settings.keysTo && !s.links.some(l => l.id === state.settings.keysTo)) { state.settings.keysTo = ''; saveSettings(); }
   gotLinks(routeLinks);
 }
+const lostKeys = () => (state.settings.keysTo && !rxState.links.some(l => l.id === state.settings.keysTo) ? [state.settings.keysTo] : []);
 const rxVolume = async (id, v) => gotRx(await api.rxVolume(id, v));
-const rxDisconnect = async id => gotRx(await api.rxDisconnect(id));
+const rxDisconnect = async id => { if (state.settings.keysTo === id) rxKeysTo(''); gotRx(await api.rxDisconnect(id)); }; // the only thing that gives the keys back by itself
 function rxKeysTo(id) { state.settings.keysTo = rxState.links.some(l => l.id === id) ? id : ''; saveSettings(); }
 const rxWord = l => (l.refused ? 'The other PC refuses this link: it was probably removed there' : l.online ? 'Connected' : 'Offline: looking for it') + (l.kept ? '' : ' · until Scripty closes');
 const showCode = c => c.slice(0, 5) + '-' + c.slice(5);
@@ -76,7 +76,7 @@ const rxHTML = () => '<div class="card"><h3>' + ic('share') + 'Another Scripty</
   '<div class="row gap wrap"><button class="btn sm" data-action="rx-find">' + ic('search') + 'Find a Scripty on this network</button><button class="btn sm ghost" data-action="rx-paste" title="When searching is blocked: copy the address on the other PC first">Paste address</button><span class="hint">' + esc(rxNote) + '</span></div>' +
   rxFound.map(f => '<div class="list-row"><div class="meta"><b>' + esc(f.name) + '</b><span>Type the code it shows</span></div><input class="input" data-rx-code="' + esc(f.id) + '" maxlength="14" placeholder="ABCDE-12345" autocomplete="off" style="width:140px" aria-label="Code shown on ' + esc(f.name) + '"><button class="btn sm primary" data-action="rx-pair" data-id="' + esc(f.id) + '">Connect</button></div>').join('') +
   rxState.links.map(l => '<div class="list-row" data-rx="' + esc(l.id) + '"><div class="meta"><b>Playing sounds from ' + esc(l.name) + '</b><span>' + esc(rxWord(l)) + '</span></div><input type="range" min="0" max="1" step="0.05" value="' + Number(l.volume) + '" data-rx-volume="' + esc(l.id) + '" style="width:110px" aria-label="Volume of ' + esc(l.name) + '"><button class="btn sm danger" data-action="rx-disconnect" data-id="' + esc(l.id) + '">Disconnect</button></div>').join('') +
-  (rxState.links.length ? '<div class="row gap"><label class="hint" for="rx-keys">My Next, Replay and Stop keys control</label><select class="input" id="rx-keys" style="width:200px">' + opts(['', ...rxState.links.map(l => l.id)], state.settings.keysTo || '', ['This Scripty', ...rxState.links.map(l => l.name)]) + '</select></div>' : '') +
+  (rxState.links.length || state.settings.keysTo ? '<div class="row gap"><label class="hint" for="rx-keys">My Next, Replay and Stop keys control</label><select class="input" id="rx-keys" style="width:200px">' + opts(['', ...rxState.links.map(l => l.id), ...lostKeys()], state.settings.keysTo || '', ['This Scripty', ...rxState.links.map(l => l.name), ...lostKeys().map(() => 'A link that is not available now')]) + '</select></div>' : '') +
   '<div class="hint">A link lets the other PC hear these sounds and, if you allow it, press Next, Replay and Stop. It can never read scripts, settings or keys, or use AI. The connection is encrypted, and only a PC that was given the code can make it.</div></div>';
 function startRouting() {
   api.onRxEvent((id, m) => { rxEvent(id, m).catch(() => {}); });
@@ -250,6 +250,8 @@ async function routeCheck() {
       p = Sound.playAs({ id: 'x', blob, level: 0.5 }, 0, v, 0.5); await sleep(800); const one = await measure(t.local); ok(Math.abs(one.level - 20 * Math.log10(0.25)) < 0.5 && one.rest < -45, 'a received file at its own level, clean: ' + JSON.stringify(one)); await p;
       p = Promise.all(Array.from({ length: 6 }, () => Sound.playAs({ id: 'x', blob, level: 1 }, 0, v, 1))); await sleep(800); const six = await measure(t.local); ok(six.peak <= 1 && six.peak > 0.85, 'six at once stay within full scale, at the output: ' + six.peak); Sound.stopReceived(); await sleep(450); ok((await measure(t.local)).level < -60, 'and stop'); await p;
       const t1 = performance.now(); await Sound.playAs({ id: 'x', blob, level: 1 }, 0.3, v, 0.5); ok(performance.now() - t1 < 700, 'the time limit holds: ' + Math.round(performance.now() - t1)); }
+    { const blob = new Blob([tone(2, 0.5)], { type: 'audio/wav' }), v = { pitch: 1, gain: 1, offset: 0 }; p = Promise.all([Sound.playAs({ id: 'x', blob, level: 1 }, 0, v, 0.5, 'A'), Sound.playAs({ id: 'x', blob, level: 1 }, 0, v, 0.5, 'B')]); await sleep(600); const both = await measure(t.local); Sound.stopReceived('A'); await sleep(450); const one = await measure(t.local);
+      ok(both.level - one.level > 4 && one.level > -14, 'one PC’s Stop leaves another PC’s sound alone: ' + both.level + ' ' + one.level); Sound.stopReceived(); await sleep(450); ok((await measure(t.local)).level < -60, 'and Stop here ends them all'); await p; }
     for (const volume of ['loud', -3, NaN, {}]) { out.length = 0; let err = ''; await Promise.resolve().then(() => Sound.play({ ...clip(0.1, 0.2), volume }, 1, true)).catch(e => { err = e.message; }); ok(!err && out.length === 1 && out[0].level >= 0 && out[0].level <= 4, 'a damaged library volume does not break a reading: ' + err + JSON.stringify(out)); }
     await Sound.route({}); ok(!Sound.mixing() && !Object.keys(Sound.tap().outs).length, 'and off again'); graph = 0;
     // what counts as a performance

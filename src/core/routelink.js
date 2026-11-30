@@ -37,7 +37,7 @@ function broadcasts() {
 /** A link's own connection: encrypted, and only to a machine that has its key. */
 const secure = l => ({ ...H.TLS, agent: false, pskCallback: () => ({ psk: H.psk(l.key), identity: l.id }), checkServerIdentity: () => undefined });
 /** One request to a machine of this network, inside the link's connection when there is one. Never follows a redirect, never reads more than it was told to expect. */
-function ask({ address, port }, { method = 'GET', path, as, body, max = 65536, ms = 5000 }) {
+function ask({ address, port }, { method = 'GET', path, as, body, max = 65536, ms = 5000, idle, during }) {
   return new Promise((resolve, reject) => {
     if (!isPrivate(address) || !okPort(port)) return reject(new Error('Not an address of this network.'));
     const data = body ? JSON.stringify(body) : null;
@@ -48,8 +48,10 @@ function ask({ address, port }, { method = 'GET', path, as, body, max = 65536, m
       res.on('error', reject);
     });
     const t = setTimeout(() => q.destroy(new Error('The other PC did not answer.')), ms);
+    if (idle) q.setTimeout(idle, () => q.destroy(new Error('The other PC stopped sending.')));
     q.on('close', () => clearTimeout(t));
-    q.on('error', reject);
+    q.on('error', e => reject(/^The other PC /.test(e.message) ? e : new Error('The other PC could not be reached.'))); // the system's own words hold its address
+    if (during) { during.add(q); q.on('close', () => during.delete(q)); }
     q.end(data);
   });
 }
@@ -75,15 +77,18 @@ function cleanMessage(m) {
   return Number.isFinite(m.at) ? { ...e, at: m.at, ...(typeof m.ver === 'string' && m.ver.length <= 60 ? { ver: m.ver } : {}) } : null;
 }
 
-function createRouteLink({ load, save, encrypt, decrypt, onEvent = () => {}, onStatus = () => {}, pcName = os.hostname(), findPort = FIND_PORT, targets = broadcasts, findMs = 1500, retryMs = 2000, silenceMs = 4500 }) {
+function createRouteLink({ load, save, encrypt, decrypt, onEvent = () => {}, onStatus = () => {}, onSearch = () => {}, pcName = os.hostname(), findPort = FIND_PORT, targets = broadcasts, findMs = 1500, retryMs = 2000, silenceMs = 4500, idleMs = 10000 }) {
   const links = new Map(), found = new Map();
-  let stopped = false, loading = Promise.resolve();
+  let stopped = false;
+  const locked = []; // links that cannot be used now: kept as they are
   for (const l of Array.isArray(load()) ? load() : []) {
-    if (!l || typeof l !== 'object' || typeof l.id !== 'string' || !SOUND_ID.test(l.id) || !isPrivate(l.address) || !okPort(l.port) || !l.key || links.size >= MAX_LINKS) continue;
+    if (!l || typeof l !== 'object' || typeof l.id !== 'string' || !SOUND_ID.test(l.id) || !isPrivate(l.address) || !okPort(l.port) || !l.key) continue;
+    if (links.size >= MAX_LINKS) { locked.push(l); continue; }
     let key = ''; try { key = decrypt(l.key); } catch { /* made on another PC or account: cannot be used here */ }
-    if (key) links.set(l.id, { id: l.id, name: name(l.name) || 'Scripty', address: l.address, port: l.port, key, stored: l.key, volume: num(l.volume, 0, 1, 1) });
+    if (!key) locked.push(l);
+    else links.set(l.id, { id: l.id, name: name(l.name) || 'Scripty', address: l.address, port: l.port, key, stored: l.key, volume: num(l.volume, 0, 1, 1) });
   }
-  const store = () => save([...links.values()].filter(l => l.stored).map(l => ({ id: l.id, name: l.name, address: l.address, port: l.port, key: l.stored, volume: l.volume })));
+  const store = () => save([...links.values()].filter(l => l.stored).map(l => ({ id: l.id, name: l.name, address: l.address, port: l.port, key: l.stored, volume: l.volume })).concat(locked));
   const link = id => { const l = links.get(id); if (!l) throw new Error('That link no longer exists.'); return l; };
   const at = l => ({ address: l.address, port: l.port });
 
@@ -91,11 +96,12 @@ function createRouteLink({ load, save, encrypt, decrypt, onEvent = () => {}, onS
   function search(id) {
     return new Promise(resolve => {
       const s = dgram.createSocket('udp4'), n = H.nonce(), got = [];
+      onSearch(n);
       const end = () => { try { s.close(); } catch { /* closed */ } resolve(got); };
       s.on('error', end);
       s.on('message', (b, from) => {
         let m = null; try { m = b.length <= 500 ? JSON.parse(b.toString('utf8')) : null; } catch { return; }
-        if (!m || m.scripty !== 1 || m.find !== n || !(okPort(m.port) || okPort(m.link)) || !isPrivate(from.address) || got.length >= 20 || got.some(x => x.address === from.address && x.port === m.port)) return;
+        if (!m || m.scripty !== 1 || m.find !== n || !(okPort(m.port) || okPort(m.link)) || !isPrivate(from.address) || got.length >= 20 || got.filter(x => x.address === from.address).length >= 3 || got.some(x => x.address === from.address && x.port === m.port && x.link === m.link)) return;
         got.push({ address: from.address, port: m.port, link: m.link, name: name(m.name) || 'Scripty' });
       });
       s.bind(0, () => {
@@ -111,11 +117,11 @@ function createRouteLink({ load, save, encrypt, decrypt, onEvent = () => {}, onS
   /** One connection, until it ends. The handshake proves both sides and encrypts everything; where: an address to try. */
   function listen(l, where) {
     return new Promise(resolve => {
-      let q, was = false, heard = Date.now(), buf = '', lists = { t: 0, n: 0 };
+      let q, was = false, heard = Date.now(), buf = '', lists = { t: 0, n: 0 }, all = { t: 0, n: 0 };
       try { q = l.req = https.get({ ...secure(l), host: where.address, port: where.port, path: '/api/route/events' }); } catch { return resolve(false); }
       const watch = setInterval(() => { if (Date.now() - heard > silenceMs) q.destroy(); }, Math.min(500, silenceMs / 4));
       q.on('error', e => { if (!was && e.code === 'EPROTO') l.refused = true; });
-      q.on('close', () => { clearInterval(watch); if (l.req === q) l.req = null; if (was) { l.online = false; onEvent(l.id, { type: 'lost' }); } resolve(was); });
+      q.on('close', () => { clearInterval(watch); if (l.req === q) l.req = null; for (const r of l.loads || []) r.destroy(); if (was) { l.online = false; onEvent(l.id, { type: 'lost' }); } resolve(was); });
       q.on('response', res => {
         if (res.statusCode !== 200) return q.destroy();
         was = l.online = true; l.refused = false;
@@ -129,6 +135,8 @@ function createRouteLink({ load, save, encrypt, decrypt, onEvent = () => {}, onS
           if (buf.length > MAX_LINE || lines.some(x => x.length > MAX_LINE)) return q.destroy();
           for (const t of lines) if (t) {
             let m = null; try { m = cleanMessage(JSON.parse(t)); } catch { continue; }
+            const s = Date.now(); if (s - all.t >= 1000) all = { t: s, n: 0 };
+            if (++all.n > 200) return q.destroy(); // no reading plays 200 sounds a second
             if (!m) continue;
             if (m.type === 'config') { const now = Date.now(); if (now - lists.t >= 1000) lists = { t: now, n: 0 }; if (++lists.n > 20) return q.destroy(); l.sounds = m.sounds; }
             if (m.type !== 'replaced') onEvent(l.id, m);
@@ -154,7 +162,7 @@ function createRouteLink({ load, save, encrypt, decrypt, onEvent = () => {}, onS
     }
     l.running = false;
   }
-  const drop = l => { l.over = true; if (l.req) l.req.destroy(); };
+  const drop = l => { l.over = true; l.online = l.online && !!l.req; for (const r of l.loads || []) r.destroy(); if (l.req) l.req.destroy(); };
 
   return {
     /** Also after the window reloaded: it needs the list of sounds again. */
@@ -162,7 +170,7 @@ function createRouteLink({ load, save, encrypt, decrypt, onEvent = () => {}, onS
     stop() { stopped = true; for (const l of links.values()) drop(l); },
     async find() { found.clear(); return (await search()).map(remember); },
     /** Text the user copied on the other PC (main reads the clipboard itself). */
-    paste(text) { const a = parseLink(text); if (!a) throw new Error('There is no Scripty link on the clipboard. Copy it on the other PC first.'); return remember({ ...a, name: a.address }); },
+    paste(text) { const a = parseLink(text); if (!a) throw new Error('There is no Scripty link on the clipboard. Copy it on the other PC first.'); return remember({ ...a, name: 'The PC whose address you copied' }); },
     async pair(foundId, typed) {
       const where = found.get(foundId), code = H.cleanCode(typed);
       if (!where) throw new Error('Search again.');
@@ -184,12 +192,18 @@ function createRouteLink({ load, save, encrypt, decrypt, onEvent = () => {}, onS
     disconnect(id) { const l = link(id); drop(l); links.delete(id); store(); onStatus(); },
     setVolume(id, v) { link(id).volume = num(v, 0, 1, 1); store(); },
     /** A sound the other PC announced: exactly as long as it said, a WAV, in memory only. */
-    sound(id, soundId, ver) { const run = loading.then(() => this.fetchSound(id, soundId, ver)); loading = run.catch(() => {}); return run; }, // one at a time, whatever the other PC announces
+    sound(id, soundId, ver) {
+      const l = links.get(id); // one at a time for each link, so a slow PC holds up nobody else
+      if (!l) return Promise.reject(new Error('That link no longer exists.'));
+      if ((l.waiting = l.waiting || 0) >= 600) return Promise.reject(new Error('Too many sounds at once.'));
+      l.waiting++;
+      const run = (l.loading || Promise.resolve()).then(() => this.fetchSound(id, soundId, ver)); l.loading = run.catch(() => {}).then(() => { l.waiting--; }); return run;
+    }, // one at a time, whatever the other PC announces
     async fetchSound(id, soundId, ver) {
       const l = link(id), s = (l.sounds || []).find(x => x.id === soundId);
       if (!s || !l.online || (ver !== undefined && ver !== s.ver)) throw new Error('Not available.');
-      const r = await ask(at(l), { path: '/api/route/sound/' + s.id, as: l, max: s.size, ms: 120000 });
-      if (r.status !== 200 || r.body.length !== s.size) throw new Error('Not available.');
+      const r = await ask(at(l), { path: '/api/route/sound/' + s.id, as: l, max: s.size, ms: 120000, idle: idleMs, during: (l.loads = l.loads || new Set()) });
+      if (!l.online || links.get(id) !== l || r.status !== 200 || r.body.length !== s.size) throw new Error('Not available.');
       W.check(r.body);
       return r.body;
     },

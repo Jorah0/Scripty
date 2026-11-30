@@ -97,11 +97,11 @@ test('without OS encryption the key is for this session only', async () => {
 });
 
 test('pairing: only while open, one use, five tries, ten minutes', async () => {
-  const s = await sender(), port = () => s.r.status().port;
+  const s = await sender(), port = () => s.r.status().pairPort;
   try {
-    assert.equal(s.r.status().running, false); const { code } = await s.r.pairOpen(); assert.equal(s.r.status().host, '0.0.0.0', 'open to the network before the first link exists'); assert.equal(s.r.status().pairing.code, code);
+    assert.equal(s.r.status().running, false); const { code } = await s.r.pairOpen(); assert.ok(port(), 'a server of its own, only while linking'); assert.equal(s.r.status().host, ''); assert.equal(s.r.status().pairing.code, code);
     const tryCode = (text, name) => tryOnce(text, name).catch(e => (e.code === 'ECONNREFUSED' ? 404 : Promise.reject(e))), tryOnce = async (text, name) => { const c = H.nonce(), a = await raw(port(), '/api/route/pair/start', { c }); if (a.status !== 200) return a.status; const k = await H.keys(text, c, a.body.s); const b = await raw(port(), '/api/route/pair/finish', { id: a.body.id, proof: H.proof(k.mac, 'client'), name }); return b.status; };
-    for (let i = 0; i < 4; i++) assert.equal(await tryCode('0000000000'), 403); assert.equal(await tryCode(code, '<b>X</b>'), 200); assert.equal(s.r.status().rows[0].name, 'bXb'); assert.equal(s.r.status().pairing, null); assert.ok(await until(() => s.r.status().host === ''), 'the unencrypted server closes again'); assert.equal(await tryCode(code), 404, 'a code works once');
+    for (let i = 0; i < 4; i++) assert.equal(await tryCode('0000000000'), 403); assert.equal(await tryCode(code, '<b>X</b>'), 200); assert.equal(s.r.status().rows[0].name, 'bXb'); assert.equal(s.r.status().pairing, null); assert.ok(await until(() => !port()), 'and it closes again'); assert.equal(await tryCode(code), 404, 'a code works once');
     const two = (await s.r.pairOpen()).code; assert.notEqual(two, code); for (let i = 0; i < 5; i++) assert.equal(await tryCode('0000000000'), 403); assert.equal(await tryCode(two), 404, 'five wrong codes close it'); assert.equal(s.r.status().pairing, null);
     const three = (await s.r.pairOpen()).code; s.clock.t += 10 * 60000 + 1; assert.equal(await tryCode(three), 404, 'ten minutes'); assert.equal(s.r.status().rows.length, 1);
     await s.r.pairOpen(); await s.r.pairClose(); assert.equal(s.r.status().pairing, null); await s.r.remove(s.r.status().rows[0].id); assert.equal(s.r.status().running, false, 'and nothing listens any more');
@@ -109,7 +109,7 @@ test('pairing: only while open, one use, five tries, ten minutes', async () => {
 });
 
 test('pairing: a recorded proof is worth nothing, and sessions cannot pile up', async () => {
-  const s = await sender(), port = () => s.r.status().port;
+  let from = () => '127.0.0.1', turn = 0, first = ''; const s = await sender({ over: { addressOf: () => from() } }), port = () => s.r.status().pairPort;
   try {
     const { code } = await s.r.pairOpen(), c = H.nonce(), a = (await raw(port(), '/api/route/pair/start', { c })).body, k = await H.keys(code, c, a.s), body = { id: a.id, proof: H.proof(k.mac, 'client'), name: 'A' };
     assert.equal((await raw(port(), '/api/route/pair/finish', body)).status, 200); await s.r.pairOpen(); assert.notEqual((await raw(port(), '/api/route/pair/finish', body)).status, 200);
@@ -117,7 +117,8 @@ test('pairing: a recorded proof is worth nothing, and sessions cannot pile up', 
     await sleep(1100); const c2 = H.nonce(), a2 = (await raw(port(), '/api/route/pair/start', { c: c2 })).body, k2 = await H.keys(s.r.status().pairing.code, c2, a2.s), fin = t => raw(port(), '/api/route/pair/finish', { id: a2.id, proof: t, name: 'A' }).then(r => r.status); assert.equal(await fin('A'.repeat(43)), 403); assert.equal(await fin(H.proof(k2.mac, 'client')), 403, 'one try for each session');
     await s.r.pairOpen(); const many = []; for (let i = 0; i < 8; i++) { const c3 = H.nonce(), a3 = (await raw(port(), '/api/route/pair/start', { c: c3 })).body, k3 = await H.keys(i === 7 ? s.r.status().pairing.code : '0000000000', c3, a3.s); many.push({ id: a3.id, proof: H.proof(k3.mac, 'client'), name: 'A' }); }
     const n0 = s.r.status().rows.length; await Promise.all(many.map((b, i) => sleep(i * 2).then(() => raw(port(), '/api/route/pair/finish', b)))).catch(() => {}); assert.equal(s.r.status().rows.length, n0, 'guesses sent together are counted before they are checked');
-    await s.r.pairOpen(); await sleep(1100); for (let i = 0; i < 20; i++) assert.equal((await raw(port(), '/api/route/pair/start', { c: H.nonce() })).status, 200); await sleep(1100); assert.equal((await raw(port(), '/api/route/pair/start', { c: H.nonce() })).status, 429, 'at most 20 under way');
+    await s.r.pairOpen(); await sleep(1100); from = () => '10.0.0.' + (1 + (turn++ % 9)); for (let i = 0; i < 20; i++) { const r = await raw(port(), '/api/route/pair/start', { c: H.nonce() }); assert.equal(r.status, 200); if (!i) first = r.body.id; }
+    const old = first; assert.equal((await raw(port(), '/api/route/pair/start', { c: H.nonce() })).status, 200, 'the oldest makes room'); assert.equal((await raw(port(), '/api/route/pair/finish', { id: old, proof: 'x', name: 'A' })).status, 403); from = () => '127.0.0.1';
     await sleep(1100); const codes = []; for (let i = 0; i < 60; i++) codes.push((await raw(port(), '/api/route/pair/start', { c: 5 })).status); assert.ok(codes.includes(429) && codes.includes(400), 'limited'); assert.equal((await raw(port(), '/api/route/pair/start', { c: H.nonce() }, { origin: 'http://evil.example' })).status, 403);
   } finally { await s.r.stop(); }
 });
@@ -224,10 +225,56 @@ test('a sender that goes quiet is given up on, so nothing plays with no way to s
 });
 
 test('an open code ends by itself, without anyone looking', async () => {
-  const s = await sender({ over: { pairMs: 150, now: Date.now } }); try { await s.r.pairOpen(); assert.equal(s.r.status().running, true); const port = s.r.status().port; await sleep(500); await assert.rejects(raw(port, '/api/route/pair/start', { c: H.nonce() }), 'nothing listens any more'); } finally { await s.r.stop(); }
+  const s = await sender({ over: { pairMs: 150, now: Date.now } }); try { await s.r.pairOpen(); assert.equal(s.r.status().running, true); const port = s.r.status().pairPort; assert.ok(port); await sleep(500); await assert.rejects(raw(port, '/api/route/pair/start', { c: H.nonce() }), 'nothing listens any more'); } finally { await s.r.stop(); }
 });
 test('a window that reloads gets its connections again, so it hears the list and the sounds', async () => {
   const x = await linked(); try { const n = x.c.events.filter(m => m.type === 'config').length; x.c.l.start(); assert.ok(await until(() => x.c.events.filter(m => m.type === 'config').length > n)); } finally { await x.done(); }
+});
+test('one machine that floods the linking server does not keep another one out', async () => {
+  let from = '10.0.0.9'; const s = await sender({ over: { addressOf: () => from } });
+  try { await s.r.pairOpen(); const port = s.r.status().pairPort, codes = []; for (let i = 0; i < 60; i++) codes.push((await raw(port, '/api/route/pair/start', { c: H.nonce() })).status); assert.ok(codes.includes(429)); from = '10.0.0.10'; assert.equal((await raw(port, '/api/route/pair/start', { c: H.nonce() })).status, 200); from = '8.8.8.8'; assert.equal((await raw(port, '/api/route/pair/start', { c: H.nonce() })).status, 403); } finally { await s.r.stop(); }
+});
+test('opening and closing a code never touches what OBS is hearing', async () => {
+  const s = await sender(); const id = s.r.add('obs', 'here'); await s.r.set(id, { on: true }); const key = s.r.link(id).split('#')[1]; let closed = false, n = 0;
+  const q = http.get({ host: '127.0.0.1', port: s.r.status().port, path: '/api/route/events', agent: false, headers: { authorization: 'Bearer ' + key } }, r => { r.on('data', () => n++); r.on('close', () => { closed = true; }); }); q.on('error', () => {});
+  try { assert.ok(await until(() => n)); await s.r.pairOpen(); assert.equal(s.r.status().host, '127.0.0.1'); await s.r.pairClose(); await s.r.pairOpen(); for (let i = 0; i < 5; i++) { const c = H.nonce(), a = (await raw(s.r.status().pairPort, '/api/route/pair/start', { c })).body; await raw(s.r.status().pairPort, '/api/route/pair/finish', { id: a.id, proof: 'x', name: 'A' }); } await sleep(150); assert.equal(s.r.status().pairing, null); const before = n; await sleep(300); assert.ok(!closed && n > before, 'still connected, still hearing'); } finally { q.destroy(); await s.r.stop(); }
+});
+test('closing the code while it is being opened is not an error', async () => {
+  const s = await sender(); try { const p = s.r.pairOpen(); s.r.pairClose(); assert.match((await p).code, /^.{10}$/); await s.r.pairClose(); assert.equal(s.r.status().pairPort, 0); } finally { await s.r.stop(); }
+});
+test('a flood of plays ends the connection, and what was being fetched ends with it', async () => {
+  const layers = Array(20).fill({ type: 'tone', freq: 500, dur: 0.1 }), one = JSON.stringify({ ...play(1, { id: 'gen-1', layers }), at: 5 }) + '\n';
+  const g = await evil((u, r) => { const t = setInterval(() => { for (let i = 0; i < 200; i++) r.write(one); }, 5); r.on('close', () => clearInterval(t)); }), q = receiver(1, { saved: evilLink(g.port), over: { retryMs: 5000 } }); q.l.start(); assert.ok(await until(() => q.events.some(m => m.type === 'lost'))); assert.ok(q.events.length < 600, 'got through: ' + q.events.length); q.l.stop(); g.close();
+  let open = 0; const f = await evil((u, r) => { if (u.includes('events')) { r.write(JSON.stringify({ type: 'config', on: true, volume: 1, method: 'there', sounds: [{ id: 'sound-aa0', ver: '1', size: 5000 }, { id: 'sound-aa1', ver: '1', size: 5000 }] }) + '\n'); const t = setInterval(() => r.write('\n'), 50); r.on('close', () => clearInterval(t)); return; } open++; r.on('close', () => open--); r.write('x'); });
+  const c = receiver(1, { saved: evilLink(f.port) }); c.l.start(); assert.ok(await until(() => c.events.some(m => m.type === 'config'))); const a = c.l.sound('row-x', 'sound-aa0'), b = c.l.sound('row-x', 'sound-aa1'); a.catch(() => {}); b.catch(() => {}); assert.ok(await until(() => open === 1), 'control'); c.l.disconnect('row-x'); await assert.rejects(a); await assert.rejects(b); assert.ok(await until(() => open === 0)); c.l.stop(); f.close();
+  const d = receiver(1, { saved: evilLink(1) }); const many = Array.from({ length: 900 }, () => d.l.sound('row-x', 'sound-aa0').catch(e => e.message)); assert.ok((await Promise.all(many)).some(m => /many/.test(m)), 'a queue has an end'); d.l.stop();
+});
+test('a link that cannot be used now is kept, not erased', async () => {
+  const c = receiver(1, { saved: [{ id: 'row-a', name: 'A', address: '127.0.0.1', port: 9, key: { other: 1 } }, ...evilLink(9)], over: { decrypt: e => { if (!e.enc) throw new Error('another account'); return Buffer.from(e.enc, 'hex').toString(); } } });
+  assert.deepEqual(c.l.status().links.map(l => l.id), ['row-x']); c.l.setVolume('row-x', 0.5); assert.deepEqual(c.saved().map(l => l.id).sort(), ['row-a', 'row-x']); assert.deepEqual(c.saved().find(l => l.id === 'row-a').key, { other: 1 }); c.l.stop();
+  const s = await sender({ saved: { rows: [{ id: 'row-1', kind: 'scripty', name: 'A', key: { other: 1 } }, { id: 'row-2', kind: 'scripty', name: 'B', key: { enc: '41' } }] }, over: { decrypt: e => { if (!e.enc) throw new Error('another account'); return 'k'; } } }); try { await s.r.set('row-2', { volume: 0.5 }); assert.deepEqual(s.saved().rows.map(r => r.id).sort(), ['row-1', 'row-2']); assert.deepEqual(s.saved().rows.find(r => r.id === 'row-1').key, { other: 1 }); assert.deepEqual(s.r.status().rows.map(r => r.id), ['row-2']); } finally { await s.r.stop(); }
+});
+test('no address reaches the window, not even in an error', async () => {
+  const c = receiver(1); const p = c.l.paste('scripty-link:127.0.0.1:9'); assert.ok(!/127/.test(JSON.stringify(p))); await assert.rejects(c.l.pair(p.id, H.newCode()), e => !/\d+\.\d+|ECONN|:9/.test(e.message) && /reach/.test(e.message)); c.l.stop();
+  const s = await sender({ over: { nets: () => [{ url: 'http://203.0.113.9:1/' }, { url: 'http://192.168.7.7:1/' }] } }); try { await s.r.pairOpen(); assert.equal(s.r.pairLink(), 'scripty-link:192.168.7.7:' + s.r.status().pairPort); assert.ok(parseLink(s.r.pairLink()), 'what one side copies the other accepts'); } finally { await s.r.stop(); }
+});
+test('searching: one address cannot fill the list, strangers are ignored, and a PC does not find itself', async () => {
+  const findPort = await freePort(), f = dgram.createSocket('udp4'); let seen = ''; f.on('message', (b, from) => { seen = JSON.parse(b).find; for (let i = 0; i < 50; i++) f.send(JSON.stringify({ scripty: 1, find: seen, name: 'x' + i, port: 2000 + i, link: 1 }), from.port, from.address); f.send(JSON.stringify({ scripty: 1, find: H.nonce(), name: 'wrong', port: 5 }), from.port, from.address); }); await new Promise(r => f.bind(findPort, '127.0.0.1', r));
+  const c = receiver(findPort), got = await c.l.find(); assert.ok(got.length >= 1 && got.length <= 3, String(got.length)); assert.ok(!got.some(x => x.name === 'wrong')); f.close(); c.l.stop();
+  const p2 = await freePort(), s = await sender({ findPort: p2 }); const own = receiver(p2, { over: { onSearch: n => s.r.ignore(n) } }); try { await s.r.pairOpen(); assert.deepEqual(await own.l.find(), []); assert.equal((await receiver(p2).l.find()).length, 1, 'control'); } finally { own.l.stop(); await s.r.stop(); }
+});
+test('a client that hangs up in the middle of linking leaves nothing open', async () => {
+  for (const good of [true, false]) {
+    const s = await sender(); const { code } = await s.r.pairOpen(), port = s.r.status().pairPort;
+    for (let i = 0; i < (good ? 1 : 5); i++) { const c = H.nonce(), a = (await raw(port, '/api/route/pair/start', { c })).body, k = await H.keys(good ? code : '0000000000', c, a.s), b = JSON.stringify({ id: a.id, proof: H.proof(k.mac, 'client'), name: 'A' }); await new Promise(r => { const q = http.request({ host: '127.0.0.1', port, path: '/api/route/pair/finish', method: 'POST', agent: false, headers: { 'content-type': 'application/json' } }); q.on('error', () => {}); q.end(b, () => setTimeout(() => { q.destroy(); r(); }, 15)); }); await sleep(150); }
+    assert.ok(await until(() => !s.r.status().pairPort, 4000), 'the linking server closes: ' + good); await s.r.stop();
+  }
+});
+test('one PC that stalls does not hold up another', async () => {
+  const good = wav(0.1), list = JSON.stringify({ type: 'config', on: true, volume: 1, method: 'there', sounds: [{ id: 'sound-aa0', ver: '1', size: good.length }] }) + '\n', beat = r => { const t = setInterval(() => r.write('\n'), 50); r.on('close', () => clearInterval(t)); };
+  const bad = await evil((u, r) => { if (u.includes('events')) { r.write(list); beat(r); } else r.write(good.subarray(0, 10)); }), ok = await evil((u, r) => { if (u.includes('events')) { r.write(list); beat(r); } else r.end(good); });
+  const c = receiver(1, { saved: [{ ...evilLink(bad.port)[0], id: 'row-bad' }, { ...evilLink(ok.port)[0], id: 'row-ok' }], over: { idleMs: 600 } }); c.l.start(); assert.ok(await until(() => c.events.filter(m => m.type === 'config').length === 2));
+  const t0 = Date.now(), slow = c.l.sound('row-bad', 'sound-aa0'); slow.catch(() => {}); await sleep(30); const quick = await Promise.race([c.l.sound('row-ok', 'sound-aa0'), sleep(450).then(() => null)]); assert.ok(quick && quick.length === good.length, 'the other one is served at once'); await assert.rejects(slow); assert.ok(Date.now() - t0 < 3000, 'and the stalled one is given up on'); c.l.stop(); bad.close(); ok.close();
 });
 test('links are limited, and rows load safely', async () => {
   const s = await sender({ saved: { rows: [{ id: 'row-9', kind: 'scripty', name: '<x>', key: { enc: '41' }, on: true, where: 'here', keys: 'yes' }, { id: 'row-8', kind: 'scripty', key: { enc: '42' } }, { id: 'row-7', kind: 'scripty' }, { id: 'row-6', kind: 'scripty', key: 5 }, { id: 'row-5', kind: 'scripty', hash: 'a'.repeat(64) }] } }); await s.r.sync();
