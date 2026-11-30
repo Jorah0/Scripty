@@ -4,24 +4,32 @@
   let ctx = null, master = null, out = null, pf = 1, volume = 0.8, vary = 0.5; // out/pf: the current play's variation bus and pitch factor
   const lastVar = {};
   const noiseBufs = {};
-  const playingAudio = new Set();
+  const playingAudio = new Set(), mixedAudio = new Set(); // elements that play by themselves / through the mixer
+  // Routing. A routed (performed) sound also reaches `feed`, which exists only while something needs it; trying a sound never does.
+  let local = { on: true, volume: 1, device: '' }, sink = '', wantMixer = false, onRouted = null, routeN = 0, routing = Promise.resolve();
+  let localIn = null, feed = null, feedLimit = null, feedOut = null, live = null;
+  let rx = null; const rxAudio = new Set(); // sounds received from another Scripty: apart from everything of our own
+  const outs = new Map(); // extra Windows devices: id -> { device, trim, dest, el }
   const R = (a, b) => a + Math.random() * (b - a);
 
   function ac() {
-    if (!ctx) { ctx = new AudioContext(); newMaster(); }
+    if (!ctx) { ctx = new AudioContext(wantMixer ? { sampleRate: 48000 } : undefined); newMaster(); }
     if (ctx.state === 'suspended') ctx.resume();
     return ctx;
   }
   let limiter = null;
   /** Straight through up to 85%, then a smooth bend that never exceeds full scale: overlapping sounds cannot crackle. */
-  function makeLimiter() {
+  function makeLimiter(dest) {
     const n = 16385, curve = new Float32Array(n), reach = 4, knee = 0.85, pre = ctx.createGain(), shape = ctx.createWaveShaper();
     for (let i = 0; i < n; i++) { const x = (i / (n - 1) * 2 - 1) * reach, a = Math.abs(x); curve[i] = a <= knee ? x : Math.sign(x) * (knee + (1 - knee) * Math.tanh((a - knee) / (1 - knee))) * 0.999; }
     pre.gain.value = 1 / reach; shape.curve = curve;
-    pre.connect(shape); shape.connect(ctx.destination);
+    pre.connect(shape); shape.connect(dest);
+    pre.end = shape;
     return pre;
   }
-  function newMaster() { limiter = limiter || makeLimiter(); master = out = ctx.createGain(); master.gain.value = volume; master.connect(limiter); }
+  const gain = (v, to) => { const g = ctx.createGain(); g.gain.value = v; g.connect(to); return g; };
+  function newMaster() { limiter = limiter || makeLimiter(ctx.destination); master = out = gain(volume, limiter); localIn = gain(local.on ? local.volume : 0, master); }
+  function newFeed() { feed = feedLimit ? gain(volume, feedLimit) : null; }
 
   function noiseBuffer(kind) {
     if (noiseBufs[kind]) return noiseBufs[kind];
@@ -184,34 +192,91 @@
   }
 
   /** Cutting a sound off mid-wave clicks, so it fades over 20 ms first. */
-  function fadeOut(a) { const v = a.volume; let k = 4; const t = setInterval(() => { k--; a.volume = Math.max(0, v * k / 4); if (!k) { clearInterval(t); a.pause(); } }, 5); }
-  function playFile(entry, maxSeconds, v) {
+  function fadeOut(a) { if (a.quit) return a.quit(); const v = a.volume; let k = 4; const t = setInterval(() => { k--; a.volume = Math.max(0, v * k / 4); if (!k) { clearInterval(t); a.pause(); } }, 5); }
+  function playFile(entry, maxSeconds, v, routed) {
     return new Promise(resolve => {
-      const a = new Audio(entry.url || fileUrl(entry.path));
-      a.volume = Math.min(1, volume * (entry.volume || 1) * v.gain);
+      const a = new Audio(entry.url || fileUrl(entry.path)), level = Math.min(1, volume * (entry.volume || 1) * v.gain), mixed = routed && feed, set = mixed ? mixedAudio : playingAudio;
+      if (mixed) { const g = gain(volume ? level / volume : 0, localIn); g.connect(feed); ctx.createMediaElementSource(a).connect(g); }
+      else a.volume = level * (!routed ? 1 : local.on ? local.volume : 0);
       a.preservesPitch = false; a.playbackRate = v.pitch; // varispeed: pitch and length shift together, like a tape
-      playingAudio.add(a);
+      set.add(a);
       let timer = null;
-      const done = () => { clearTimeout(timer); playingAudio.delete(a); resolve(); };
+      const done = () => { clearTimeout(timer); set.delete(a); resolve(); };
       a.onended = done; a.onerror = done; a.onpause = done;
-      if (maxSeconds) timer = setTimeout(() => fadeOut(a), maxSeconds * 1000);
-      a.play().catch(done);
+      if (maxSeconds && (mixed || a.volume)) timer = setTimeout(() => fadeOut(a), maxSeconds * 1000);
+      if (!mixed && !a.volume) { // Chromium pauses a silent element in a covered window at once: keep its time without playing it
+        a.quit = done;
+        a.onloadedmetadata = () => { timer = setTimeout(done, 1000 * Math.min(a.duration / v.pitch, maxSeconds || Infinity)); };
+      } else if (sink && !mixed) a.setSinkId(sink).catch(() => {}).then(() => { if (set.has(a)) a.play().catch(done); else done(); }); // device gone: the Windows default
+      else a.play().catch(done);
     });
   }
 
   const fadeMaster = (m, t) => m.gain.setTargetAtTime(0, t, 0.005);
+  function closeOut(id) { const o = outs.get(id); if (!o) return; outs.delete(id); o.trim.disconnect(); o.el.pause(); o.el.srcObject = null; }
+  function closeFeed() {
+    for (const id of [...outs.keys()]) closeOut(id);
+    for (const a of mixedAudio) fadeOut(a);
+    mixedAudio.clear();
+    if (feed) feed.disconnect();
+    if (feedOut) feedOut.disconnect();
+    feed = feedLimit = feedOut = live = null;
+  }
+  async function setRoute(cfg) {
+    const { devices = [] } = cfg, result = { local: '', devices: {} };
+    local = { on: true, volume: 1, device: '', ...cfg.local };
+    wantMixer = !!(cfg.live || devices.length);
+    const there = local.device || devices.length ? (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audiooutput').map(d => d.deviceId) : [];
+    if (wantMixer && ctx && ctx.sampleRate !== 48000) { // the mixer runs at the rate sounds are stored at
+      closeFeed(); Sound.stopAll();
+      const old = ctx;
+      ctx = master = limiter = localIn = rx = null; sink = '';
+      for (const k of Object.keys(noiseBufs)) delete noiseBufs[k];
+      setTimeout(() => old.close(), 100);
+    }
+    if (wantMixer || local.device) ac();
+    if (!wantMixer) closeFeed();
+    else if (!feed) { feedOut = ctx.createGain(); feedLimit = makeLimiter(feedOut); live = ctx.createMediaStreamDestination(); feedOut.connect(live); newFeed(); }
+    for (const [id, o] of [...outs]) if (!devices.some(d => d.id === id && d.device === o.device) || !there.includes(o.device)) closeOut(id);
+    for (const d of devices) {
+      if (!there.includes(d.device)) { result.devices[d.id] = 'missing'; continue; }
+      let o = outs.get(d.id);
+      if (!o) {
+        o = { device: d.device, trim: ctx.createGain(), dest: ctx.createMediaStreamDestination(), el: new Audio() };
+        o.trim.connect(o.dest); o.el.srcObject = o.dest.stream;
+        outs.set(d.id, o);
+        try { await o.el.setSinkId(d.device); feedOut.connect(o.trim); await o.el.play(); } // connected only once it is on the right device
+        catch { closeOut(d.id); result.devices[d.id] = 'failed'; continue; }
+      }
+      o.trim.gain.value = d.volume;
+      result.devices[d.id] = 'ok';
+    }
+    let want = local.device;
+    if (want && !there.includes(want)) { result.local = 'missing'; want = ''; }
+    if (ctx && want !== sink) {
+      try { await ctx.setSinkId(want); sink = want; }
+      catch { result.local = 'failed'; sink = ''; await ctx.setSinkId('').catch(() => {}); await ctx.resume().catch(() => {}); } // a refused switch suspends everything
+    }
+    if (localIn) localIn.gain.value = local.on ? local.volume : 0;
+    return result;
+  }
   const Sound = {
     has: id => !!RECIPES[id],
     /** Play a built-in sound id or a library entry. Resolves when it finishes (capped at maxSeconds). */
     /** Every play is a fresh random variant (pitch, level, start), never the same as the previous play of that sound. */
-    play(target, maxSeconds) {
+    play(target, maxSeconds, routed) {
       const id = typeof target === 'object' && target ? target.id : target;
       const v = lastVar[id] = root.ScriptKit.soundVariation(vary, lastVar[id]);
-      if (target && typeof target === 'object' && (target.path || target.url)) return playFile(target, maxSeconds, v);
+      const file = !!(target && typeof target === 'object' && (target.path || target.url)), made = !file && target && typeof target === 'object' && target.recipe;
+      if (routed && onRouted && (file || made || RECIPES[id])) {
+        onRouted({ type: 'play', n: ++routeN, id, ...(file ? { file: true, level: target.volume || 1 } : made ? { layers: made.layers } : {}),
+          v: { pitch: v.pitch, gain: v.gain, offset: v.offset }, volume, max: maxSeconds || 0 });
+      }
+      if (file) return playFile(target, maxSeconds, v, routed);
       const custom = target && typeof target === 'object' && target.recipe, recipe = RECIPES[id];
       if (!custom && !recipe) return Promise.resolve();
       ac();
-      const bus = ctx.createGain(); bus.gain.value = v.gain; bus.connect(master);
+      const bus = gain(v.gain, routed ? localIn : master); if (routed && feed) bus.connect(feed);
       out = bus; pf = v.pitch;
       let dur;
       try { const t = ctx.currentTime + 0.02 + v.offset; dur = custom ? playRecipe(custom, t) : recipe(t); }
@@ -229,25 +294,75 @@
       if (!sound) return null;
       return { sound, done: Sound.play(sound, maxSeconds) };
     },
-    setVolume(v) { volume = Math.max(0, Math.min(1, Number(v))); if (master) master.gain.value = volume; },
-    stopAll() {
+    setVolume(v) { volume = Math.max(0, Math.min(1, Number(v))); if (master) master.gain.value = volume; if (feed) feed.gain.value = volume; },
+    /** Everything heard on this PC. routed: the destinations too (Stop, Escape, the end of a reading; not the end of trying a sound). */
+    stopAll(routed) {
       for (const a of playingAudio) fadeOut(a);
       playingAudio.clear();
+      if (routed) {
+        for (const a of mixedAudio) fadeOut(a);
+        mixedAudio.clear();
+        if (feed) { const old = feed; fadeMaster(old, ctx.currentTime); setTimeout(() => old.disconnect(), 60); newFeed(); }
+        if (onRouted) onRouted({ type: 'stop', n: ++routeN });
+        Sound.stopReceived(); // the Stop key also silences what comes from another PC
+      }
       if (ctx && master) { const old = master; fadeMaster(old, ctx.currentTime); setTimeout(() => old.disconnect(), 60); newMaster(); } // fade, then orphan every scheduled node (and every variation bus) at once
+    },
+    /** Play a received sound exactly as told: { id } built-in, { recipe } or { blob, level }. Resolves when it ends. */
+    playAs(target, maxSeconds, v, vol) {
+      if (target.blob) {
+        const level = Math.min(1, vol * target.level * v.gain);
+        if (!level) return Promise.resolve();
+        return new Promise(resolve => {
+          const url = URL.createObjectURL(target.blob), a = new Audio(url);
+          let timer = null;
+          const done = () => { clearTimeout(timer); rxAudio.delete(a); URL.revokeObjectURL(url); resolve(); };
+          a.volume = level; a.preservesPitch = false; a.playbackRate = v.pitch;
+          rxAudio.add(a);
+          a.onended = done; a.onerror = done; a.onpause = done;
+          if (maxSeconds) timer = setTimeout(() => fadeOut(a), maxSeconds * 1000);
+          (sink ? a.setSinkId(sink).catch(() => {}) : Promise.resolve()).then(() => (rxAudio.has(a) ? a.play() : done())).catch(done);
+        });
+      }
+      ac();
+      rx = rx || gain(1, limiter);
+      const bus = out = gain(v.gain * vol, rx);
+      pf = v.pitch;
+      let dur;
+      try { const t = ctx.currentTime + 0.02 + v.offset; dur = target.recipe ? playRecipe(target.recipe, t) : RECIPES[target.id](t); }
+      finally { out = master; pf = 1; }
+      if (maxSeconds) { bus.gain.setTargetAtTime(0, ctx.currentTime + maxSeconds, 0.005); }
+      return sleep(Math.min(dur, maxSeconds || dur) * 1000);
+    },
+    stopReceived() {
+      for (const a of rxAudio) { if (document.hidden) a.pause(); else fadeOut(a); } // a hidden page's timers are too slow to fade with
+      rxAudio.clear();
+      if (rx) { const old = rx; rx = null; fadeMaster(old, ctx.currentTime); setTimeout(() => old.disconnect(), 60); }
+    },
+    onRouted(fn) { onRouted = fn; },
+    mixing: () => !!feed,
+    feed: () => (live ? live.stream : null),
+    /** Where routed sounds play: { local: { on, volume, device }, devices: [{ id, device, volume }], live }. Resolves to what could not be done. */
+    route(cfg) { const run = routing.then(() => setRoute(cfg || {})); routing = run.catch(() => {}); return run; },
+    /** Measuring points for the self-check: what leaves for this PC, what leaves for the destinations. */
+    tap() {
+      ac();
+      const at = node => { if (!node) return null; const a = ctx.createAnalyser(); a.fftSize = 16384; node.connect(a); return a; };
+      return { ctx, local: at(limiter.end), feed: at(feedLimit && feedLimit.end), outs: Object.fromEntries([...outs].map(([k, o]) => [k, o.el])) };
     },
     selfTest() { ac(); const v = volume; Sound.setVolume(0); for (const id of Object.keys(RECIPES)) RECIPES[id](ctx.currentTime + 0.01); Sound.stopAll(); Sound.setVolume(v); return Object.keys(RECIPES).length; },
     ids: () => Object.keys(RECIPES),
     /** Render sounds through the real engine into a buffer instead of the speakers (for the self-check). stopAt: fade out then, as stopAll does. */
-    async renderTest(ids, gain, stopAt) {
-      const was = { ctx, master, limiter, out, volume };
+    async renderTest(ids, level, stopAt) {
+      const was = { ctx, master, limiter, out, volume, localIn, feed, feedLimit };
       let done;
       try {
         const o = ctx = new OfflineAudioContext(2, 48000 * 4, 48000);
-        limiter = null; volume = gain; newMaster();
+        limiter = feed = feedLimit = null; volume = level; newMaster();
         for (const id of ids) RECIPES[id](0.01);
-        if (stopAt) { master.gain.setValueAtTime(gain, stopAt); fadeMaster(master, stopAt); }
+        if (stopAt) { master.gain.setValueAtTime(level, stopAt); fadeMaster(master, stopAt); }
         done = o.startRendering();
-      } finally { ({ ctx, master, limiter, out, volume } = was); }
+      } finally { ({ ctx, master, limiter, out, volume, localIn, feed, feedLimit } = was); }
       return done;
     },
   };

@@ -1,5 +1,5 @@
 'use strict';
-const { app, BrowserWindow, ipcMain, dialog, safeStorage, shell, nativeTheme, Menu, globalShortcut, powerSaveBlocker } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, safeStorage, shell, nativeTheme, Menu, globalShortcut, powerSaveBlocker, clipboard } = require('electron');
 const K = require('./src/core/scriptkit.js');
 const path = require('path');
 const fs = require('fs');
@@ -10,6 +10,7 @@ const C = require('./src/core/clips.js');
 const W = require('./src/core/wav.js');
 const ML = require('./src/core/modellab.js');
 const { execFile } = require('child_process');
+const { createRouting, cleanEvent } = require('./src/core/routing.js');
 const { createRemote, apkFor } = require('./src/core/remote.js');
 const QRCode = require('qrcode');
 
@@ -347,10 +348,15 @@ function runSmoke() {
     if (!win.isVisible()) errors.push('window: not visible after load');
     win.hide();
     try { const r = await win.webContents.executeJavaScript('window.__scripty.readerHidden()'); if (r !== true) errors.push('reader while hidden: ' + r); } catch (e) { errors.push('reader while hidden: ' + e.message); }
+    await win.webContents.executeJavaScript('(async () => { const t = editor().value; setEditorMode("perform"); editor().value = "[PAUSE 3s]"; refreshAnalysis(); tableRead(0); await sleep(50); window.__t = t; return true; })()');
+    if (awake == null) errors.push('table read: slow timers while another window covers Scripty');
+    await win.webContents.executeJavaScript('stopRead(); editor().value = window.__t; refreshAnalysis(); setEditorMode("edit"); sleep(50)');
+    if (awake != null) errors.push('table read: the screen is kept on after it stopped');
     app.emit('second-instance', {}, [], process.cwd());
     if (!win.isVisible()) errors.push('window: second launch did not bring the hidden window back');
     if (SHOT_DIR) fs.mkdirSync(SHOT_DIR, { recursive: true });
     await smokeRemote(errors);
+    await smokeRouting(errors);
     if (SHOT_DIR) {
       for (const view of ['studio', 'scene', 'reader', 'perform', 'writers', 'providers', 'sounds', 'projects', 'settings', 'remote', 'lab', 'lab-design', 'models', 'light']) {
         try { await win.webContents.executeJavaScript('window.__scripty.show(' + JSON.stringify(view) + ')'); } catch (e) { errors.push('show ' + view + ': ' + e.message); }
@@ -361,6 +367,54 @@ function runSmoke() {
     console.log('SMOKE ' + JSON.stringify({ result, errors }));
     app.exit(result === true && !errors.length ? 0 : 1);
   });
+}
+
+/** End-to-end routing check: the real page that OBS opens, in a hidden window that makes no sound, fed by the real reader. */
+async function smokeRouting(errors) {
+  const wait = ms => new Promise(r => setTimeout(r, ms)), js = c => win.webContents.executeJavaScript(c);
+  
+  let obs;
+  try {
+    await js('routeAdd("here")'); let row = routing.status().rows[0];
+    await js('routeRowSet(' + JSON.stringify(row.id) + ', { on: true })'); await js('routeCopy(' + JSON.stringify(row.id) + ')');
+    const link = copied;
+    if (!link.startsWith('http://127.0.0.1:' + routing.status().port + '/route/#')) return errors.push('routing: no link on the clipboard');
+    const ui = await js('document.documentElement.outerHTML + JSON.stringify(state.settings) + JSON.stringify(routeLinks)');
+    if (ui.includes(link.split('#')[1])) errors.push('routing: the key reached the window');
+    obs = new BrowserWindow({ show: false, webPreferences: { sandbox: true, backgroundThrottling: false, autoplayPolicy: 'no-user-gesture-required' } });
+    obs.webContents.setAudioMuted(true);
+    obs.webContents.on('console-message', (e) => { if (e.level === 'error') errors.push('routing page: ' + e.message); });
+    await obs.loadURL(link);
+    const on = c => obs.webContents.executeJavaScript(c), until = async (f, ms) => { for (const t = Date.now(); Date.now() - t < ms; await wait(30)) if (await f()) return true; return false; };
+    await on('window.__got = []; for (const k of ["playAs", "stopReceived"]) { const f = Sound[k]; Sound[k] = function (...a) { window.__got.push([k, a[0] && a[0].id, a[0] && a[0].blob ? a[0].blob.size : 0, a[3]]); return f.apply(this, a); }; } true');
+    if (!(await until(() => routing.status().rows[0].online, 5000))) return errors.push('routing: the page did not connect');
+    // a real library file, a built-in sound and a stop, through the real reader
+    const id = await js('(async () => { const x = Float32Array.from({ length: 48000 }, (_, i) => 0.5 * Math.sin(i / 8)); state.sfxLib = await api.clipTest(Wav.encode([x], 48000)); const s = state.sfxLib.at(-1); await setView("studio"); editor().value = "[SFX: routing test tone]\\nALEX: one two\\n[SFX: door knock]"; refreshAnalysis(); state.settings.readSfx = true; setEditorMode("perform"); return s.id; })()');
+    if (!(await until(() => routing.status().rows[0].ready === 1, 5000))) errors.push('routing: the page did not fetch the sound: ' + JSON.stringify(routing.status().rows[0]));
+    await js('(async () => { brief().wpm = 300; await readerStart(0); })()');
+    await wait(400);
+    let got = await on('window.__got');
+    if (!(got[0] && got[0][0] === 'playAs' && got[0][1] === id && got[0][2] > 100000 && got.some(g => g[1] === 'knock'))) errors.push('routing: the page played ' + JSON.stringify(got));
+    // how far behind this PC it starts
+    await on('window.__got = []; window.__t = 0; { const f = Sound.playAs; Sound.playAs = function (...a) { window.__t = performance.timeOrigin + performance.now(); return f.apply(this, a); }; } true');
+    const sent = await js('(() => { playCueLabel("door knock"); return performance.timeOrigin + performance.now(); })()');
+    await until(() => on('window.__t > 0'), 2000); const behind = (await on('window.__t')) - sent;
+    if (!(behind < 250)) errors.push('routing: started ' + Math.round(behind) + ' ms behind');
+    await js('Sound.stopAll(true)'); if (!(await until(() => on('window.__got.some(g => g[0] === "stopReceived")'), 2000))) errors.push('routing: Stop did not reach the page');
+    // trying a sound stays here; a missing sound is reported by name
+    await on('window.__got = []; true'); await js('playCueLabel("door knock", null, 1, true)'); await wait(200);
+    if ((await on('window.__got')).some(g => g[0] === 'playAs')) errors.push('routing: trying a sound reached the page');
+    await js('Sound.play({ id: "not-there-1", path: "C:/nowhere/x.wav", volume: 1 }, 1, true)');
+    if (!(await until(() => js('setView("routing").then(() => renderRouting()).then(() => document.querySelector("[data-route=\\"' + row.id + '\\"]").textContent.length > 0)'), 2000))) errors.push('routing: the row is not on the page');
+    // volume, off, and a replaced link
+    await js('routeRowSet(' + JSON.stringify(row.id) + ', { volume: 0.5 })'); await js('Sound.setVolume(0.8); playCueLabel("door knock")');
+    if (!(await until(async () => (await on('window.__got')).some(g => g[0] === 'playAs' && Math.abs(g[3] - 0.4) < 0.001), 2000))) errors.push('routing: the row volume was not used: ' + JSON.stringify(await on('window.__got')));
+    await js('routeRowSet(' + JSON.stringify(row.id) + ', { on: false })'); if (!(await until(() => !routing.status().running, 3000))) errors.push('routing: the server kept listening with every row off');
+    if (!(await until(() => on('window.__got.some(g => g[0] === "stopReceived")'), 6000))) errors.push('routing: the page did not go silent when the server went away');
+    if (SHOT_DIR) { await js('setView("routing")'); await wait(300); fs.writeFileSync(path.join(SHOT_DIR, 'routing.png'), (await win.webContents.capturePage()).toPNG()); }
+    await js('routeRemove(' + JSON.stringify(row.id) + ')'); await js('Sound.setVolume(state.settings.sfxVolume); setView("studio").then(() => setEditorMode("edit"))');
+    if (routing.status().rows.length) errors.push('routing: the row was not removed');
+  } catch (e) { errors.push('routing e2e: ' + e.message); } finally { if (obs) obs.destroy(); await routing.stop(); }
 }
 
 /** End-to-end Remote Link check: real server, real phone page linked via a QR URL, real command round-trip. */
@@ -438,6 +492,21 @@ async function remoteStatus() {
   const qrs = await Promise.all(s.urls.map(u => QRCode.toDataURL(u + '?pair=' + encodeURIComponent(s.pairToken), { margin: 1, width: 240, color: { dark: '#111827', light: '#ffffff' } })));
   const apkQrs = s.apk ? await Promise.all(s.urls.map(u => QRCode.toDataURL(u + 'scripty-remote.apk', { margin: 1, width: 200, color: { dark: '#111827', light: '#ffffff' } }))) : [];
   return { ...s, pairToken: undefined, enabled: config.remote.enabled, configuredPort: config.remote.port, error: remoteError, qrs, apkQrs };
+}
+
+// ---------- sound routing (OBS, another Scripty) ----------
+let routing = null, copied = '';
+const copyText = t => { if (SMOKE) copied = t; else clipboard.writeText(t); }; // a self-check leaves the user's clipboard alone
+/** config.remote.routing: older versions keep what is inside config.remote and never read it. */
+function initRouting() {
+  const file = id => { const s = readJSON(SFX_INDEX(), []).find(x => x.id === id && x.file); return s && /^[\w-]+\.wav$/i.test(s.file) ? path.join(SFX_DIR(), s.file) : null; };
+  routing = createRouting({
+    staticDir: path.join(__dirname, 'src'), load: () => config.remote.routing, save: r => { config.remote.routing = r; saveConfig(); },
+    soundInfo: id => { const f = file(id); try { const s = fs.statSync(f); return { ver: s.mtimeMs.toString(36) + '-' + s.size.toString(36), size: s.size }; } catch { return null; } },
+    readSound: id => fs.readFileSync(file(id)),
+    onStatus: () => { if (win && !win.isDestroyed()) win.webContents.send('route:status', routing.status()); },
+    ...(SMOKE ? { port: 0 } : {}),
+  });
 }
 
 // ---------- IPC ----------
@@ -612,6 +681,7 @@ function registerIPC() {
     }
     return { id: s.id, lib: sfxLib() };
   });
+  if (SMOKE) handle('smoke:wav', (e, wav) => { const id = crypto.randomUUID(), lib = readJSON(SFX_INDEX(), []); lib.push({ id, name: 'Routing test tone', file: storeWav(id, wav), opt: 2, volume: 1, keywords: ['routing test tone'] }); writeJSON(SFX_INDEX(), lib); return sfxLib(); });
   handle('hotkeys:set', (e, hk) => applyHotkeys(hk));
   handle('sfx:update', (e, entry) => {
     const lib = readJSON(SFX_INDEX(), []);
@@ -673,6 +743,14 @@ function registerIPC() {
   handle('lab:exportKit', (e, o) => exportKit(o));
 
   // ---------- Remote Link ----------
+  handle('route:status', () => routing.status());
+  handle('route:add', (e, where) => { routing.add('obs', where === 'lan' ? 'lan' : 'here'); return routing.status(); });
+  handle('route:set', async (e, id, patch) => { await routing.set(String(id), patch && typeof patch === 'object' ? patch : {}); return routing.status(); });
+  handle('route:remove', async (e, id) => { await routing.remove(String(id)); return routing.status(); });
+  handle('route:copy', (e, id) => { copyText(routing.link(String(id))); return routing.status(); }); // the key goes to the clipboard, never to the window
+  handle('route:port', async (e, p) => { await routing.setPort(Number(p)); return routing.status(); });
+  ipcMain.on('route:offer', (e, ids) => routing.offer(ids));
+  ipcMain.on('route:event', (e, m) => routing.send(cleanEvent(m)));
   handle('remote:status', () => remoteStatus());
   handle('remote:enable', async (e, on) => {
     config.remote.enabled = !!on; saveConfig();
@@ -705,10 +783,12 @@ else {
   app.whenReady().then(() => {
     config = loadConfig();
     initRemote();
+    initRouting();
     Menu.setApplicationMenu(null);
     registerIPC();
     createWindow();
     if (config.remote.enabled && !SMOKE) startRemote();
+    routing.sync();
   });
   app.on('before-quit', () => { quitting = true; if (remote) remote.stop(); });
   app.on('will-quit', () => globalShortcut.unregisterAll());

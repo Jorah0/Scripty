@@ -252,4 +252,4 @@ function createRemote({ staticDir, onCommand, loadDevices, saveDevices, now = Da
   };
 }
 
-module.exports = { createRemote, apkFor, COMMANDS };
+module.exports = { createRemote, apkFor, COMMANDS, lanNets, HOST_OK, sha };

@@ -1,0 +1,241 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const http = require('http');
+const path = require('path');
+const crypto = require('crypto');
+const W = require('../src/core/wav.js');
+const { createRouting, isPrivate, cleanEvent } = require('../src/core/routing.js');
+const { RouteClock, RoutePlayer } = require('../src/route/player.js');
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const until = async (f, ms = 2000) => { for (const t = Date.now(); Date.now() - t < ms; await sleep(10)) if (f()) return true; return false; };
+const wav = secs => Buffer.from(W.encode([new Float32Array(Math.round(48000 * secs)).fill(0.1)], 48000));
+
+function setup(over) {
+  let saved = null;
+  const sounds = { 'sound-aaa': { buf: wav(0.1), ver: '1' }, 'sound-bbb': { buf: wav(0.2), ver: '1' } }, statuses = [];
+  const routing = createRouting({
+    staticDir: path.join(__dirname, '..', 'src'), load: () => saved, save: r => { saved = JSON.parse(JSON.stringify(r)); },
+    soundInfo: id => (Object.hasOwn(sounds, id) ? { ver: sounds[id].ver, size: sounds[id].size || sounds[id].buf.length } : null), readSound: id => sounds[id].buf, onStatus: () => statuses.push(1), port: 0, ...over,
+  });
+  return { routing, sounds, statuses, saved: () => saved };
+}
+const keyOf = link => link.split('#')[1];
+async function obsRow(s, o = {}) { const id = s.routing.add('obs', o.where || 'here'); await s.routing.set(id, { on: true, ...o.set }); const link = s.routing.link(id); return { id, link, key: keyOf(link), port: s.routing.status().port }; }
+const req = (port, p, o = {}) => new Promise((resolve, reject) => {
+  const r = http.request({ host: '127.0.0.1', port, path: p, method: o.method || 'GET', headers: { ...(o.key ? { authorization: 'Bearer ' + o.key } : {}), ...(o.body ? { 'content-type': 'application/json' } : {}), ...o.headers } }, res => {
+    const c = []; res.on('data', d => c.push(d)); res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(c) }));
+  });
+  r.on('error', reject); r.end(o.body ? (typeof o.body === 'string' ? o.body : JSON.stringify(o.body)) : undefined);
+});
+/** Opens the event stream; got fills with the messages. */
+function listen(port, key) {
+  const got = []; let r;
+  const opened = new Promise((resolve, reject) => {
+    r = http.get({ host: '127.0.0.1', port, path: '/api/route/events', headers: { authorization: 'Bearer ' + key } }, res => {
+      let buf = ''; res.on('data', d => { buf += d; const l = buf.split('\n'); buf = l.pop(); for (const x of l) if (x) got.push(JSON.parse(x)); else got.beats = (got.beats || 0) + 1; });
+      res.on('close', () => { got.closed = true; }); res.on('error', () => {}); resolve(res.statusCode);
+    });
+    r.on('error', e => { got.closed = true; reject(e); });
+  });
+  return { got, opened, close: () => r.destroy() };
+}
+const play = (n, o) => ({ type: 'play', n, id: 'rain', v: { pitch: 1, gain: 1, offset: 0 }, volume: 0.8, max: 0, ...o });
+
+test('nothing listens until a row needs it, and only on this PC when that is enough', async () => {
+  const s = setup(); const { routing } = s;
+  await routing.sync(); assert.equal(routing.status().running, false);
+  const id = routing.add('obs', 'here'); assert.equal(routing.status().running, false, 'a row that is off');
+  await routing.set(id, { on: true }); assert.equal(routing.status().running, true); assert.equal(routing.status().host, '127.0.0.1');
+  const lan = routing.add('obs', 'lan'); await routing.set(lan, { on: true }); assert.equal(routing.status().host, '0.0.0.0');
+  await routing.set(lan, { on: false }); assert.equal(routing.status().host, '127.0.0.1', 'closed to the network again');
+  await routing.remove(id); assert.equal(routing.status().running, false);
+  await routing.remove(lan); assert.equal(routing.status().rows.length, 0);
+  await routing.stop();
+});
+
+test('keys: only a hash is kept, a new link replaces the old one, removing ends it at once', async () => {
+  const s = setup(), a = await obsRow(s);
+  try {
+    assert.match(a.link, /^http:\/\/127\.0\.0\.1:\d+\/route\/#[\w-]{43}$/);
+    assert.ok(!JSON.stringify(s.saved()).includes(a.key) && s.saved().rows[0].hash === crypto.createHash('sha256').update(a.key).digest('hex'));
+    assert.ok(!JSON.stringify(s.routing.status()).includes(a.key) && !/hash/.test(JSON.stringify(s.routing.status())), 'the window never sees a key or its hash');
+    for (const p of ['/api/route/events', '/api/route/time', '/api/route/sound/sound-aaa']) for (const key of ['', 'x', a.key.slice(1), a.key + 'A']) assert.equal((await req(a.port, p, { key })).status, 401, p);
+    const l = listen(a.port, a.key); assert.equal(await l.opened, 200);
+    const again = keyOf(s.routing.link(a.id)); assert.notEqual(again, a.key);
+    assert.ok(await until(() => l.got.closed), 'the old connection ends'); assert.equal((await req(a.port, '/api/route/time', { key: a.key })).status, 401);
+    const m = listen(a.port, again); await m.opened; const other = await obsRow(s);
+    await s.routing.remove(a.id); assert.ok(await until(() => m.got.closed)); assert.equal((await req(a.port, '/api/route/time', { key: again })).status, 401);
+    assert.equal((await req(other.port, '/api/route/time', { key: other.key })).status, 200, 'another row is not touched');
+    assert.equal((await req(other.port, '/api/route/time?token=' + other.key)).status, 401, 'a key in an address is not accepted');
+  } finally { await s.routing.stop(); }
+});
+
+test('an OBS link can hear and report, nothing else', async () => {
+  const s = setup(), a = await obsRow(s);
+  try {
+    for (const p of ['/', '/api/state', '/api/events', '/api/command', '/api/pair', '/remote.js', '/api/route/command', '/../main.js', '/route/../core/routing.js', '/core/routing.js', '/config.json', '/api/route/sound/', '/api/route/sound/..%2f..%2fconfig.json', '/api/route/sound/unknown-id', '/api/route/sound/__proto__'])
+      for (const method of ['GET', 'POST']) assert.ok([400, 403, 404, 405].includes((await req(a.port, p, { method, key: a.key, body: method === 'POST' ? { type: 'next-sound' } : undefined })).status), method + ' ' + p);
+    for (const p of ['/route/', '/route/route.js', '/route/player.js', '/scriptkit.js', '/sfx.js']) assert.equal((await req(a.port, p)).status, 200, p);
+    const page = await req(a.port, '/route/'); assert.match(page.headers['content-security-policy'], /default-src 'none'/); assert.ok(!/unsafe/.test(page.headers['content-security-policy'].replace("style-src 'unsafe-inline'", '')));
+    assert.equal((await req(a.port, '/route/', { headers: { host: 'evil.example:1' } })).status, 421);
+    assert.equal((await req(a.port, '/api/route/time', { key: a.key, headers: { origin: 'http://evil.example' } })).status, 403);
+    assert.equal((await req(a.port, '/api/route/status', { method: 'POST', key: a.key, body: '{', headers: {} })).status, 400);
+    assert.equal((await req(a.port, '/api/route/status', { method: 'POST', key: a.key, headers: { 'content-type': 'text/plain' } })).status, 415);
+    assert.equal((await req(a.port, '/api/route/status', { method: 'POST', key: a.key, body: { missed: ['x'.repeat(70000)] } }).catch(() => ({ status: 400 }))).status, 400, 'too large');
+  } finally { await s.routing.stop(); }
+});
+
+test('sounds: only what was offered, only real WAVs, within the limits, and never an old version', async () => {
+  const s = setup(), a = await obsRow(s);
+  try {
+    assert.equal((await req(a.port, '/api/route/sound/sound-aaa', { key: a.key })).status, 404, 'not offered yet');
+    s.routing.offer(['sound-aaa', 'sound-aaa', 'sound-zzz', '../x', 5, null]);
+    const r = await req(a.port, '/api/route/sound/sound-aaa', { key: a.key }); assert.equal(r.status, 200); assert.deepEqual(r.body, s.sounds['sound-aaa'].buf); assert.equal(r.headers['content-type'], 'audio/wav');
+    assert.equal((await req(a.port, '/api/route/sound/sound-bbb', { key: a.key })).status, 404);
+    const l = listen(a.port, a.key); await l.opened; await until(() => l.got.length);
+    assert.deepEqual(l.got[0], { type: 'config', on: true, volume: 1, method: 'there', sounds: [{ id: 'sound-aaa', ver: '1', size: s.sounds['sound-aaa'].buf.length }] });
+    s.sounds['sound-aaa'] = { buf: wav(0.3), ver: '2' }; s.routing.offer(['sound-aaa', 'sound-bbb']); assert.ok(await until(() => l.got.length === 2));
+    assert.deepEqual(l.got[1].sounds.map(x => x.id + x.ver), ['sound-aaa2', 'sound-bbb1']);
+    s.sounds['sound-aaa'].buf = Buffer.from('not a wav at all, but long enough to look like something'.repeat(3)); assert.equal((await req(a.port, '/api/route/sound/sound-aaa', { key: a.key })).status, 404);
+    s.sounds['sound-aaa'].size = 61 * 1024 * 1024; s.routing.offer(['sound-aaa', 'sound-bbb']); await until(() => l.got.length === 3);
+    assert.deepEqual(l.got[2].sounds.map(x => x.id), ['sound-bbb']); assert.deepEqual(s.routing.status().tooBig, ['sound-aaa'], 'and the page can say which');
+    for (let i = 0; i < 9; i++) s.sounds['big-00000' + i] = { buf: wav(0.1), ver: '1', size: 50 * 1024 * 1024 };
+    s.routing.offer(Object.keys(s.sounds).filter(k => k.startsWith('big'))); assert.equal(s.routing.status().rows[0].total, 5, '256 MB in all'); assert.equal(s.routing.status().tooBig.length, 4);
+  } finally { await s.routing.stop(); }
+});
+
+test('play and stop reach every row that is on, in order, stamped with the time', async () => {
+  const s = setup(), a = await obsRow(s), b = await obsRow(s);
+  try {
+    const la = listen(a.port, a.key), lb = listen(b.port, b.key); await Promise.all([la.opened, lb.opened]); await until(() => la.got.length && lb.got.length);
+    await s.routing.set(b.id, { on: false }); assert.ok(await until(() => lb.got.some(m => m.type === 'config' && !m.on)));
+    s.routing.send(play(1)); s.routing.send({ type: 'stop', n: 2 }); assert.ok(await until(() => la.got.length === 3));
+    assert.equal(la.got[1].type + la.got[1].n + la.got[2].type + la.got[2].n, 'play1stop2'); assert.ok(Number.isFinite(la.got[1].at));
+    const t = JSON.parse((await req(a.port, '/api/route/time', { key: a.key })).body).t; assert.ok(t >= la.got[1].at && t - la.got[1].at < 2000, 'the same clock');
+    await sleep(50); assert.ok(!lb.got.some(m => m.type === 'play'), 'a row that is off hears nothing');
+    await s.routing.set(a.id, { volume: 0.25, method: 'live' }); assert.ok(await until(() => la.got.at(-1).type === 'config')); assert.equal(la.got.at(-1).volume + la.got.at(-1).method, '0.25live');
+    const n = la.got.length; s.routing.send(play(3)); await sleep(60); assert.ok(!la.got.slice(n).some(m => m.type === 'play'), 'Live gets the audio, not the messages');
+    s.routing.send({ type: 'stop', n: 4 });
+  } finally { await s.routing.stop(); }
+});
+
+test('what the window sends is rebuilt field by field', () => {
+  assert.equal(cleanEvent(null), null); assert.equal(cleanEvent({ type: 'next-sound' }), null); assert.equal(cleanEvent({ type: 'play', n: 1, id: '../x' }), null); assert.equal(cleanEvent({ type: 'play', n: 'x', id: 'rain' }), null);
+  const e = cleanEvent({ ...play(5, { volume: 9, max: -1, level: 99, file: 1, id: 'sound-aaa', v: { pitch: 'x', gain: 1e9, offset: -4 } }), key: 'secret', name: 'label', path: 'C:/x' });
+  assert.deepEqual(e, { type: 'play', n: 5, id: 'sound-aaa', file: true, level: 4, v: { pitch: 1, gain: 4, offset: 0 }, volume: 1, max: 0 });
+  const r = cleanEvent(play(6, { id: 'gen-1', layers: [{ type: 'tone', freq: 1e9, evil: 1 }] }));
+  assert.ok(r.layers.length === 1 && r.layers[0].freq <= 20000 && !('evil' in r.layers[0]) && !('name' in r));
+  assert.equal(cleanEvent(play(7, { layers: [] })), null); assert.equal(cleanEvent(play(8, { layers: 'x' })), null);
+  assert.deepEqual(cleanEvent({ type: 'stop', n: 9, x: 1 }), { type: 'stop', n: 9 });
+});
+
+test('the receiver’s report is numbers and known ids only', async () => {
+  const s = setup(), a = await obsRow(s);
+  try {
+    s.routing.offer(['sound-aaa', 'sound-bbb']); const l = listen(a.port, a.key); await l.opened; await until(() => s.routing.status().rows[0].online);
+    assert.equal((await req(a.port, '/api/route/status', { method: 'POST', key: a.key, body: { ready: 1, missed: ['sound-aaa', '<img src=x>', 'nope', 7], extra: '<b>' } })).status, 204);
+    const row = s.routing.status().rows[0]; assert.equal(row.ready, 1); assert.equal(row.total, 2); assert.deepEqual(row.missed, ['sound-aaa']);
+    await req(a.port, '/api/route/status', { method: 'POST', key: a.key, body: { ready: 1e9, missed: 'x' } }); assert.equal(s.routing.status().rows[0].ready, 2);
+    l.close(); assert.ok(await until(() => !s.routing.status().rows[0].online), 'offline when it goes');
+  } finally { await s.routing.stop(); }
+});
+
+test('the connection proves it is alive, and a receiver that stops reading is dropped without holding anything up', async () => {
+  const s = setup({ beatMs: 40, maxPending: 50000 }), a = await obsRow(s);
+  try {
+    const l = listen(a.port, a.key); await l.opened; assert.ok(await until(() => l.got.beats >= 3), 'beats: ' + l.got.beats); l.close();
+    const stuck = await new Promise(r => { const q = http.get({ host: '127.0.0.1', port: a.port, path: '/api/route/events', headers: { authorization: 'Bearer ' + a.key } }, res => { res.pause(); res.on('error', () => {}); r(q); }); });
+    const layers = Array(6).fill({ type: 'tone', freq: 500, dur: 0.1 }), t0 = Date.now(); for (let i = 1; i < 8000; i++) s.routing.send(cleanEvent(play(i, { id: 'gen-1', layers })));
+    assert.ok(Date.now() - t0 < 4000, 'sending never waits'); assert.ok(await until(() => !s.routing.status().rows[0].online, 4000), 'the stalled one is dropped'); stuck.destroy();
+  } finally { await s.routing.stop(); }
+});
+
+test('one receiver cannot use up the server', async () => {
+  const s = setup(), a = await obsRow(s), all = [];
+  try {
+    for (let i = 0; i < 6; i++) { const l = listen(a.port, a.key); all.push(l); await l.opened; }
+    assert.ok(await until(() => all.filter(l => !l.got.closed).length === 1), 'the newest connection of a row replaces the older ones');
+    const codes = []; for (let i = 0; i < 120; i++) codes.push((await req(a.port, '/api/route/time', { key: a.key })).status);
+    assert.ok(codes.includes(429), 'too many requests are refused');
+  } finally { all.forEach(l => l.close()); await s.routing.stop(); }
+});
+
+test('settings from an older or edited file load safely', async () => {
+  for (const bad of [null, 5, {}, { rows: 'x' }, { rows: [null, 5, { id: 1 }, { id: 'row-1', kind: 'phone' }, { id: 'row-2', kind: 'obs', volume: 'x', method: 'shell', where: 'internet', name: 5, on: 'yes', hash: 7 }] }]) {
+    const routing = createRouting({ staticDir: '.', load: () => bad, save: () => {}, soundInfo: () => null, readSound: () => null, port: 0 });
+    const rows = routing.status().rows; assert.ok(rows.length <= 1);
+    if (rows[0]) assert.deepEqual({ kind: rows[0].kind, volume: rows[0].volume, method: rows[0].method, where: rows[0].where, on: rows[0].on, linked: rows[0].linked }, { kind: 'obs', volume: 1, method: 'there', where: 'here', on: false, linked: false });
+  }
+  const s = setup(); for (let i = 0; i < 12; i++) try { s.routing.add('obs', 'here'); } catch { /* full */ } assert.equal(s.routing.status().rows.length, 8);
+  await assert.rejects(async () => s.routing.set('nope', { on: true })); assert.throws(() => s.routing.add('phone', 'here')); assert.throws(() => s.routing.link('nope'));
+  await s.routing.stop();
+});
+
+test('a port that is taken is reported and the app goes on', async () => {
+  const blocker = http.createServer(); await new Promise(r => blocker.listen(0, '127.0.0.1', r));
+  const s = setup({ port: blocker.address().port }); const id = s.routing.add('obs', 'here'); await s.routing.set(id, { on: true });
+  assert.equal(s.routing.status().running, false); assert.match(s.routing.status().error, /in use/); s.routing.send(play(1)); await s.routing.stop(); blocker.close();
+});
+
+test('only private addresses', () => {
+  for (const a of ['10.0.0.1', '172.16.0.1', '172.31.255.255', '192.168.1.5', '169.254.1.1', '100.64.0.1', '100.127.255.255', '127.0.0.1', '::ffff:192.168.1.5', '::1']) assert.ok(isPrivate(a), a);
+  for (const a of ['8.8.8.8', '172.15.0.1', '172.32.0.1', '192.169.0.1', '100.63.255.255', '100.128.0.1', '11.0.0.1', '0.0.0.0', '255.255.255.255', '224.0.0.1', '2001:db8::1', '::ffff:8.8.8.8', '', 'localhost', '10.0.0.1.evil.com', '010.0.0.1', '10.0.0', null]) assert.ok(!isPrivate(a), String(a));
+});
+
+// ---------- the player ----------
+test('clock: the fastest round trip wins; drift and a slow answer do not matter; a step is forgotten after a few samples', () => {
+  const c = new RouteClock(); assert.equal(c.ready, false);
+  c.sample(1000, 1010, 51005); assert.equal(c.ready, true); assert.equal(Math.round(c.age(51005, 1005)), 0);
+  c.sample(2000, 2900, 52800); assert.ok(Math.abs(c.age(53000, 3000)) < 1, 'a slow answer is ignored: ' + c.age(53000, 3000));
+  let offset = 50000; for (let i = 0; i < 400; i++) { offset += 30000 * 50e-6; const t = 10000 + i * 30000; c.sample(t, t + 8, t + 4 + offset); } // 3.3 hours at 50 ppm
+  const t = 10000 + 400 * 30000; assert.ok(Math.abs(c.age(t + offset, t)) < 20, 'drift: ' + c.age(t + offset, t));
+  for (let i = 0; i < 8; i++) c.sample(t + i * 10, t + i * 10 + 8, t + i * 10 + 4 + 900000); assert.ok(Math.abs(c.age(t + 900000, t)) < 5, 'after a step');
+  c.reset(); assert.equal(c.ready, false); c.sample(5, 1, 0); c.sample(NaN, 1, 0); c.sample(0, 1, 'x'); assert.equal(c.ready, false, 'nonsense is not a sample');
+});
+function player(over) {
+  const heard = [], reports = [], blobs = { 'sound-aaa': 'A', 'sound-bbb': 'B' }, clock = { t: 0 };
+  const p = new RoutePlayer({ now: () => clock.t, fetchSound: async s => { if (!blobs[s.id]) throw new Error('404'); return blobs[s.id] + s.ver; }, report: r => reports.push(r),
+    sound: { playAs: (target, max, v, volume) => { heard.push({ ...target, max, volume }); return sleep(1); }, stopReceived: () => heard.push('stop'), has: id => id === 'rain' }, wait: 60, ...over });
+  p.clock.sample(0, 0, 0);
+  return { p, heard, reports, blobs, clock };
+}
+const cfg = (o, list) => ({ type: 'config', on: true, volume: 0.5, method: 'there', sounds: (list || ['sound-aaa', 'sound-bbb']).map(id => ({ id, ver: '1', size: 10 })), ...o });
+
+test('player: plays what is ready, with the row volume, once', async () => {
+  const { p, heard, reports } = player();
+  await p.message(cfg()); assert.equal(reports.at(-1).ready, 2);
+  await p.message({ ...play(1, { id: 'sound-aaa', file: true, level: 0.5 }), at: 0 }); assert.deepEqual(heard[0], { id: 'sound-aaa', blob: 'A1', volume: 0.4, level: 0.5, max: 0 });
+  await p.message({ ...play(1, { id: 'sound-aaa', file: true }), at: 0 }); assert.equal(heard.length, 1, 'a repeated message');
+  await p.message({ ...play(2), at: 0 }); assert.equal(heard[1].id, 'rain');
+  await p.message({ ...play(3, { id: 'gen-1', layers: [{ type: 'tone', freq: 500, dur: 0.1 }] }), at: 0 }); assert.ok(heard[2].recipe.layers.length === 1);
+  for (const m of [null, 5, {}, { type: 'play' }, { ...play(4, { id: 'nope' }), at: 0 }, { ...play(5, { layers: [{}] }), at: 'x' }, { type: 'config', sounds: 'x' }, { type: '__proto__' }]) await p.message(m);
+  assert.equal(heard.filter(x => x !== 'stop').length, 3, 'nonsense plays nothing');
+});
+test('player: late, missing and off are skipped and reported, never queued', async () => {
+  const { p, heard, reports, clock, blobs } = player();
+  await p.message(cfg());
+  clock.t = 10000; await p.message({ ...play(1), at: 9600 }); assert.equal(heard.length, 1, '400 ms old still plays');
+  await p.message({ ...play(2), at: 9400 }); assert.equal(heard.length, 1, '600 ms old does not'); assert.deepEqual(reports.at(-1).missed, ['rain']);
+  await p.message({ ...play(3), at: 10400 }); assert.equal(heard.length, 2, 'a clock a little ahead is fine');
+  delete blobs['sound-aaa']; await p.message(cfg({ sounds: [{ id: 'sound-aaa', ver: '2', size: 9 }] })); await p.message({ ...play(4, { id: 'sound-aaa', file: true }), at: 10000 });
+  assert.equal(heard.length, 2, 'the old version never plays'); assert.ok(reports.at(-1).missed.includes('sound-aaa'));
+  await p.message(cfg({ on: false })); await p.message({ ...play(5), at: 10000 }); assert.equal(heard.length, 3); assert.equal(heard[2], 'stop', 'turning the row off stops it');
+  await p.message(cfg({ method: 'live' })); const n = heard.length; await p.message({ ...play(6), at: 10000 }); assert.equal(heard.length, n, 'Live: the audio itself arrives');
+  p.clock.reset(); await p.message(cfg()); await p.message({ ...play(7), at: 10000 }); assert.equal(heard.filter(x => x.id).length, 2, 'without a clock nothing can be called on time');
+});
+test('player: a sound that arrives within the wait plays; a stop in between cancels it', async () => {
+  let go; const slow = () => player({ fetchSound: () => new Promise(r => { go = () => r('late'); }) });
+  let x = slow(); x.p.message(cfg({}, ['sound-aaa'])); await sleep(5); let run = x.p.message({ ...play(1, { id: 'sound-aaa', file: true }), at: 0 }); await sleep(10); go(); await run; assert.equal(x.heard.length, 1);
+  x = slow(); x.p.message(cfg({}, ['sound-aaa'])); await sleep(5); run = x.p.message({ ...play(1, { id: 'sound-aaa', file: true }), at: 0 }); await sleep(5); await x.p.message({ type: 'stop', n: 2 }); go(); await run; assert.deepEqual(x.heard, ['stop']);
+  x = slow(); x.p.message(cfg({}, ['sound-aaa'])); await sleep(5); await x.p.message({ ...play(1, { id: 'sound-aaa', file: true }), at: 0 }); assert.ok(!x.heard.length && x.reports.at(-1).missed[0] === 'sound-aaa', 'too slow');
+});
+test('player: limits hold on the receiving side too', async () => {
+  const asked = []; const { p } = player({ fetchSound: async s => { asked.push(s.id); return 'x'; } });
+  await p.message(cfg({ sounds: [{ id: 'huge-0001', ver: '1', size: 61 * 1024 * 1024 }, { id: '../../x', ver: '1', size: 5 }, { id: 'no-size-1', ver: '1' }, ...Array.from({ length: 9 }, (_, i) => ({ id: 'big-00000' + i, ver: '1', size: 50 * 1024 * 1024 }))] }));
+  assert.deepEqual(asked, ['big-000000', 'big-000001', 'big-000002', 'big-000003', 'big-000004']);
+  asked.length = 0; await p.message(cfg({ sounds: [{ id: 'big-000000', ver: '1', size: 50 * 1024 * 1024 }] })); assert.deepEqual(asked, [], 'what is held is not fetched again'); assert.equal(p.held.size, 1, 'and the rest is let go');
+});
+test('player: losing the sender silences everything', () => {
+  const { p, heard } = player(); p.lost(); assert.deepEqual(heard, ['stop']); assert.equal(p.clock.ready, false, 'and its clock is measured again');
+});

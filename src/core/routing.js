@@ -1,0 +1,233 @@
+/* Sound routing: the server that OBS (a Browser Source) and linked Scriptys connect to. Separate from Remote Link on purpose: a routing key
+   must never be worth anything there, not even to an older version of this app. Pure Node, no dependencies. Runs in the main process. */
+'use strict';
+const http = require('http');
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+const net = require('net');
+const K = require('./scriptkit.js');
+const W = require('./wav.js');
+const { lanNets, HOST_OK, sha } = require('./remote.js');
+const { SOUND_ID, MAX_SOUND, MAX_ALL } = require('../route/player.js');
+
+const PORT = 47831, MAX_ROWS = 8, MAX_SOUNDS = 500;
+const STATIC = {
+  '/route/': ['route/index.html', 'text/html; charset=utf-8'],
+  '/route/route.js': ['route/route.js', 'text/javascript; charset=utf-8'],
+  '/route/player.js': ['route/player.js', 'text/javascript; charset=utf-8'],
+  '/scriptkit.js': ['core/scriptkit.js', 'text/javascript; charset=utf-8'],
+  '/sfx.js': ['sfx.js', 'text/javascript; charset=utf-8'],
+};
+const CSP = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; media-src blob:";
+const num = (v, lo, hi, def) => (typeof v === 'number' && Number.isFinite(v) ? Math.max(lo, Math.min(hi, v)) : def);
+const name = v => (typeof v === 'string' ? v : '').replace(/[^\p{L}\p{N} .,'()_-]/gu, '').trim().slice(0, 40);
+
+/** This PC, the local network, or Tailscale. Nothing on the internet is ever contacted or answered. */
+function isPrivate(a) {
+  a = String(a == null ? '' : a).replace(/^::ffff:/i, '');
+  if (a === '::1') return true;
+  if (!net.isIPv4(a) || /(^|\.)0\d/.test(a)) return false;
+  const [x, y] = a.split('.').map(Number);
+  return x === 10 || x === 127 || (x === 172 && y >= 16 && y <= 31) || (x === 192 && y === 168) || (x === 169 && y === 254) || (x === 100 && y >= 64 && y <= 127);
+}
+
+/** What the window may announce, rebuilt field by field: no names, no labels, no paths. null: not something to send. */
+function cleanEvent(m) {
+  if (!m || typeof m !== 'object' || !Number.isSafeInteger(m.n) || m.n < 0) return null;
+  if (m.type === 'stop') return { type: 'stop', n: m.n };
+  if (m.type !== 'play' || typeof m.id !== 'string' || !SOUND_ID.test(m.id)) return null;
+  const v = m.v && typeof m.v === 'object' ? m.v : {};
+  const e = { type: 'play', n: m.n, id: m.id, v: { pitch: num(v.pitch, 0.25, 4, 1), gain: num(v.gain, 0, 4, 1), offset: num(v.offset, 0, 1, 0) }, volume: num(m.volume, 0, 1, 0), max: num(m.max, 0, 3600, 0) };
+  if (m.file) Object.assign(e, { file: true, level: num(m.level, 0, 4, 1) });
+  else if ('layers' in m) { try { e.layers = K.sanitizeRecipe({ layers: m.layers }).layers; } catch { return null; } }
+  return e;
+}
+
+function createRouting({ staticDir, load, save, soundInfo, readSound, onStatus = () => {}, port: forced, beatMs = 1500, maxPending = 1024 * 1024 }) {
+  const raw = load() || {};
+  const cfg = {
+    port: Number.isInteger(raw.port) && raw.port >= 1024 && raw.port <= 65535 ? raw.port : PORT,
+    rows: (Array.isArray(raw.rows) ? raw.rows : []).filter(r => r && typeof r === 'object' && typeof r.id === 'string' && SOUND_ID.test(r.id) && r.kind === 'obs').slice(0, MAX_ROWS)
+      .map(r => ({ id: r.id, kind: r.kind, name: name(r.name) || 'OBS', where: r.where === 'lan' ? 'lan' : 'here', on: r.on === true, volume: num(r.volume, 0, 1, 1), method: r.method === 'live' ? 'live' : 'there',
+        hash: typeof r.hash === 'string' && /^[0-9a-f]{64}$/.test(r.hash) ? r.hash : '' })),
+  };
+  let server = null, host = '', port = 0, error = '', offered = new Map(), tooBig = [], queue = Promise.resolve();
+  const sockets = new Set(), conns = new Map(), reports = new Map(), rates = new Map(); // by row id
+  const store = () => save({ port: cfg.port, rows: cfg.rows });
+  const row = id => { const r = cfg.rows.find(x => x.id === id); if (!r) throw new Error('That link no longer exists.'); return r; };
+  const clock = () => performance.now(); // never set back or forward, unlike the time of day
+
+  function find(req) {
+    const h = req.headers.authorization || '';
+    if (!h.startsWith('Bearer ') || h.length > 200) return null;
+    const given = sha(h.slice(7));
+    return cfg.rows.find(r => r.hash && crypto.timingSafeEqual(Buffer.from(r.hash, 'hex'), given)) || null;
+  }
+  function allow(id) {
+    const t = Date.now(), r = rates.get(id) || { t, n: 0 };
+    if (t - r.t >= 1000) { r.t = t; r.n = 0; }
+    rates.set(id, r);
+    return ++r.n <= 100;
+  }
+  function send(res, code, body, type, extra) {
+    res.writeHead(code, { ...(code === 204 ? {} : { 'Content-Type': type || 'application/json' }), 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY', ...extra });
+    res.end(body == null ? '' : typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body));
+  }
+  function readJSON(req) {
+    return new Promise((resolve, reject) => {
+      let size = 0; const c = [];
+      req.on('data', d => { size += d.length; if (size > 65536) { reject(new Error('too large')); req.destroy(); } else c.push(d); });
+      req.on('end', () => { try { const v = JSON.parse(Buffer.concat(c).toString('utf8')); if (!v || typeof v !== 'object') throw 0; resolve(v); } catch { reject(new Error('bad json')); } });
+      req.on('error', reject);
+    });
+  }
+  const configOf = r => ({ type: 'config', on: r.on, volume: r.volume, method: r.method, sounds: [...offered].map(([id, s]) => ({ id, ver: s.ver, size: s.size })) });
+  function write(id, text) {
+    const c = conns.get(id);
+    if (!c) return;
+    if (c.res.writableLength > maxPending) return drop(id); // it stopped reading: nothing waits for it
+    c.res.write(text);
+  }
+  function drop(id) {
+    const c = conns.get(id);
+    if (!c) return;
+    conns.delete(id); reports.delete(id);
+    clearInterval(c.beat); c.res.destroy();
+    onStatus();
+  }
+
+  async function handle(req, res) {
+    if (!isPrivate(req.socket.remoteAddress)) return send(res, 403, { error: 'Only from this network' });
+    const h = String(req.headers.host || '');
+    if (!HOST_OK.test(h)) return send(res, 421, { error: 'Bad host' });
+    if (req.headers.origin && req.headers.origin !== 'http://' + h) return send(res, 403, { error: 'Cross-origin requests are not allowed' });
+    const p = new URL(req.url, 'http://localhost').pathname;
+    if (req.method === 'GET' && Object.hasOwn(STATIC, p)) {
+      const [file, type] = STATIC[p];
+      return fs.readFile(path.join(staticDir, file), (err, data) => (err ? send(res, 404, 'Not found', 'text/plain') : send(res, 200, data, type, type.startsWith('text/html') ? { 'Content-Security-Policy': CSP } : {})));
+    }
+    if (!p.startsWith('/api/route/')) return send(res, 404, { error: 'Not found' });
+    const r = find(req);
+    if (!r) return send(res, 401, { error: 'Not linked' });
+    if (!allow(r.id)) return send(res, 429, { error: 'Slow down' });
+    if (req.method === 'GET' && p === '/api/route/time') return send(res, 200, { t: clock() });
+    if (req.method === 'GET' && p === '/api/route/events') {
+      drop(r.id); // one connection per link: the newest
+      res.writeHead(200, { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+      req.socket.setNoDelay(true);
+      const c = { res, beat: setInterval(() => write(r.id, '\n'), beatMs) };
+      conns.set(r.id, c);
+      res.on('error', () => {});
+      res.on('close', () => { if (conns.get(r.id) === c) drop(r.id); });
+      res.write(JSON.stringify(configOf(r)) + '\n');
+      return onStatus();
+    }
+    const m = /^\/api\/route\/sound\/([^/]+)$/.exec(p);
+    if (req.method === 'GET' && m) {
+      const s = offered.get(m[1]), now = s && soundInfo(m[1]);
+      if (!s || !now || now.ver !== s.ver) return send(res, 404, { error: 'Not found' });
+      let wav;
+      try { wav = readSound(m[1]); W.check(wav); } catch { return send(res, 404, { error: 'Not found' }); }
+      return send(res, 200, wav, 'audio/wav');
+    }
+    if (req.method === 'POST' && p === '/api/route/status') {
+      if (!String(req.headers['content-type'] || '').startsWith('application/json')) return send(res, 415, { error: 'JSON only' });
+      let b; try { b = await readJSON(req); } catch { return send(res, 400, { error: 'Bad request' }); }
+      const known = id => typeof id === 'string' && (offered.has(id) || K.BUILTIN_SOUNDS.some(x => x.id === id));
+      if (conns.has(r.id)) reports.set(r.id, { ready: Math.round(num(b.ready, 0, offered.size, 0)), missed: (Array.isArray(b.missed) ? b.missed : []).filter(known).slice(0, 20) });
+      onStatus();
+      return send(res, 204);
+    }
+    return send(res, 404, { error: 'Not found' });
+  }
+
+  function listen(at) {
+    return new Promise(resolve => {
+      const s = http.createServer((req, res) => handle(req, res).catch(() => { if (!res.headersSent) send(res, 500, { error: 'Server error' }); }));
+      s.on('connection', k => { sockets.add(k); k.on('close', () => sockets.delete(k)); });
+      s.maxConnections = 64; s.headersTimeout = 10000; s.requestTimeout = 15000; s.keepAliveTimeout = 5000;
+      s.once('error', e => { error = e.code === 'EADDRINUSE' ? 'Port ' + cfg.port + ' is already in use. Pick another port.' : e.message; resolve(); });
+      s.listen(forced != null ? forced : cfg.port, at, () => { server = s; host = at; port = s.address().port; error = ''; resolve(); });
+    });
+  }
+  function close() {
+    return new Promise(resolve => {
+      for (const id of [...conns.keys()]) drop(id);
+      if (!server) return resolve();
+      const s = server; server = null; host = ''; port = 0;
+      s.close(() => resolve());
+      for (const k of sockets) k.destroy();
+    });
+  }
+  /** Listen exactly where the rows need it: nowhere, on this PC only, or on the network. */
+  function sync() {
+    queue = queue.then(async () => {
+      const need = cfg.rows.some(r => r.on && r.where === 'lan') ? '0.0.0.0' : cfg.rows.some(r => r.on) ? '127.0.0.1' : '';
+      if (need !== host) { await close(); error = ''; if (need) await listen(need); }
+      onStatus();
+    });
+    return queue;
+  }
+
+  return {
+    sync,
+    stop() { queue = queue.then(close); return queue; },
+    add(kind, where) {
+      if (kind !== 'obs') throw new Error('Unknown kind of link.');
+      if (cfg.rows.length >= MAX_ROWS) throw new Error('There are already ' + MAX_ROWS + ' links.');
+      const r = { id: 'row-' + crypto.randomUUID(), kind, name: where === 'lan' ? 'OBS, other PC' : 'OBS on this PC', where: where === 'lan' ? 'lan' : 'here', on: false, volume: 1, method: 'there', hash: '' };
+      cfg.rows.push(r); store();
+      return r.id;
+    },
+    async set(id, patch) {
+      const r = row(id);
+      if (typeof patch.on === 'boolean') r.on = patch.on;
+      if (typeof patch.volume === 'number') r.volume = num(patch.volume, 0, 1, r.volume);
+      if (patch.method === 'live' || patch.method === 'there') r.method = patch.method;
+      if (typeof patch.name === 'string') r.name = name(patch.name) || r.name;
+      store();
+      write(id, JSON.stringify(configOf(r)) + '\n');
+      await sync();
+    },
+    async remove(id) { row(id); cfg.rows = cfg.rows.filter(r => r.id !== id); store(); drop(id); rates.delete(id); await sync(); },
+    /** A fresh address for one row. The old one stops working. Goes to the clipboard, never to the window. */
+    link(id) {
+      const r = row(id), key = crypto.randomBytes(32).toString('base64url');
+      r.hash = sha(key).toString('hex'); store(); drop(id);
+      const at = r.where === 'lan' ? (lanNets(port || cfg.port)[0] || {}).url : 'http://127.0.0.1:' + (port || cfg.port) + '/';
+      if (!at) throw new Error('No network connection found.');
+      return at + 'route/#' + key;
+    },
+    async setPort(p) { if (!Number.isInteger(p) || p < 1024 || p > 65535) throw new Error('Use a port from 1024 to 65535.'); cfg.port = p; store(); queue = queue.then(close); await sync(); },
+    /** The sounds of the open script, most urgent first. Receivers fetch them ahead of time. */
+    offer(ids) {
+      const next = new Map(), big = [];
+      let total = 0;
+      for (const id of Array.isArray(ids) ? ids : []) {
+        if (typeof id !== 'string' || !SOUND_ID.test(id) || next.has(id) || next.size >= MAX_SOUNDS) continue;
+        const s = soundInfo(id);
+        if (!s) continue;
+        if (s.size > MAX_SOUND || total + s.size > MAX_ALL) { if (!big.includes(id)) big.push(id); continue; }
+        total += s.size; next.set(id, { ver: s.ver, size: s.size });
+      }
+      const same = JSON.stringify([...next]) === JSON.stringify([...offered]) && JSON.stringify(big) === JSON.stringify(tooBig);
+      offered = next; tooBig = big;
+      if (same) return;
+      for (const r of cfg.rows) write(r.id, JSON.stringify(configOf(r)) + '\n');
+      onStatus();
+    },
+    /** e: from cleanEvent. Never waits for anyone. */
+    send(e) {
+      if (!e) return;
+      const text = JSON.stringify({ ...e, at: clock() }) + '\n';
+      for (const r of cfg.rows) if (r.on && r.method === 'there') write(r.id, text);
+    },
+    status() {
+      return { running: !!server, host, port: port || cfg.port, configuredPort: cfg.port, error, tooBig: [...tooBig],
+        rows: cfg.rows.map(({ hash, ...r }) => ({ ...r, linked: !!hash, online: conns.has(r.id), total: offered.size, ready: 0, missed: [], ...reports.get(r.id) })) };
+    },
+  };
+}
+
+module.exports = { createRouting, cleanEvent, isPrivate, PORT };
