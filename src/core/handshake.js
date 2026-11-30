@@ -16,7 +16,7 @@ const isNonce = v => typeof v === 'string' && /^[\w-]{22}$/.test(v);
 function keys(code, c, s) {
   return new Promise((resolve, reject) => crypto.scrypt(code, 'scripty-link|' + c + '|' + s, 64, { N: 16384, r: 8, p: 1 }, (e, k) => (e ? reject(e) : resolve({ mac: k.subarray(0, 32), enc: k.subarray(32) }))));
 }
-const proof = (mac, who, c, s) => crypto.createHmac('sha256', mac).update(who + '|' + c + '|' + s).digest('base64url');
+const proof = (mac, who) => crypto.createHmac('sha256', mac).update(who) /* the key already depends on both random values */.digest('base64url');
 const same = (a, b) => typeof a === 'string' && typeof b === 'string' && Buffer.byteLength(a) === Buffer.byteLength(b) && crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
 function seal(enc, o) {
   const iv = crypto.randomBytes(12), x = crypto.createCipheriv('aes-256-gcm', enc, iv), body = Buffer.concat([x.update(JSON.stringify(o), 'utf8'), x.final()]);
@@ -27,7 +27,8 @@ function open(enc, box) {
   x.setAuthTag(b.subarray(12, 28));
   return JSON.parse(Buffer.concat([x.update(b.subarray(28)), x.final()]).toString('utf8'));
 }
-/** A sender shows it knows this link before it is given the key. It stores only the key's hash, which is enough. */
-const hello = (hashHex, id, n) => crypto.createHmac('sha256', Buffer.from(hashHex, 'hex')).update('scripty-hello|' + id + '|' + n).digest('base64url');
+/** A link's connection: TLS with the shared key. Each side proves it has the key and neither sends it, so a machine in between learns nothing. */
+const TLS = { ciphers: 'ECDHE-PSK-CHACHA20-POLY1305', minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2' };
+const psk = key => crypto.createHash('sha256').update(key).digest();
 
-module.exports = { newCode, cleanCode, nonce, isNonce, keys, proof, same, seal, open, hello, CODE_LENGTH };
+module.exports = { newCode, cleanCode, nonce, isNonce, keys, proof, same, seal, open, psk, TLS, CODE_LENGTH };

@@ -438,7 +438,7 @@ async function smokeLink(errors) {
   const wait = ms => new Promise(r => setTimeout(r, ms)), js = c => win.webContents.executeJavaScript(c), until = async (f, ms) => { for (const t = Date.now(); Date.now() - t < ms; await wait(30)) if (await f()) return true; return false; };
   const wav = Buffer.from(W.encode([Float32Array.from({ length: 48000 }, (_, i) => 0.5 * Math.sin(i / 8))], 48000)), f = dataPath('other.wav'); fs.writeFileSync(f, wav);
   let saved = null; const pressed = [];
-  const other = createRouting({ staticDir: path.join(__dirname, 'src'), load: () => saved, save: r => { saved = r; }, soundInfo: id => (id === 'other-snd-1' ? { ver: '1', size: wav.length } : null), soundFile: () => f, onCommand: t => pressed.push(t), port: 0, findPort: SMOKE_FIND, pcName: 'OTHER-PC <b id=evil5>' });
+  const other = createRouting({ staticDir: path.join(__dirname, 'src'), load: () => saved, save: r => { saved = r; }, soundInfo: id => (id === 'other-snd-1' ? { ver: '1', size: wav.length } : null), soundFile: () => f, encrypt: k => ({ k }), decrypt: o => o.k, onCommand: t => pressed.push(t), port: 0, findPort: SMOKE_FIND, pcName: 'OTHER-PC <b id=evil5>' });
   try {
     // this window receives
     const { code } = await other.pairOpen(); await js('setView("routing")');
@@ -454,6 +454,9 @@ async function smokeLink(errors) {
     other.send(cleanEvent({ type: 'play', n: 1, id: 'other-snd-1', file: true, level: 1, v: { pitch: 1, gain: 1, offset: 0 }, volume: 1, max: 0 }));
     if (!(await until(() => js('window.__rx.some(x => x[0] === "playAs" && x[2] === ' + wav.length + ' && Math.abs(x[3] - 0.5) < 0.001)'), 3000))) errors.push('link: the sound did not play here: ' + JSON.stringify(await js('window.__rx')));
     if (routing.status().rows.length) errors.push('link: a received sound made a row'); other.send({ type: 'stop', n: 2 }); if (!(await until(() => js('window.__rx.some(x => x[0] === "stopReceived")'), 2000))) errors.push('link: Stop did not arrive');
+    // messages are taken in the order they came, however long the clock takes
+    const order = await js('(async () => { const log = [], was = rxClock; let k = 0; rxClock = () => sleep(k++ ? 1 : 120); rxPlayers.set("t", { clock: { ready: false }, message: m => { log.push(m.k); }, lost() { log.push("lost"); } }); rxEvent("t", { type: "config", k: 1 }); rxEvent("t", { type: "config", k: 2 }); rxEvent("t", { type: "stop", k: 3 }); rxEvent("t", { type: "lost" }); await sleep(500); rxClock = was; rxPlayers.delete("t"); return log.join(); })()');
+    if (order !== '1,2,3,lost') errors.push('link: messages were taken out of order: ' + order);
     // a received sound is never sent on
     await js('window.__out = 0; { const was = Sound.onRouted(null); Sound.onRouted(m => { if (m.type === "play") window.__out++; was && was(m); }); } true'); other.send(cleanEvent({ type: 'play', n: 3, id: 'rain', v: { pitch: 1, gain: 1, offset: 0 }, volume: 1, max: 0 }));
     await until(() => js('window.__rx.some(x => x[1] === "rain")'), 2000); if (await js('window.__out')) errors.push('link: a received sound was sent on');
@@ -477,6 +480,7 @@ async function smokeLink(errors) {
       await js('setView("routing")'); const box = '[data-route="' + routing.status().rows[0].id + '"]'; if (!(await js('/STUDIO/.test(document.querySelector(' + JSON.stringify(box) + ').textContent)'))) errors.push('link: the row is not on the page');
       await js('document.querySelector(' + JSON.stringify(box + ' [data-route-set=keys]') + ').click()'); if (!(await until(() => routing.status().rows[0].keys === false, 2000))) errors.push('link: “its keys work here” does not turn off');
     } finally { there.stop(); }
+    if (!(config.remote.routing.rows[0].key || {}).enc) errors.push('link: the sender does not keep the key encrypted');
     await js('routeRemove(' + JSON.stringify(routing.status().rows[0].id) + ')');
   } catch (e) { errors.push('link e2e: ' + e.message); } finally { await other.stop(); routeLink.stop(); await routing.stop(); }
 }
@@ -570,6 +574,7 @@ function initRouting() {
     soundInfo: id => { try { const s = fs.statSync(file(id)); return { ver: s.mtimeMs.toString(36) + '-' + s.size.toString(36), size: s.size }; } catch { return null; } },
     soundFile: file,
     onStatus: () => { if (win && !win.isDestroyed()) win.webContents.send('route:status', routing.status()); },
+    encrypt: k => (safeStorage.isEncryptionAvailable() ? encKey(k) : null), decrypt: decKey,
     onCommand: type => { if (win && !win.isDestroyed()) win.webContents.send('remote:command', { type }); },
     ...(SMOKE ? { port: 0, findPort: SMOKE_FIND } : {}),
   });

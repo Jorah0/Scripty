@@ -51,10 +51,11 @@ function rxPlayer(id) {
   return rxPlayers.get(id);
 }
 async function rxClock(id) { const p = rxPlayer(id), t = performance.now(); try { const theirs = await api.rxTime(id); p.clock.sample(t, performance.now(), theirs); } catch { /* it just went */ } }
+/** Never waits before handing a message on: an older list must not overtake a newer one. */
 async function rxEvent(id, m) {
   const p = rxPlayer(id);
   if (m.type === 'lost') return p.lost();
-  if (m.type === 'config' && !p.clock.ready) for (let i = 0; i < 3; i++) await rxClock(id);
+  if (m.type === 'config' && !p.clock.ready) (async () => { for (let i = 0; i < 3; i++) await rxClock(id); })();
   return p.message(m);
 }
 function gotRx(s) {
@@ -66,7 +67,7 @@ function gotRx(s) {
 const rxVolume = async (id, v) => gotRx(await api.rxVolume(id, v));
 const rxDisconnect = async id => gotRx(await api.rxDisconnect(id));
 function rxKeysTo(id) { state.settings.keysTo = rxState.links.some(l => l.id === id) ? id : ''; saveSettings(); }
-const rxWord = l => (l.removed ? 'The other PC removed this link' : l.online ? 'Connected' : 'Offline: looking for it') + (l.kept ? '' : ' · until Scripty closes');
+const rxWord = l => (l.refused ? 'The other PC refuses this link: it was probably removed there' : l.online ? 'Connected' : 'Offline: looking for it') + (l.kept ? '' : ' · until Scripty closes');
 const showCode = c => c.slice(0, 5) + '-' + c.slice(5);
 const rxHTML = () => '<div class="card"><h3>' + ic('share') + 'Another Scripty</h3>' +
   '<div class="hint"><b>To send from this PC:</b> let the other one connect, then type the code there. <b>To play sounds here:</b> find the PC that is sending and type its code.</div>' +
@@ -76,7 +77,7 @@ const rxHTML = () => '<div class="card"><h3>' + ic('share') + 'Another Scripty</
   rxFound.map(f => '<div class="list-row"><div class="meta"><b>' + esc(f.name) + '</b><span>Type the code it shows</span></div><input class="input" data-rx-code="' + esc(f.id) + '" maxlength="14" placeholder="ABCDE-12345" autocomplete="off" style="width:140px" aria-label="Code shown on ' + esc(f.name) + '"><button class="btn sm primary" data-action="rx-pair" data-id="' + esc(f.id) + '">Connect</button></div>').join('') +
   rxState.links.map(l => '<div class="list-row" data-rx="' + esc(l.id) + '"><div class="meta"><b>Playing sounds from ' + esc(l.name) + '</b><span>' + esc(rxWord(l)) + '</span></div><input type="range" min="0" max="1" step="0.05" value="' + Number(l.volume) + '" data-rx-volume="' + esc(l.id) + '" style="width:110px" aria-label="Volume of ' + esc(l.name) + '"><button class="btn sm danger" data-action="rx-disconnect" data-id="' + esc(l.id) + '">Disconnect</button></div>').join('') +
   (rxState.links.length ? '<div class="row gap"><label class="hint" for="rx-keys">My Next, Replay and Stop keys control</label><select class="input" id="rx-keys" style="width:200px">' + opts(['', ...rxState.links.map(l => l.id)], state.settings.keysTo || '', ['This Scripty', ...rxState.links.map(l => l.name)]) + '</select></div>' : '') +
-  '<div class="hint">A link lets the other PC hear these sounds and, if you allow it, press Next, Replay and Stop. It can never read scripts, settings or keys, or use AI. Messages are not encrypted on your network, so use it on one you trust.</div></div>';
+  '<div class="hint">A link lets the other PC hear these sounds and, if you allow it, press Next, Replay and Stop. It can never read scripts, settings or keys, or use AI. The connection is encrypted, and only a PC that was given the code can make it.</div></div>';
 function startRouting() {
   api.onRxEvent((id, m) => { rxEvent(id, m).catch(() => {}); });
   api.onRxStatus(gotRx);

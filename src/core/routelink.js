@@ -2,6 +2,7 @@
    Everything that arrives is rebuilt field by field; sounds stay in memory and must be WAVs. */
 'use strict';
 const http = require('http');
+const https = require('https');
 const dgram = require('dgram');
 const os = require('os');
 const crypto = require('crypto');
@@ -33,12 +34,14 @@ function broadcasts() {
   return [...out];
 }
 
-/** One request to a machine of this network. Never follows a redirect, never reads more than it was told to expect. */
-function ask({ address, port }, { method = 'GET', path, key, body, max = 65536, ms = 5000 }) {
+/** A link's own connection: encrypted, and only to a machine that has its key. */
+const secure = l => ({ ...H.TLS, agent: false, pskCallback: () => ({ psk: H.psk(l.key), identity: l.id }), checkServerIdentity: () => undefined });
+/** One request to a machine of this network, inside the link's connection when there is one. Never follows a redirect, never reads more than it was told to expect. */
+function ask({ address, port }, { method = 'GET', path, as, body, max = 65536, ms = 5000 }) {
   return new Promise((resolve, reject) => {
     if (!isPrivate(address) || !okPort(port)) return reject(new Error('Not an address of this network.'));
     const data = body ? JSON.stringify(body) : null;
-    const q = http.request({ host: address, port, path, method, agent: false, headers: { ...(key ? { Authorization: 'Bearer ' + key } : {}), ...(data ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) } : {}) } }, res => {
+    const q = (as ? https : http).request({ ...(as ? secure(as) : { agent: false }), host: address, port, path, method, headers: { ...(data ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) } : {}) } }, res => {
       const c = []; let n = 0;
       res.on('data', d => { n += d.length; if (n > max) { q.destroy(new Error('The other PC sent too much.')); } else c.push(d); });
       res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(c) }));
@@ -74,7 +77,7 @@ function cleanMessage(m) {
 
 function createRouteLink({ load, save, encrypt, decrypt, onEvent = () => {}, onStatus = () => {}, pcName = os.hostname(), findPort = FIND_PORT, targets = broadcasts, findMs = 1500, retryMs = 2000, silenceMs = 4500 }) {
   const links = new Map(), found = new Map();
-  let stopped = false;
+  let stopped = false, loading = Promise.resolve();
   for (const l of Array.isArray(load()) ? load() : []) {
     if (!l || typeof l !== 'object' || typeof l.id !== 'string' || !SOUND_ID.test(l.id) || !isPrivate(l.address) || !okPort(l.port) || !l.key || links.size >= MAX_LINKS) continue;
     let key = ''; try { key = decrypt(l.key); } catch { /* made on another PC or account: cannot be used here */ }
@@ -92,8 +95,8 @@ function createRouteLink({ load, save, encrypt, decrypt, onEvent = () => {}, onS
       s.on('error', end);
       s.on('message', (b, from) => {
         let m = null; try { m = b.length <= 500 ? JSON.parse(b.toString('utf8')) : null; } catch { return; }
-        if (!m || m.scripty !== 1 || m.find !== n || !okPort(m.port) || !isPrivate(from.address) || got.length >= 20 || got.some(x => x.address === from.address && x.port === m.port)) return;
-        got.push({ address: from.address, port: m.port, name: name(m.name) || 'Scripty' });
+        if (!m || m.scripty !== 1 || m.find !== n || !(okPort(m.port) || okPort(m.link)) || !isPrivate(from.address) || got.length >= 20 || got.some(x => x.address === from.address && x.port === m.port)) return;
+        got.push({ address: from.address, port: m.port, link: m.link, name: name(m.name) || 'Scripty' });
       });
       s.bind(0, () => {
         try { s.setBroadcast(true); } catch { /* then the direct targets only */ }
@@ -105,32 +108,31 @@ function createRouteLink({ load, save, encrypt, decrypt, onEvent = () => {}, onS
   }
   const remember = x => { const id = 'found-' + crypto.randomUUID(); found.set(id, x); while (found.size > 100) found.delete(found.keys().next().value); return { id, name: x.name }; };
 
-  async function proves(l, where) {
-    const n = H.nonce(), r = await askJSON(where, { method: 'POST', path: '/api/route/hello', body: { id: l.id, n }, ms: 3000 });
-    if (r.status === 404) return 'unknown';
-    return r.status === 200 && H.same(r.body.proof, H.hello(crypto.createHash('sha256').update(l.key).digest('hex'), l.id, n)) ? 'yes' : 'no';
-  }
-  /** One connection, from proof to silence. Resolves when it is over. */
-  async function listen(l) {
-    const p = await proves(l, at(l));
-    if (p === 'unknown') { l.removed = true; return; }
-    if (p !== 'yes' || l.over) return;
-    await new Promise(resolve => {
-      const q = l.req = http.get({ host: l.address, port: l.port, path: '/api/route/events', agent: false, headers: { Authorization: 'Bearer ' + l.key } });
-      let heard = Date.now(), buf = '';
+  /** One connection, until it ends. The handshake proves both sides and encrypts everything; where: an address to try. */
+  function listen(l, where) {
+    return new Promise(resolve => {
+      let q, was = false, heard = Date.now(), buf = '', lists = { t: 0, n: 0 };
+      try { q = l.req = https.get({ ...secure(l), host: where.address, port: where.port, path: '/api/route/events' }); } catch { return resolve(false); }
       const watch = setInterval(() => { if (Date.now() - heard > silenceMs) q.destroy(); }, Math.min(500, silenceMs / 4));
-      const end = () => { clearInterval(watch); if (l.req === q) l.req = null; resolve(); };
-      q.on('error', () => {}); q.on('close', end);
+      q.on('error', e => { if (!was && e.code === 'EPROTO') l.refused = true; });
+      q.on('close', () => { clearInterval(watch); if (l.req === q) l.req = null; if (was) { l.online = false; onEvent(l.id, { type: 'lost' }); } resolve(was); });
       q.on('response', res => {
-        if (res.statusCode !== 200) { if (res.statusCode === 401) l.removed = true; return q.destroy(); }
-        l.online = true; l.removed = false; onStatus();
+        if (res.statusCode !== 200) return q.destroy();
+        was = l.online = true; l.refused = false;
+        if (l.address !== where.address || l.port !== where.port) { l.address = where.address; l.port = where.port; store(); }
+        onStatus();
         res.setEncoding('utf8');
         res.on('error', () => {});
         res.on('data', d => {
           heard = Date.now(); buf += d;
           const lines = buf.split('\n'); buf = lines.pop();
           if (buf.length > MAX_LINE || lines.some(x => x.length > MAX_LINE)) return q.destroy();
-          for (const t of lines) if (t) { let m = null; try { m = cleanMessage(JSON.parse(t)); } catch { continue; } if (!m) continue; if (m.type === 'config') l.sounds = m.sounds; if (m.type !== 'replaced') onEvent(l.id, m); }
+          for (const t of lines) if (t) {
+            let m = null; try { m = cleanMessage(JSON.parse(t)); } catch { continue; }
+            if (!m) continue;
+            if (m.type === 'config') { const now = Date.now(); if (now - lists.t >= 1000) lists = { t: now, n: 0 }; if (++lists.n > 20) return q.destroy(); l.sounds = m.sounds; }
+            if (m.type !== 'replaced') onEvent(l.id, m);
+          }
         });
         res.on('end', () => q.destroy());
       });
@@ -140,15 +142,14 @@ function createRouteLink({ load, save, encrypt, decrypt, onEvent = () => {}, onS
     if (l.running) return;
     l.running = true;
     for (let fails = 0; !l.over && !stopped;) {
-      let was = false;
-      try { await listen(l); was = l.online; } catch { /* not reachable */ }
-      if (l.online || was) { l.online = false; onEvent(l.id, { type: 'lost' }); }
+      const was = await listen(l, at(l));
       onStatus();
       if (l.over || stopped) break;
       fails = was ? 0 : fails + 1;
       await sleep(Math.min(retryMs * Math.max(1, fails), retryMs * 8));
-      if (!l.over && !stopped && !l.removed && fails >= 1 && fails % 2 === 1) { // it may have a new address: only the PC that knows this link answers, and it proves it again before the key is sent
-        for (const x of await search(l.id)) { try { if (await proves(l, x) === 'yes') { l.address = x.address; l.port = x.port; store(); break; } } catch { /* not that one */ } }
+      if (fails % 2 === 1 && !l.over && !stopped) for (const x of await search(l.id)) { // it may have a new address: only the PC with the key can answer there
+        if (l.over || stopped || !okPort(x.link) || (x.address === l.address && x.link === l.port)) continue;
+        if (await listen(l, { address: x.address, port: x.link })) break;
       }
     }
     l.running = false;
@@ -171,37 +172,38 @@ function createRouteLink({ load, save, encrypt, decrypt, onEvent = () => {}, onS
       if (a.status === 404) throw new Error('The other PC is not waiting for a link. Press “Let another Scripty connect” there.');
       if (a.status !== 200 || !H.isNonce(a.body.s) || typeof a.body.id !== 'string') throw new Error('The other PC did not answer as Scripty does.');
       const k = await H.keys(code, c, a.body.s);
-      const b = await askJSON(where, { method: 'POST', path: '/api/route/pair/finish', body: { id: a.body.id, proof: H.proof(k.mac, 'client', c, a.body.s), name: name(pcName) } });
+      const b = await askJSON(where, { method: 'POST', path: '/api/route/pair/finish', body: { id: a.body.id, proof: H.proof(k.mac, 'client'), name: name(pcName) } });
       if (b.status === 403) throw new Error('That code is not right.');
-      if (b.status !== 200 || !H.same(b.body.proof, H.proof(k.mac, 'server', c, a.body.s))) throw new Error('The other PC could not prove it knows the code, so nothing was linked.');
+      if (b.status !== 200 || !H.same(b.body.proof, H.proof(k.mac, 'server'))) throw new Error('The other PC could not prove it knows the code, so nothing was linked.');
       let got = null; try { got = H.open(k.enc, b.body.box); } catch { /* not sealed by it */ }
-      if (!got || typeof got.key !== 'string' || !/^[\w-]{43}$/.test(got.key) || typeof got.id !== 'string' || !SOUND_ID.test(got.id) || links.has(got.id)) throw new Error('The other PC could not prove it knows the code, so nothing was linked.');
-      const l = { id: got.id, name: name(got.name) || where.name, address: where.address, port: where.port, key: got.key, stored: encrypt(got.key) || null, volume: 1 };
+      if (!got || typeof got.key !== 'string' || !/^[\w-]{43}$/.test(got.key) || typeof got.id !== 'string' || !SOUND_ID.test(got.id) || !okPort(got.link) || links.has(got.id)) throw new Error('The other PC could not prove it knows the code, so nothing was linked.');
+      const l = { id: got.id, name: name(got.name) || where.name, address: where.address, port: got.link, key: got.key, stored: encrypt(got.key) || null, volume: 1 };
       links.set(l.id, l); found.delete(foundId); store(); run(l); onStatus();
       return l.id;
     },
-    disconnect(id) { const l = link(id); drop(l); links.delete(id); store(); if (l.online) onEvent(id, { type: 'lost' }); onStatus(); },
+    disconnect(id) { const l = link(id); drop(l); links.delete(id); store(); onStatus(); },
     setVolume(id, v) { link(id).volume = num(v, 0, 1, 1); store(); },
     /** A sound the other PC announced: exactly as long as it said, a WAV, in memory only. */
-    async sound(id, soundId, ver) {
+    sound(id, soundId, ver) { const run = loading.then(() => this.fetchSound(id, soundId, ver)); loading = run.catch(() => {}); return run; }, // one at a time, whatever the other PC announces
+    async fetchSound(id, soundId, ver) {
       const l = link(id), s = (l.sounds || []).find(x => x.id === soundId);
       if (!s || !l.online || (ver !== undefined && ver !== s.ver)) throw new Error('Not available.');
-      const r = await ask(at(l), { path: '/api/route/sound/' + s.id, key: l.key, max: s.size, ms: 120000 });
+      const r = await ask(at(l), { path: '/api/route/sound/' + s.id, as: l, max: s.size, ms: 120000 });
       if (r.status !== 200 || r.body.length !== s.size) throw new Error('Not available.');
       W.check(r.body);
       return r.body;
     },
-    async time(id) { const l = link(id); if (!l.online) throw new Error('Offline.'); const r = await askJSON(at(l), { path: '/api/route/time', key: l.key, ms: 3000 }); if (r.status !== 200 || !Number.isFinite(r.body.t)) throw new Error('Offline.'); return r.body.t; },
-    async report(id, r) { const l = link(id); if (!l.online) return false; return (await ask(at(l), { method: 'POST', path: '/api/route/status', key: l.key, body: { ready: num(r && r.ready, 0, 500, 0), missed: (r && Array.isArray(r.missed) ? r.missed : []).filter(x => typeof x === 'string' && SOUND_ID.test(x)).slice(0, 20) } })).status === 204; },
+    async time(id) { const l = link(id); if (!l.online) throw new Error('Offline.'); const r = await askJSON(at(l), { path: '/api/route/time', as: l, ms: 3000 }); if (r.status !== 200 || !Number.isFinite(r.body.t)) throw new Error('Offline.'); return r.body.t; },
+    async report(id, r) { const l = link(id); if (!l.online) return false; return (await ask(at(l), { method: 'POST', path: '/api/route/status', as: l, body: { ready: num(r && r.ready, 0, 500, 0), missed: (r && Array.isArray(r.missed) ? r.missed : []).filter(x => typeof x === 'string' && SOUND_ID.test(x)).slice(0, 20) } })).status === 204; },
     async command(id, type) {
       const l = link(id);
       if (!COMMANDS.includes(type)) throw new Error('Unknown command.');
       if (!l.online) throw new Error(l.name + ' is offline.');
-      const r = await ask(at(l), { method: 'POST', path: '/api/route/command', key: l.key, body: { type }, ms: 3000 });
+      const r = await ask(at(l), { method: 'POST', path: '/api/route/command', as: l, body: { type }, ms: 3000 });
       if (r.status === 403) throw new Error(l.name + ' has “its keys work here” turned off for this PC.');
       if (r.status !== 204) throw new Error(l.name + ' did not accept it.');
     },
-    status() { return { links: [...links.values()].map(l => ({ id: l.id, name: l.name, online: !!l.online, removed: !!l.removed, kept: !!l.stored, volume: l.volume })) }; },
+    status() { return { links: [...links.values()].map(l => ({ id: l.id, name: l.name, online: !!l.online, refused: !!l.refused && !l.online, kept: !!l.stored, volume: l.volume })) }; },
   };
 }
 
