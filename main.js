@@ -1,5 +1,5 @@
 'use strict';
-const { app, BrowserWindow, ipcMain, dialog, safeStorage, shell, nativeTheme, Menu, globalShortcut, powerSaveBlocker, clipboard } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, safeStorage, shell, nativeTheme, Menu, globalShortcut, powerSaveBlocker, clipboard, session } = require('electron');
 const K = require('./src/core/scriptkit.js');
 const path = require('path');
 const fs = require('fs');
@@ -300,6 +300,8 @@ function barFor(theme) { const t = theme === 'system' ? (nativeTheme.shouldUseDa
 function createWindow() {
   const theme = config.settings.theme;
   nativeTheme.themeSource = theme;
+  // The self-check delivers a late script late: startup must not depend on how fast the files arrive.
+  if (SMOKE) session.defaultSession.webRequest.onBeforeRequest((d, cb) => setTimeout(() => cb({}), d.url.endsWith('/route/player.js') && d.url.startsWith('file:') ? 1200 : 0));
   win = new BrowserWindow({
     // Shown immediately (the dark backgroundColor avoids a white flash). Waiting for 'ready-to-show' left the app
     // running with an invisible window on some launches, and every later click then did nothing.
@@ -346,6 +348,8 @@ function runSmoke() {
     await new Promise(r => setTimeout(r, 1500));
     // The window must be visible without relying on 'ready-to-show'. Asked now: later, whoever sits here may have minimised it.
     if (!win.isVisible()) errors.push('window: not visible after load: ' + JSON.stringify({ seen, minimized: win.isMinimized(), focused: win.isFocused(), bounds: win.getBounds() }));
+    const began = await win.webContents.executeJavaScript('({ toast: document.getElementById("toasts").textContent, routed: (() => { const f = Sound.onRouted(null); Sound.onRouted(f); return !!f; })() })');
+    if (/Startup error/.test(began.toast) || !began.routed) errors.push('startup: ' + JSON.stringify(began));
     let result = null;
     try { result = await win.webContents.executeJavaScript('window.__scripty.selfTest()'); } catch (e) { errors.push('selfTest threw: ' + e.message); }
     // and a second launch must bring a hidden one back

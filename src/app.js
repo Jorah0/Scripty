@@ -2939,4 +2939,5 @@ window.__scripty = {
   },
 };
 
-init().catch(e => { console.error(e); toast('Startup error: ' + cleanErr(e), 'err'); });
+// After every script has loaded: startup uses what the later ones define.
+addEventListener('DOMContentLoaded', () => init().catch(e => { console.error(e); toast('Startup error: ' + cleanErr(e), 'err'); }));
