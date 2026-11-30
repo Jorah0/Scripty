@@ -211,7 +211,7 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
       let b; try { b = await readJSON(req); } catch { return send(res, 400, { error: 'Bad request' }); }
       if (find(req) !== r || !r.on || r.method !== 'live') return send(res, 403, { error: 'Off' });
       const sdp = rewriteSdp(b.sdp, peerAddresses(from));
-      if (!sdp) return send(res, 400, { error: 'Bad request' });
+      if (!/^a=candidate:/m.test(sdp)) return send(res, 400, { error: 'Bad request' }); // without an address of its own there is nothing to connect to
       onSignal(r.id, sdp, Number.isSafeInteger(b.k) ? b.k : 0);
       return send(res, 204);
     }
