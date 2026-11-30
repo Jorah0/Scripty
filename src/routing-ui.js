@@ -169,7 +169,7 @@ async function routeCheck() {
     ok(Math.abs(local.level - direct.level) < 0.5, 'and this PC: ' + JSON.stringify(local)); await p;
     p = Sound.play(clip(0.9, 0.5), 5); await sleep(700);
     ok((await measure(t.feed)).level < -100 && !(await p), 'an audition never reaches the feed: ' + JSON.stringify(await measure(t.feed)));
-    p = Sound.play({ id: 'r2', recipe: K.sanitizeRecipe({ name: 'x', layers: [{ type: 'tone', freq: 1000, dur: 1, attack: 0.01, hold: 1, release: 0.2, gain: 0.5 }] }) }, 2, true); await sleep(600);
+    p = Sound.play({ id: 'r2', recipe: K.sanitizeRecipe({ name: 'x', layers: [{ type: 'tone', freq: 1000, dur: 1, attack: 0.01, hold: 5, release: 0.2, gain: 0.5 }] }) }, 2, true); await sleep(600);
     ok((await measure(t.feed)).level > -20, 'a synthesized sound reaches the feed: ' + JSON.stringify(await measure(t.feed)));
     Sound.stopAll(); await sleep(450); ok((await measure(t.feed)).level > -20 && (await measure(t.local)).level < -60, 'stopping an audition cuts this PC, not the stream'); Sound.stopAll(true); await sleep(450);
     ok((await measure(t.feed)).level < -60, 'Stop cuts the stream'); await p;
