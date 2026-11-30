@@ -62,7 +62,6 @@
       this.tell();
       for (const s of want.values()) {
         const h = this.held.get(s.id);
-        if (this.gen !== gen) return; // a newer list took over
         if (!h || h.sound || h.ver !== s.ver) continue;
         for (const life = this.lives; !h.sound; ) {
           try { h.getting = h.getting || this.fetchSound(s); h.sound = await h.getting; h.failed = false; } catch { h.failed = true; h.getting = null; }

@@ -333,6 +333,7 @@ test('clock: the fastest round trip wins; drift and a slow answer do not matter;
   let offset = 50000; for (let i = 0; i < 400; i++) { offset += 30000 * 50e-6; const t = 10000 + i * 30000; c.sample(t, t + 8, t + 4 + offset); } // 3.3 hours at 50 ppm
   const t = 10000 + 400 * 30000; assert.ok(Math.abs(c.age(t + offset, t)) < 20, 'drift: ' + c.age(t + offset, t));
   for (let i = 0; i < 8; i++) c.sample(t + i * 10, t + i * 10 + 8, t + i * 10 + 4 + 900000); assert.ok(Math.abs(c.age(t + 900000, t)) < 5, 'after a step');
+  c.reset(); c.sample(0, 1, 1000.5); for (let i = 1; i <= 8; i++) c.sample(i * 100, i * 100 + 8, i * 100 + 4 + 2000); assert.ok(Math.abs(c.age(3000, 1000)) < 1, 'a very fast sample from before a step does not outlive it: ' + c.age(3000, 1000));
   c.reset(); assert.equal(c.ready, false); c.sample(5, 1, 0); c.sample(NaN, 1, 0); c.sample(0, 1, 'x'); assert.equal(c.ready, false, 'nonsense is not a sample');
 });
 function player(over) {
@@ -381,7 +382,7 @@ test('player: limits hold on the receiving side too', async () => {
 test('player: a failed fetch is tried again, one at a time, and a refused report is sent again', async () => {
   let n = 0, x = player({ retryMs: 15, fetchSound: async () => { if (++n < 3) throw new Error('busy'); return 'ok'; } }); x.p.message(cfg({}, ['sound-aaa'])); assert.ok(await until(() => x.p.held.get('sound-aaa').sound === 'ok', 1000), 'tries: ' + n); x.p.lost();
   let go; n = 0; x = player({ fetchSound: () => { n++; return new Promise(r => { go = () => r('one'); }); } }); const runs = []; for (let i = 0; i < 5; i++) runs.push(x.p.message(cfg({ volume: i / 10 }, ['sound-aaa']))); await sleep(5); go(); await sleep(10); assert.equal(n, 1, 'five lists, one download'); assert.equal(x.p.held.get('sound-aaa').sound, 'one'); x.p.lost();
-  const sent = []; let accept = false; x = player({ retryMs: 15, report: async r => { sent.push(r); return accept; } }); await x.p.message(cfg()); assert.ok(await until(() => sent.length > 2, 1000)); accept = true; await sleep(50); const at = sent.length; await sleep(80); assert.equal(sent.length, at, 'until it is accepted'); x.p.lost();
+  const sent = []; let accept = false; x = player({ retryMs: 15, report: async r => { sent.push(r); return accept; } }); await x.p.message(cfg()); assert.ok(await until(() => sent.filter(r => r.ready === 2).length >= 3, 1000), 'the same report again'); accept = true; await sleep(50); const at = sent.length; await sleep(80); assert.equal(sent.length, at, 'until it is accepted'); x.p.lost();
 });
 test('player: an old copy, a tampered recipe, a play older than a stop, off while waiting, and a new connection', async () => {
   let { p, heard, reports } = player(); await p.message(cfg());
