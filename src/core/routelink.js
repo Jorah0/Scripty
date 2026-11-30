@@ -1,0 +1,208 @@
+/* The receiving side of a link between two Scriptys. Main makes every connection: the window only ever knows a link's id and name.
+   Everything that arrives is rebuilt field by field; sounds stay in memory and must be WAVs. */
+'use strict';
+const http = require('http');
+const dgram = require('dgram');
+const os = require('os');
+const crypto = require('crypto');
+const H = require('./handshake.js');
+const W = require('./wav.js');
+const { cleanEvent, isPrivate, FIND_PORT } = require('./routing.js');
+const { SOUND_ID, MAX_SOUND, MAX_ALL } = require('../route/player.js');
+
+const MAX_LINKS = 4, MAX_LINE = 1024 * 1024, COMMANDS = ['next-sound', 'replay-sound', 'stop-sounds'];
+const num = (v, lo, hi, def) => (typeof v === 'number' && Number.isFinite(v) ? Math.max(lo, Math.min(hi, v)) : def);
+const name = v => (typeof v === 'string' ? v : '').replace(/[^\p{L}\p{N} .,'()_-]/gu, '').trim().slice(0, 40);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const okPort = p => Number.isInteger(p) && p >= 1 && p <= 65535;
+
+/** An address copied on the other PC. Only this network's addresses, exactly in this form. */
+function parseLink(text) {
+  const m = /^\s*scripty-link:(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})\s*$/.exec(String(text == null ? '' : text)), port = m && Number(m[2]);
+  if (!m || /\n\S/.test(String(text).trim()) || !isPrivate(m[1])) return null;
+  return m[1].startsWith('127.') || (port >= 1024 && port <= 65535) ? { address: m[1], port } : null;
+}
+/** Every address of this network that reaches all its machines. */
+function broadcasts() {
+  const out = new Set(['255.255.255.255']);
+  for (const list of Object.values(os.networkInterfaces())) for (const a of list || []) {
+    if (a.family !== 'IPv4' || a.internal || !isPrivate(a.address)) continue;
+    const ip = a.address.split('.').map(Number), mask = a.netmask.split('.').map(Number);
+    out.add(ip.map((x, i) => (x & mask[i]) | (~mask[i] & 255)).join('.'));
+  }
+  return [...out];
+}
+
+/** One request to a machine of this network. Never follows a redirect, never reads more than it was told to expect. */
+function ask({ address, port }, { method = 'GET', path, key, body, max = 65536, ms = 5000 }) {
+  return new Promise((resolve, reject) => {
+    if (!isPrivate(address) || !okPort(port)) return reject(new Error('Not an address of this network.'));
+    const data = body ? JSON.stringify(body) : null;
+    const q = http.request({ host: address, port, path, method, agent: false, headers: { ...(key ? { Authorization: 'Bearer ' + key } : {}), ...(data ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) } : {}) } }, res => {
+      const c = []; let n = 0;
+      res.on('data', d => { n += d.length; if (n > max) { q.destroy(new Error('The other PC sent too much.')); } else c.push(d); });
+      res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(c) }));
+      res.on('error', reject);
+    });
+    const t = setTimeout(() => q.destroy(new Error('The other PC did not answer.')), ms);
+    q.on('close', () => clearTimeout(t));
+    q.on('error', reject);
+    q.end(data);
+  });
+}
+async function askJSON(at, o) {
+  const r = await ask(at, o);
+  let v = null;
+  try { v = JSON.parse(r.body.toString('utf8')); } catch { /* not ours */ }
+  return { status: r.status, body: v && typeof v === 'object' ? v : {} };
+}
+
+/** A message from the other PC, rebuilt. null: not one of ours. */
+function cleanMessage(m) {
+  if (!m || typeof m !== 'object') return null;
+  if (m.type === 'config') {
+    let total = 0;
+    const sounds = (Array.isArray(m.sounds) ? m.sounds : []).slice(0, 500).filter(s => s && typeof s === 'object' && typeof s.id === 'string' && SOUND_ID.test(s.id) && typeof s.ver === 'string' && s.ver.length <= 60 &&
+      Number.isSafeInteger(s.size) && s.size > 0 && s.size <= MAX_SOUND && (total += s.size) <= MAX_ALL).map(s => ({ id: s.id, ver: s.ver, size: s.size }));
+    return { type: 'config', on: m.on === true, volume: num(m.volume, 0, 1, 1), method: m.method === 'live' ? 'live' : 'there', sounds };
+  }
+  if (m.type === 'replaced') return { type: 'replaced' };
+  const e = cleanEvent(m);
+  if (!e || e.type === 'stop') return e;
+  return Number.isFinite(m.at) ? { ...e, at: m.at, ...(typeof m.ver === 'string' && m.ver.length <= 60 ? { ver: m.ver } : {}) } : null;
+}
+
+function createRouteLink({ load, save, encrypt, decrypt, onEvent = () => {}, onStatus = () => {}, pcName = os.hostname(), findPort = FIND_PORT, targets = broadcasts, findMs = 1500, retryMs = 2000, silenceMs = 4500 }) {
+  const links = new Map(), found = new Map();
+  let stopped = false;
+  for (const l of Array.isArray(load()) ? load() : []) {
+    if (!l || typeof l !== 'object' || typeof l.id !== 'string' || !SOUND_ID.test(l.id) || !isPrivate(l.address) || !okPort(l.port) || !l.key || links.size >= MAX_LINKS) continue;
+    let key = ''; try { key = decrypt(l.key); } catch { /* made on another PC or account: cannot be used here */ }
+    if (key) links.set(l.id, { id: l.id, name: name(l.name) || 'Scripty', address: l.address, port: l.port, key, stored: l.key, volume: num(l.volume, 0, 1, 1) });
+  }
+  const store = () => save([...links.values()].filter(l => l.stored).map(l => ({ id: l.id, name: l.name, address: l.address, port: l.port, key: l.stored, volume: l.volume })));
+  const link = id => { const l = links.get(id); if (!l) throw new Error('That link no longer exists.'); return l; };
+  const at = l => ({ address: l.address, port: l.port });
+
+  /** Ask the network. id: only the PC that knows this link answers. */
+  function search(id) {
+    return new Promise(resolve => {
+      const s = dgram.createSocket('udp4'), n = H.nonce(), got = [];
+      const end = () => { try { s.close(); } catch { /* closed */ } resolve(got); };
+      s.on('error', end);
+      s.on('message', (b, from) => {
+        let m = null; try { m = b.length <= 500 ? JSON.parse(b.toString('utf8')) : null; } catch { return; }
+        if (!m || m.scripty !== 1 || m.find !== n || !okPort(m.port) || !isPrivate(from.address) || got.length >= 20 || got.some(x => x.address === from.address && x.port === m.port)) return;
+        got.push({ address: from.address, port: m.port, name: name(m.name) || 'Scripty' });
+      });
+      s.bind(0, () => {
+        try { s.setBroadcast(true); } catch { /* then the direct targets only */ }
+        const msg = JSON.stringify({ scripty: 1, find: n, ...(id ? { id } : {}) });
+        for (const t of targets()) s.send(msg, findPort, t, () => {});
+        setTimeout(end, findMs);
+      });
+    });
+  }
+  const remember = x => { const id = 'found-' + crypto.randomUUID(); found.set(id, x); while (found.size > 100) found.delete(found.keys().next().value); return { id, name: x.name }; };
+
+  async function proves(l, where) {
+    const n = H.nonce(), r = await askJSON(where, { method: 'POST', path: '/api/route/hello', body: { id: l.id, n }, ms: 3000 });
+    if (r.status === 404) return 'unknown';
+    return r.status === 200 && H.same(r.body.proof, H.hello(crypto.createHash('sha256').update(l.key).digest('hex'), l.id, n)) ? 'yes' : 'no';
+  }
+  /** One connection, from proof to silence. Resolves when it is over. */
+  async function listen(l) {
+    const p = await proves(l, at(l));
+    if (p === 'unknown') { l.removed = true; return; }
+    if (p !== 'yes' || l.over) return;
+    await new Promise(resolve => {
+      const q = l.req = http.get({ host: l.address, port: l.port, path: '/api/route/events', agent: false, headers: { Authorization: 'Bearer ' + l.key } });
+      let heard = Date.now(), buf = '';
+      const watch = setInterval(() => { if (Date.now() - heard > silenceMs) q.destroy(); }, Math.min(500, silenceMs / 4));
+      const end = () => { clearInterval(watch); if (l.req === q) l.req = null; resolve(); };
+      q.on('error', () => {}); q.on('close', end);
+      q.on('response', res => {
+        if (res.statusCode !== 200) { if (res.statusCode === 401) l.removed = true; return q.destroy(); }
+        l.online = true; l.removed = false; onStatus();
+        res.setEncoding('utf8');
+        res.on('error', () => {});
+        res.on('data', d => {
+          heard = Date.now(); buf += d;
+          const lines = buf.split('\n'); buf = lines.pop();
+          if (buf.length > MAX_LINE || lines.some(x => x.length > MAX_LINE)) return q.destroy();
+          for (const t of lines) if (t) { let m = null; try { m = cleanMessage(JSON.parse(t)); } catch { continue; } if (!m) continue; if (m.type === 'config') l.sounds = m.sounds; if (m.type !== 'replaced') onEvent(l.id, m); }
+        });
+        res.on('end', () => q.destroy());
+      });
+    });
+  }
+  async function run(l) {
+    if (l.running) return;
+    l.running = true;
+    for (let fails = 0; !l.over && !stopped;) {
+      let was = false;
+      try { await listen(l); was = l.online; } catch { /* not reachable */ }
+      if (l.online || was) { l.online = false; onEvent(l.id, { type: 'lost' }); }
+      onStatus();
+      if (l.over || stopped) break;
+      fails = was ? 0 : fails + 1;
+      await sleep(Math.min(retryMs * Math.max(1, fails), retryMs * 8));
+      if (!l.over && !stopped && !l.removed && fails >= 1 && fails % 2 === 1) { // it may have a new address: only the PC that knows this link answers, and it proves it again before the key is sent
+        for (const x of await search(l.id)) { try { if (await proves(l, x) === 'yes') { l.address = x.address; l.port = x.port; store(); break; } } catch { /* not that one */ } }
+      }
+    }
+    l.running = false;
+  }
+  const drop = l => { l.over = true; if (l.req) l.req.destroy(); };
+
+  return {
+    /** Also after the window reloaded: it needs the list of sounds again. */
+    start() { for (const l of links.values()) { if (l.req) l.req.destroy(); else run(l); } },
+    stop() { stopped = true; for (const l of links.values()) drop(l); },
+    async find() { found.clear(); return (await search()).map(remember); },
+    /** Text the user copied on the other PC (main reads the clipboard itself). */
+    paste(text) { const a = parseLink(text); if (!a) throw new Error('There is no Scripty link on the clipboard. Copy it on the other PC first.'); return remember({ ...a, name: a.address }); },
+    async pair(foundId, typed) {
+      const where = found.get(foundId), code = H.cleanCode(typed);
+      if (!where) throw new Error('Search again.');
+      if (!code) throw new Error('That is not a complete code: ten letters and digits.');
+      if (links.size >= MAX_LINKS) throw new Error('There are already ' + MAX_LINKS + ' links.');
+      const c = H.nonce(), a = await askJSON(where, { method: 'POST', path: '/api/route/pair/start', body: { c } });
+      if (a.status === 404) throw new Error('The other PC is not waiting for a link. Press “Let another Scripty connect” there.');
+      if (a.status !== 200 || !H.isNonce(a.body.s) || typeof a.body.id !== 'string') throw new Error('The other PC did not answer as Scripty does.');
+      const k = await H.keys(code, c, a.body.s);
+      const b = await askJSON(where, { method: 'POST', path: '/api/route/pair/finish', body: { id: a.body.id, proof: H.proof(k.mac, 'client', c, a.body.s), name: name(pcName) } });
+      if (b.status === 403) throw new Error('That code is not right.');
+      if (b.status !== 200 || !H.same(b.body.proof, H.proof(k.mac, 'server', c, a.body.s))) throw new Error('The other PC could not prove it knows the code, so nothing was linked.');
+      let got = null; try { got = H.open(k.enc, b.body.box); } catch { /* not sealed by it */ }
+      if (!got || typeof got.key !== 'string' || !/^[\w-]{43}$/.test(got.key) || typeof got.id !== 'string' || !SOUND_ID.test(got.id) || links.has(got.id)) throw new Error('The other PC could not prove it knows the code, so nothing was linked.');
+      const l = { id: got.id, name: name(got.name) || where.name, address: where.address, port: where.port, key: got.key, stored: encrypt(got.key) || null, volume: 1 };
+      links.set(l.id, l); found.delete(foundId); store(); run(l); onStatus();
+      return l.id;
+    },
+    disconnect(id) { const l = link(id); drop(l); links.delete(id); store(); if (l.online) onEvent(id, { type: 'lost' }); onStatus(); },
+    setVolume(id, v) { link(id).volume = num(v, 0, 1, 1); store(); },
+    /** A sound the other PC announced: exactly as long as it said, a WAV, in memory only. */
+    async sound(id, soundId, ver) {
+      const l = link(id), s = (l.sounds || []).find(x => x.id === soundId);
+      if (!s || !l.online || (ver !== undefined && ver !== s.ver)) throw new Error('Not available.');
+      const r = await ask(at(l), { path: '/api/route/sound/' + s.id, key: l.key, max: s.size, ms: 120000 });
+      if (r.status !== 200 || r.body.length !== s.size) throw new Error('Not available.');
+      W.check(r.body);
+      return r.body;
+    },
+    async time(id) { const l = link(id); if (!l.online) throw new Error('Offline.'); const r = await askJSON(at(l), { path: '/api/route/time', key: l.key, ms: 3000 }); if (r.status !== 200 || !Number.isFinite(r.body.t)) throw new Error('Offline.'); return r.body.t; },
+    async report(id, r) { const l = link(id); if (!l.online) return false; return (await ask(at(l), { method: 'POST', path: '/api/route/status', key: l.key, body: { ready: num(r && r.ready, 0, 500, 0), missed: (r && Array.isArray(r.missed) ? r.missed : []).filter(x => typeof x === 'string' && SOUND_ID.test(x)).slice(0, 20) } })).status === 204; },
+    async command(id, type) {
+      const l = link(id);
+      if (!COMMANDS.includes(type)) throw new Error('Unknown command.');
+      if (!l.online) throw new Error(l.name + ' is offline.');
+      const r = await ask(at(l), { method: 'POST', path: '/api/route/command', key: l.key, body: { type }, ms: 3000 });
+      if (r.status === 403) throw new Error(l.name + ' has “its keys work here” turned off for this PC.');
+      if (r.status !== 204) throw new Error(l.name + ' did not accept it.');
+    },
+    status() { return { links: [...links.values()].map(l => ({ id: l.id, name: l.name, online: !!l.online, removed: !!l.removed, kept: !!l.stored, volume: l.volume })) }; },
+  };
+}
+
+module.exports = { createRouteLink, parseLink, cleanMessage };

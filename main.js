@@ -11,6 +11,7 @@ const W = require('./src/core/wav.js');
 const ML = require('./src/core/modellab.js');
 const { execFile } = require('child_process');
 const { createRouting, cleanEvent } = require('./src/core/routing.js');
+const { createRouteLink } = require('./src/core/routelink.js');
 const { createRemote, apkFor } = require('./src/core/remote.js');
 const QRCode = require('qrcode');
 
@@ -359,6 +360,7 @@ function runSmoke() {
     if (SHOT_DIR) fs.mkdirSync(SHOT_DIR, { recursive: true });
     await smokeRemote(errors);
     await smokeRouting(errors);
+    await smokeLink(errors);
     if (SHOT_DIR) {
       for (const view of ['studio', 'scene', 'reader', 'perform', 'writers', 'providers', 'sounds', 'projects', 'settings', 'remote', 'lab', 'lab-design', 'models', 'light']) {
         try { await win.webContents.executeJavaScript('window.__scripty.show(' + JSON.stringify(view) + ')'); } catch (e) { errors.push('show ' + view + ': ' + e.message); }
@@ -429,6 +431,54 @@ async function smokeRouting(errors) {
     await js('routeRemove(' + JSON.stringify(row.id) + ')'); await js('Sound.setVolume(state.settings.sfxVolume); setView("studio").then(() => setEditorMode("edit"))');
     if (routing.status().rows.length) errors.push('routing: the row was not removed');
   } catch (e) { errors.push('routing e2e: ' + e.message); } finally { if (obs) obs.destroy(); await routing.stop(); }
+}
+
+/** End-to-end check of linking: a second Scripty server in this process plays the other PC. Both directions, through the real window. */
+async function smokeLink(errors) {
+  const wait = ms => new Promise(r => setTimeout(r, ms)), js = c => win.webContents.executeJavaScript(c), until = async (f, ms) => { for (const t = Date.now(); Date.now() - t < ms; await wait(30)) if (await f()) return true; return false; };
+  const wav = Buffer.from(W.encode([Float32Array.from({ length: 48000 }, (_, i) => 0.5 * Math.sin(i / 8))], 48000)), f = dataPath('other.wav'); fs.writeFileSync(f, wav);
+  let saved = null; const pressed = [];
+  const other = createRouting({ staticDir: path.join(__dirname, 'src'), load: () => saved, save: r => { saved = r; }, soundInfo: id => (id === 'other-snd-1' ? { ver: '1', size: wav.length } : null), soundFile: () => f, onCommand: t => pressed.push(t), port: 0, findPort: SMOKE_FIND, pcName: 'OTHER-PC <b id=evil5>' });
+  try {
+    // this window receives
+    const { code } = await other.pairOpen(); await js('setView("routing")');
+    await js('document.querySelector("[data-action=rx-find]").click()');
+    if (!(await until(() => js('!!document.querySelector("[data-action=rx-pair]")'), 5000))) return errors.push('link: the other PC was not found');
+    if (await js('/127\\.0\\.0\\.1/.test(document.documentElement.outerHTML + JSON.stringify(rxState)) || !!document.getElementById("evil5")')) errors.push('link: the window was given an address, or a name became HTML');
+    await js('(() => { const i = document.querySelector("[data-rx-code]"); i.value = ' + JSON.stringify(code.toLowerCase().replace(/(.{5})/, '$1-')) + '; document.querySelector("[data-action=rx-pair]").click(); })()');
+    if (!(await until(() => js('rxState.links.length === 1 && rxState.links[0].online'), 6000))) return errors.push('link: did not link: ' + JSON.stringify(await js('({ s: rxState, t: document.getElementById("toasts").textContent })')));
+    const key = decKey(config.remote.routeLinks[0].key); if (!key || (await js('document.documentElement.outerHTML + JSON.stringify(state.settings) + JSON.stringify(rxState)')).includes(key) || fs.readFileSync(CONFIG(), 'utf8').includes(key)) errors.push('link: the key is readable in the window or on disk');
+    await js('Sound.setVolume(0.8); window.__rx = []; for (const k of ["playAs", "stopReceived"]) { const g = Sound[k]; Sound[k] = function (...a) { window.__rx.push([k, a[0] && a[0].id, a[0] && a[0].blob ? a[0].blob.size : 0, a[3]]); return k === "playAs" ? Promise.resolve() : g.apply(this, a); }; } true');
+    other.offer(['other-snd-1']); if (!(await until(() => other.status().rows[0].ready === 1, 5000))) errors.push('link: the sound was not fetched: ' + JSON.stringify(other.status().rows[0]));
+    await js('rxVolume(rxState.links[0].id, 0.5)');
+    other.send(cleanEvent({ type: 'play', n: 1, id: 'other-snd-1', file: true, level: 1, v: { pitch: 1, gain: 1, offset: 0 }, volume: 1, max: 0 }));
+    if (!(await until(() => js('window.__rx.some(x => x[0] === "playAs" && x[2] === ' + wav.length + ' && Math.abs(x[3] - 0.5) < 0.001)'), 3000))) errors.push('link: the sound did not play here: ' + JSON.stringify(await js('window.__rx')));
+    if (routing.status().rows.length) errors.push('link: a received sound made a row'); other.send({ type: 'stop', n: 2 }); if (!(await until(() => js('window.__rx.some(x => x[0] === "stopReceived")'), 2000))) errors.push('link: Stop did not arrive');
+    // a received sound is never sent on
+    await js('window.__out = 0; { const was = Sound.onRouted(null); Sound.onRouted(m => { if (m.type === "play") window.__out++; was && was(m); }); } true'); other.send(cleanEvent({ type: 'play', n: 3, id: 'rain', v: { pitch: 1, gain: 1, offset: 0 }, volume: 1, max: 0 }));
+    await until(() => js('window.__rx.some(x => x[1] === "rain")'), 2000); if (await js('window.__out')) errors.push('link: a received sound was sent on');
+    // the sound keys drive the other PC, and only when asked to
+    await js('runHotkey("stop")'); await wait(150); if (pressed.length) errors.push('link: a key reached the other PC without being told to');
+    await js('rxKeysTo(rxState.links[0].id); for (const k of ["next", "replay", "stop", "source"]) runHotkey(k); true'); if (!(await until(() => pressed.length === 3, 3000)) || pressed.sort().join() !== 'next-sound,replay-sound,stop-sounds') errors.push('link: the keys sent ' + pressed.join());
+    await other.set(other.status().rows[0].id, { keys: false }); await js('document.getElementById("toasts").innerHTML = ""; runHotkey("next")'); if (!(await until(() => js('/turned off/.test(document.getElementById("toasts").textContent)'), 3000))) errors.push('link: a refused key is not reported');
+    // the other PC goes away: silence, a word about it, and the key does not fall back to this script
+    await js('window.__rx = []; true'); await other.stop(); if (!(await until(() => js('window.__rx.some(x => x[0] === "stopReceived") && !rxState.links[0].online'), 7000))) errors.push('link: losing the other PC did not silence it');
+    await js('document.getElementById("toasts").innerHTML = ""; editor().value = "[SFX: door knock]"; refreshAnalysis(); deckRestart(); runHotkey("next"); true'); if (!(await until(() => js('/offline/.test(document.getElementById("toasts").textContent) && deck.i === 0'), 3000))) errors.push('link: the key fell back to this script, or said nothing: ' + await js('document.getElementById("toasts").textContent + deck.i'));
+    if (SHOT_DIR) { await js('setView("routing")'); await wait(300); fs.writeFileSync(path.join(SHOT_DIR, 'link.png'), (await win.webContents.capturePage()).toPNG()); }
+    await js('rxDisconnect(rxState.links[0].id)'); if (config.remote.routeLinks.length || await js('rxState.links.length || state.settings.keysTo')) errors.push('link: disconnecting left something behind');
+    // this PC sends
+    await js('setView("routing").then(() => document.querySelector("[data-action=route-pair]").click())'); if (!(await until(() => routing.status().pairing, 3000))) return errors.push('link: no code was made');
+    if (!(await until(() => js('document.getElementById("routing-body").textContent.replace(/[\\s-]/g, "").includes(' + JSON.stringify(routing.status().pairing.code) + ')'), 3000))) errors.push('link: the code is not shown');
+    const there = createRouteLink({ load: () => [], save: () => {}, encrypt: () => null, decrypt: () => '', findPort: SMOKE_FIND, targets: () => ['127.0.0.1'], findMs: 400, pcName: 'STUDIO' });
+    try {
+      const found = await there.find(); await there.pair(found[0].id, routing.status().pairing.code); const id = there.status().links[0].id;
+      if (!(await until(() => there.status().links[0].online, 5000))) errors.push('link: the other PC could not connect here');
+      await js('editor().value = "[SFX: door knock]\\nALEX: one\\n[SFX: rain]"; refreshAnalysis(); deckRestart(); true'); await there.command(id, 'next-sound'); if (!(await until(() => js('deck.i === 1'), 3000))) errors.push('link: Next from the other PC did nothing here');
+      await js('setView("routing")'); const box = '[data-route="' + routing.status().rows[0].id + '"]'; if (!(await js('/STUDIO/.test(document.querySelector(' + JSON.stringify(box) + ').textContent)'))) errors.push('link: the row is not on the page');
+      await js('document.querySelector(' + JSON.stringify(box + ' [data-route-set=keys]') + ').click()'); if (!(await until(() => routing.status().rows[0].keys === false, 2000))) errors.push('link: “its keys work here” does not turn off');
+    } finally { there.stop(); }
+    await js('routeRemove(' + JSON.stringify(routing.status().rows[0].id) + ')');
+  } catch (e) { errors.push('link e2e: ' + e.message); } finally { await other.stop(); routeLink.stop(); await routing.stop(); }
 }
 
 /** End-to-end Remote Link check: real server, real phone page linked via a QR URL, real command round-trip. */
@@ -509,7 +559,8 @@ async function remoteStatus() {
 }
 
 // ---------- sound routing (OBS, another Scripty) ----------
-let routing = null, copied = '';
+let routing = null, routeLink = null, copied = '';
+const SMOKE_FIND = 41000 + Math.floor(Math.random() * 6000); // a self-check never meets a Scripty that is really running
 const copyText = t => { if (SMOKE) copied = t; else clipboard.writeText(t); }; // a self-check leaves the user's clipboard alone
 /** config.remote.routing: older versions keep what is inside config.remote and never read it. */
 function initRouting() {
@@ -519,7 +570,15 @@ function initRouting() {
     soundInfo: id => { try { const s = fs.statSync(file(id)); return { ver: s.mtimeMs.toString(36) + '-' + s.size.toString(36), size: s.size }; } catch { return null; } },
     soundFile: file,
     onStatus: () => { if (win && !win.isDestroyed()) win.webContents.send('route:status', routing.status()); },
-    ...(SMOKE ? { port: 0 } : {}),
+    onCommand: type => { if (win && !win.isDestroyed()) win.webContents.send('remote:command', { type }); },
+    ...(SMOKE ? { port: 0, findPort: SMOKE_FIND } : {}),
+  });
+  const tell = (ch, ...a) => { if (win && !win.isDestroyed()) win.webContents.send(ch, ...a); };
+  routeLink = createRouteLink({
+    load: () => config.remote.routeLinks, save: l => { config.remote.routeLinks = l; saveConfig(); },
+    encrypt: k => (safeStorage.isEncryptionAvailable() ? encKey(k) : null), decrypt: decKey,
+    onEvent: (id, m) => tell('rx:event', id, m), onStatus: () => tell('rx:status', routeLink.status()),
+    ...(SMOKE ? { findPort: SMOKE_FIND, targets: () => ['127.0.0.1'], findMs: 400 } : {}),
   });
 }
 
@@ -763,6 +822,25 @@ function registerIPC() {
   handle('route:remove', async (e, id) => { await routing.remove(String(id)); return routing.status(); });
   handle('route:copy', (e, id) => { copyText(routing.link(String(id))); return routing.status(); }); // the key goes to the clipboard, never to the window
   handle('route:port', async (e, p) => { await routing.setPort(Number(p)); return routing.status(); });
+  handle('route:pairOpen', async () => { await routing.pairOpen(); return routing.status(); });
+  handle('route:pairClose', async () => { await routing.pairClose(); return routing.status(); });
+  handle('route:pairCopy', () => { copyText(routing.pairLink()); return routing.status(); });
+  // Links to other Scriptys: the window passes ids, codes and text it shows. Addresses and keys stay here.
+  handle('rx:status', () => routeLink.status());
+  handle('rx:ready', () => { routeLink.start(); return routeLink.status(); });
+  handle('rx:find', () => routeLink.find());
+  handle('rx:paste', async () => {
+    const text = clipboard.readText(), m = /scripty-link:([\d.]+):/.exec(text), found = routeLink.paste(text);
+    const r = await dialog.showMessageBox(win, { type: 'question', buttons: ['Connect', 'Cancel'], defaultId: 1, cancelId: 1, message: 'Connect to the PC at ' + m[1] + '?', detail: 'Only do this if you copied the link on your own other PC.' });
+    return r.response === 0 ? found : null;
+  });
+  handle('rx:pair', async (e, id, code) => { await routeLink.pair(String(id), String(code).slice(0, 40)); return routeLink.status(); });
+  handle('rx:disconnect', (e, id) => { routeLink.disconnect(String(id)); return routeLink.status(); });
+  handle('rx:volume', (e, id, v) => { routeLink.setVolume(String(id), Number(v)); return routeLink.status(); });
+  handle('rx:sound', (e, id, sound, ver) => routeLink.sound(String(id), String(sound), String(ver)));
+  handle('rx:time', (e, id) => routeLink.time(String(id)));
+  handle('rx:report', (e, id, r) => routeLink.report(String(id), r));
+  handle('rx:command', (e, id, type) => routeLink.command(String(id), String(type)));
   ipcMain.on('route:offer', (e, ids) => { try { routing.offer(ids); } catch (err) { console.error(err); } });
   ipcMain.on('route:event', (e, m) => routing.send(cleanEvent(m)));
   handle('remote:status', () => remoteStatus());

@@ -7,12 +7,16 @@ const fs = require('fs');
 const path = require('path');
 const net = require('net');
 const { pipeline } = require('stream');
+const dgram = require('dgram');
+const os = require('os');
+const H = require('./handshake.js');
 const K = require('./scriptkit.js');
 const W = require('./wav.js');
 const { lanNets, HOST_OK, sha } = require('./remote.js');
 const { SOUND_ID, MAX_SOUND, MAX_ALL } = require('../route/player.js');
 
-const PORT = 47831, MAX_ROWS = 8, MAX_SOUNDS = 500;
+const PORT = 47831, FIND_PORT = 47832, MAX_ROWS = 8, MAX_SOUNDS = 500, PAIR_MS = 10 * 60 * 1000, PAIR_TRIES = 5;
+const COMMANDS = new Set(['next-sound', 'replay-sound', 'stop-sounds']); // all that another Scripty may press
 const STATIC = {
   '/route/': ['route/index.html', 'text/html; charset=utf-8'],
   '/route/route.js': ['route/route.js', 'text/javascript; charset=utf-8'],
@@ -47,17 +51,20 @@ function cleanEvent(m) {
   return e;
 }
 
-function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus = () => {}, port: forced, addressOf = req => req.socket.remoteAddress, nets = lanNets, idleMs = 30000, replaceMs = 1000, beatMs = 1500, maxPending = 1024 * 1024 }) {
+function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus = () => {}, port: forced, addressOf = req => req.socket.remoteAddress, nets = lanNets, findPort = FIND_PORT, pcName = os.hostname(), onCommand = () => {}, now = Date.now, pairMs = PAIR_MS, idleMs = 30000, replaceMs = 1000, beatMs = 1500, maxPending = 1024 * 1024 }) {
   const raw = load() || {};
   const cfg = {
     port: Number.isInteger(raw.port) && raw.port >= 1024 && raw.port <= 65535 ? raw.port : PORT,
-    rows: (Array.isArray(raw.rows) ? raw.rows : []).filter(r => r && typeof r === 'object' && typeof r.id === 'string' && SOUND_ID.test(r.id) && r.kind === 'obs').slice(0, MAX_ROWS)
-      .map(r => ({ id: r.id, kind: r.kind, name: name(r.name) || 'OBS', where: r.where === 'lan' ? 'lan' : 'here', on: r.on === true, volume: num(r.volume, 0, 1, 1), method: r.method === 'live' ? 'live' : 'there',
+    rows: (Array.isArray(raw.rows) ? raw.rows : []).filter(r => r && typeof r === 'object' && typeof r.id === 'string' && SOUND_ID.test(r.id) && (r.kind === 'obs' || r.kind === 'scripty')).slice(0, MAX_ROWS)
+      .map(r => ({ id: r.id, kind: r.kind, name: name(r.name) || (r.kind === 'obs' ? 'OBS' : 'Scripty'), where: r.where === 'lan' || r.kind === 'scripty' ? 'lan' : 'here', on: r.on === true, ...(r.kind === 'scripty' ? { keys: r.keys === true } : {}), volume: num(r.volume, 0, 1, 1), method: r.method === 'live' ? 'live' : 'there',
         hash: typeof r.hash === 'string' && /^[0-9a-f]{64}$/.test(r.hash) ? r.hash : '' })),
   };
   let server = null, host = '', port = 0, error = '', offered = new Map(), tooBig = [], unavailable = [], queue = Promise.resolve();
   const sent = new Set(); // ids announced lately: the only other ones a receiver may name
   const sockets = new Set(), conns = new Map(), reports = new Map(), rates = new Map(), loads = new Map(), retired = new Map(); // by row id
+  let pair = null, finder = null, answers = { t: 0, n: 0 };
+  const sessions = new Map(); // pairings under way: id -> { c, s, t }
+  const pairing = () => { if (pair && now() > pair.until) { pair = null; sessions.clear(); sync(); } return pair; };
   const store = () => save({ port: cfg.port, rows: cfg.rows });
   const row = id => { const r = cfg.rows.find(x => x.id === id); if (!r) throw new Error('That link no longer exists.'); return r; };
   const clock = () => performance.now(); // never set back or forward, unlike the time of day
@@ -124,6 +131,7 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
       return fs.readFile(path.join(staticDir, file), (err, data) => (err ? send(res, 404, 'Not found', 'text/plain') : send(res, 200, data, type, type.startsWith('text/html') ? { 'Content-Security-Policy': CSP } : {})));
     }
     if (!p.startsWith('/api/route/')) return send(res, 404, { error: 'Not found' });
+    if (req.method === 'POST' && /^\/api\/route\/(pair\/(start|finish)|hello)$/.test(p)) return greet(req, res, p);
     const r = find(req);
     if (!r) return send(res, 401, { error: 'Not linked' });
     if (r.where !== 'lan' && !isLoopback(from)) return send(res, 403, { error: 'This link is for the other PC only' });
@@ -165,6 +173,14 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
       res.writeHead(200, { 'Content-Type': 'audio/wav', 'Content-Length': s.size, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
       return pipeline(file, res, () => {});
     }
+    if (req.method === 'POST' && p === '/api/route/command') {
+      if (r.kind !== 'scripty' || !r.keys) return send(res, 403, { error: 'Off' });
+      if (!allow(r.id, 'press:', 20)) return send(res, 429, { error: 'Slow down' });
+      let b; try { b = await readJSON(req); } catch { return send(res, 400, { error: 'Bad request' }); }
+      if (!COMMANDS.has(b.type)) return send(res, 400, { error: 'Unknown command' });
+      onCommand(b.type, r.id);
+      return send(res, 204);
+    }
     if (req.method === 'POST' && p === '/api/route/status') {
       if (!String(req.headers['content-type'] || '').startsWith('application/json')) return send(res, 415, { error: 'JSON only' });
       let b; try { b = await readJSON(req); } catch { return send(res, 400, { error: 'Bad request' }); }
@@ -175,6 +191,58 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
     }
     return send(res, 404, { error: 'Not found' });
   }
+
+  /** Requests without a key: linking, and proving to a linked PC that this is the one it knows. */
+  async function greet(req, res, p) {
+    if (!String(req.headers['content-type'] || '').startsWith('application/json')) return send(res, 415, { error: 'JSON only' });
+    if (!allow('', p, 30)) return send(res, 429, { error: 'Slow down' });
+    let b; try { b = await readJSON(req); } catch { return send(res, 400, { error: 'Bad request' }); }
+    if (p.endsWith('/hello')) {
+      const r = typeof b.id === 'string' && cfg.rows.find(x => x.kind === 'scripty' && x.hash && x.id === b.id);
+      return !H.isNonce(b.n) ? send(res, 400, { error: 'Bad request' }) : r ? send(res, 200, { proof: H.hello(r.hash, r.id, b.n) }) : send(res, 404, { error: 'Unknown link' });
+    }
+    if (!pairing()) return send(res, 404, { error: 'Not linking now' });
+    if (p.endsWith('/start')) {
+      if (!H.isNonce(b.c)) return send(res, 400, { error: 'Bad request' });
+      for (const [id, x] of sessions) if (now() - x.t > 60000) sessions.delete(id);
+      if (sessions.size >= 20) return send(res, 429, { error: 'Slow down' });
+      const id = crypto.randomUUID(), s = H.nonce();
+      sessions.set(id, { c: b.c, s, t: now() });
+      return send(res, 200, { id, s });
+    }
+    const x = typeof b.id === 'string' && sessions.get(b.id), mine = pair;
+    if (!x) return send(res, 403, { error: 'Start again' });
+    sessions.delete(b.id); // one try per session, so a recorded proof is worth nothing
+    if (mine.tries >= PAIR_TRIES) return send(res, 404, { error: 'Not linking now' });
+    mine.tries++; // counted before the slow part, so guesses sent together count too
+    const k = await H.keys(mine.code, x.c, x.s);
+    if (pair !== mine || !H.same(b.proof, H.proof(k.mac, 'client', x.c, x.s))) {
+      if (pair === mine && mine.tries >= PAIR_TRIES) { pair = null; sessions.clear(); sync(); }
+      return send(res, 403, { error: 'That code is not right' });
+    }
+    pair = null; sessions.clear(); // a code works once
+    if (cfg.rows.length >= MAX_ROWS) { sync(); return send(res, 409, { error: 'Too many links' }); }
+    const key = crypto.randomBytes(32).toString('base64url'), r = { id: 'row-' + crypto.randomUUID(), kind: 'scripty', name: name(b.name) || 'Scripty', where: 'lan', on: true, keys: true, volume: 1, method: 'there', hash: sha(key).toString('hex') };
+    cfg.rows.push(r); store(); sync();
+    return send(res, 200, { proof: H.proof(k.mac, 'server', x.c, x.s), box: H.seal(k.enc, { key, id: r.id, name: name(pcName) }) });
+  }
+  /** Answers a search on the network: while linking, or from a PC that is linked and looks for this one. Never says anything secret. */
+  function startFinder() {
+    if (finder) return;
+    const s = finder = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    s.on('error', () => { if (finder === s) finder = null; try { s.close(); } catch { /* closed */ } }); // then Paste link is the way
+    s.on('message', (b, from) => {
+      if (b.length > 500 || !isPrivate(from.address) || !server || host !== '0.0.0.0') return;
+      let m = null; try { m = JSON.parse(b.toString('utf8')); } catch { return; }
+      if (!m || m.scripty !== 1 || !H.isNonce(m.find)) return;
+      if (m.id !== undefined ? !cfg.rows.some(r => r.kind === 'scripty' && r.id === m.id) : !pairing()) return;
+      const t = Date.now(); if (t - answers.t >= 1000) answers = { t, n: 0 };
+      if (++answers.n > 10) return;
+      s.send(JSON.stringify({ scripty: 1, find: m.find, name: name(pcName), port }), from.port, from.address, () => {});
+    });
+    s.bind(findPort);
+  }
+  function stopFinder() { const s = finder; finder = null; if (s) try { s.close(); } catch { /* closed */ } }
 
   function listen(at) {
     return new Promise(resolve => {
@@ -197,8 +265,10 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
   /** Listen exactly where the rows need it: nowhere, on this PC only, or on the network. */
   function sync() {
     queue = queue.then(async () => {
-      const need = cfg.rows.some(r => r.on && r.where === 'lan') ? '0.0.0.0' : cfg.rows.some(r => r.on) ? '127.0.0.1' : '';
+      const scriptys = cfg.rows.some(r => r.kind === 'scripty' && r.hash); // their keys work even while their sound is off
+      const need = pair || scriptys || cfg.rows.some(r => r.on && r.where === 'lan') ? '0.0.0.0' : cfg.rows.some(r => r.on) ? '127.0.0.1' : '';
       if (need !== host) { await close(); error = ''; if (need) await listen(need); }
+      if (pair || scriptys) startFinder(); else stopFinder();
       onStatus();
     });
     return queue;
@@ -208,7 +278,18 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
     sync,
     /** The window is gone or reloading: nobody could stop what is playing, so every receiver is cut off and falls silent. */
     silence() { for (const r of cfg.rows) { drop(r.id); bury(r.id); } },
-    stop() { queue = queue.then(close); return queue; },
+    stop() { pair = null; queue = queue.then(() => { stopFinder(); return close(); }); return queue; },
+    /** Shows a code for ten minutes, for one link. */
+    async pairOpen() {
+      if (cfg.rows.length >= MAX_ROWS) throw new Error('There are already ' + MAX_ROWS + ' links.');
+      pair = { code: H.newCode(), until: now() + pairMs, tries: 0 }; sessions.clear();
+      setTimeout(pairing, pairMs + 50).unref();
+      await sync();
+      return { code: pair.code };
+    },
+    async pairClose() { pair = null; sessions.clear(); await sync(); },
+    /** Where the other PC can find this one when searching is blocked. An address, nothing secret. */
+    pairLink() { const n = nets(port || cfg.port)[0]; if (!n) throw new Error('No network connection found.'); return 'scripty-link:' + new URL(n.url).host; },
     add(kind, where) {
       if (kind !== 'obs') throw new Error('Unknown kind of link.');
       if (cfg.rows.length >= MAX_ROWS) throw new Error('There are already ' + MAX_ROWS + ' links.');
@@ -220,16 +301,18 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
       const r = row(id);
       if (typeof patch.on === 'boolean') r.on = patch.on;
       if (typeof patch.volume === 'number') r.volume = num(patch.volume, 0, 1, r.volume);
+      if (r.kind === 'scripty' && typeof patch.keys === 'boolean') r.keys = patch.keys;
       if (patch.method === 'live' || patch.method === 'there') r.method = patch.method;
       if (typeof patch.name === 'string') r.name = name(patch.name) || r.name;
       store();
       write(id, JSON.stringify(configOf(r)) + '\n');
       await sync();
     },
-    async remove(id) { row(id); cfg.rows = cfg.rows.filter(r => r.id !== id); store(); cut(id); rates.delete('sound:' + id); rates.delete('other:' + id); loads.delete(id); retired.delete(id); await sync(); },
+    async remove(id) { row(id); cfg.rows = cfg.rows.filter(r => r.id !== id); store(); cut(id); rates.delete('sound:' + id); rates.delete('other:' + id); rates.delete('press:' + id); loads.delete(id); retired.delete(id); await sync(); },
     /** A fresh address for one row. The old one stops working. Goes to the clipboard, never to the window. */
     link(id) {
       const r = row(id), key = crypto.randomBytes(32).toString('base64url');
+      if (r.kind !== 'obs') throw new Error('A linked Scripty has no link to copy.');
       const at = r.where === 'lan' ? (nets(port || cfg.port)[0] || {}).url : 'http://127.0.0.1:' + (port || cfg.port) + '/';
       if (!at) throw new Error('No network connection found.');
       r.hash = sha(key).toString('hex'); store(); cut(id);
@@ -267,10 +350,10 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
       for (const r of cfg.rows) if (r.on && r.method === 'there') write(r.id, text);
     },
     status() {
-      return { running: !!server, connections: sockets.size, host, port: port || cfg.port, configuredPort: cfg.port, error, tooBig: [...tooBig], unavailable: [...unavailable],
+      return { running: !!server, connections: sockets.size, host, port: port || cfg.port, configuredPort: cfg.port, error, pairing: pairing() ? { code: pair.code, until: pair.until } : null, tooBig: [...tooBig], unavailable: [...unavailable],
         rows: cfg.rows.map(({ hash, ...r }) => ({ ...r, linked: !!hash, online: conns.has(r.id), total: offered.size, ready: 0, missed: [], ...reports.get(r.id) })) };
     },
   };
 }
 
-module.exports = { createRouting, cleanEvent, isPrivate, PORT };
+module.exports = { createRouting, cleanEvent, isPrivate, PORT, FIND_PORT };

@@ -1806,7 +1806,14 @@ function deckRestart() {
 }
 function deckReplay() { if (readingStale()) return; if (deck.last >= 0 && deck.last < deckCues().length) deckPlay(deck.last); else deckNext(); }
 function deckStop() { deck.timers.forEach(clearTimeout); deck.timers = []; Sound.stopAll(true); renderDeck(); }
-function runHotkey(a) { if (a === 'next') deckNext(); else if (a === 'source') nextSource(); else if (a === 'replay') deckReplay(); else if (a === 'stop') deckStop(); }
+function runHotkey(a) {
+  const there = { next: 'next-sound', replay: 'replay-sound', stop: 'stop-sounds' }[a], to = state.settings.keysTo;
+  if (there && to) { // the keys drive another Scripty. Never this one instead: the wrong script would play.
+    if (a === 'stop') deckStop(); // what is heard here falls silent in any case
+    return void api.rxCommand(to, there).catch(e => toast(cleanErr(e), 'err'));
+  }
+  if (a === 'next') deckNext(); else if (a === 'source') nextSource(); else if (a === 'replay') deckReplay(); else if (a === 'stop') deckStop();
+}
 // Next audio source: the same cue with a different sound each press; in the clip finder, the next tested clip. Listening changes nothing until you keep one.
 let lastCue = '', sources = { label: '', i: 0, list: [] };
 function cueSources(label) { return [cueMatch(label), ...K.soundsFor(label, state.sfxLib, K.BUILTIN_SOUNDS)].filter((s, i, all) => s && all.findIndex(x => x && x.id === s.id) === i); }

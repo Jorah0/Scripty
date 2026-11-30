@@ -27,7 +27,7 @@ function gotLinks(s) {
   if (state.view !== 'routing') return;
   const at = document.activeElement, body = $('#routing-body'), rows = [...body.querySelectorAll('[data-route^="row-"]')];
   // A control in use is left alone: only the words beside it change.
-  if (at && body.contains(at) && /^(INPUT|SELECT)$/.test(at.tagName) && rows.map(x => x.dataset.route).join() === s.rows.map(l => l.id).join()) return s.rows.forEach((l, i) => { rows[i].querySelector('.meta span').textContent = linkWord(l); });
+  if (at && body.contains(at) && /^(INPUT|SELECT)$/.test(at.tagName) && rows.map(x => x.dataset.route).join() === s.rows.map(l => l.id).join()) { for (const l of rxState.links) { const el = body.querySelector('[data-rx="' + CSS.escape(l.id) + '"] .meta span'); if (el) el.textContent = rxWord(l); } return s.rows.forEach((l, i) => { rows[i].querySelector('.meta span').textContent = linkWord(l); }); }
   renderRouting();
 }
 const linkWord = l => (!l.linked ? 'Copy the link, then add it in OBS' : !l.on ? 'Off' : !l.online ? 'Offline' : l.method === 'live' ? 'Live' : 'Ready, ' + l.ready + ' of ' + l.total + (l.total === 1 ? ' sound' : ' sounds')) +
@@ -38,7 +38,50 @@ const routeAdd = async where => gotLinks(await api.routeAdd(where));
 const routeRowSet = async (id, patch) => gotLinks(await api.routeSet(id, patch));
 const routeRemove = async id => gotLinks(await api.routeRemove(id));
 const routeCopy = async id => gotLinks(await api.routeCopy(id));
+// ---------- links to other Scriptys: this window receives ----------
+let rxState = { links: [] }, rxFound = [], rxNote = '';
+const rxPlayers = new Map();
+function rxPlayer(id) {
+  if (!rxPlayers.has(id)) rxPlayers.set(id, new RoutePlayer({
+    now: () => performance.now(), reportMs: 250,
+    fetchSound: async s => new Blob([await api.rxSound(id, s.id, s.ver)], { type: 'audio/wav' }),
+    report: r => api.rxReport(id, r).catch(() => false),
+    sound: { has: Sound.has, stopReceived: () => Sound.stopReceived(), playAs: (t, max, v, vol) => Sound.playAs(t, max, v, vol * ((rxState.links.find(l => l.id === id) || { volume: 1 }).volume)) },
+  }));
+  return rxPlayers.get(id);
+}
+async function rxClock(id) { const p = rxPlayer(id), t = performance.now(); try { const theirs = await api.rxTime(id); p.clock.sample(t, performance.now(), theirs); } catch { /* it just went */ } }
+async function rxEvent(id, m) {
+  const p = rxPlayer(id);
+  if (m.type === 'lost') return p.lost();
+  if (m.type === 'config' && !p.clock.ready) for (let i = 0; i < 3; i++) await rxClock(id);
+  return p.message(m);
+}
+function gotRx(s) {
+  rxState = s;
+  for (const [id, p] of rxPlayers) if (!s.links.some(l => l.id === id)) { p.lost(); rxPlayers.delete(id); }
+  if (state.settings.keysTo && !s.links.some(l => l.id === state.settings.keysTo)) { state.settings.keysTo = ''; saveSettings(); }
+  gotLinks(routeLinks);
+}
+const rxVolume = async (id, v) => gotRx(await api.rxVolume(id, v));
+const rxDisconnect = async id => gotRx(await api.rxDisconnect(id));
+function rxKeysTo(id) { state.settings.keysTo = rxState.links.some(l => l.id === id) ? id : ''; saveSettings(); }
+const rxWord = l => (l.removed ? 'The other PC removed this link' : l.online ? 'Connected' : 'Offline: looking for it') + (l.kept ? '' : ' · until Scripty closes');
+const showCode = c => c.slice(0, 5) + '-' + c.slice(5);
+const rxHTML = () => '<div class="card"><h3>' + ic('share') + 'Another Scripty</h3>' +
+  '<div class="hint"><b>To send from this PC:</b> let the other one connect, then type the code there. <b>To play sounds here:</b> find the PC that is sending and type its code.</div>' +
+  (routeLinks.pairing ? '<div class="row gap wrap"><span>Code for the other PC:</span><b style="font-size:20px;letter-spacing:1px">' + esc(showCode(routeLinks.pairing.code)) + '</b><button class="btn sm" data-action="route-pair-copy" title="For when the other PC cannot find this one. It holds no secret.">' + ic('copy') + 'Copy address</button><button class="btn sm ghost" data-action="route-pair-stop">Stop</button></div><div class="hint">Works once, for ten minutes. The first time, allow Scripty through Windows Firewall on Private networks.</div>'
+    : '<div class="row gap"><button class="btn sm" data-action="route-pair">' + ic('plus') + 'Let another Scripty connect</button></div>') +
+  '<div class="row gap wrap"><button class="btn sm" data-action="rx-find">' + ic('search') + 'Find a Scripty on this network</button><button class="btn sm ghost" data-action="rx-paste" title="When searching is blocked: copy the address on the other PC first">Paste address</button><span class="hint">' + esc(rxNote) + '</span></div>' +
+  rxFound.map(f => '<div class="list-row"><div class="meta"><b>' + esc(f.name) + '</b><span>Type the code it shows</span></div><input class="input" data-rx-code="' + esc(f.id) + '" maxlength="14" placeholder="ABCDE-12345" autocomplete="off" style="width:140px" aria-label="Code shown on ' + esc(f.name) + '"><button class="btn sm primary" data-action="rx-pair" data-id="' + esc(f.id) + '">Connect</button></div>').join('') +
+  rxState.links.map(l => '<div class="list-row" data-rx="' + esc(l.id) + '"><div class="meta"><b>Playing sounds from ' + esc(l.name) + '</b><span>' + esc(rxWord(l)) + '</span></div><input type="range" min="0" max="1" step="0.05" value="' + Number(l.volume) + '" data-rx-volume="' + esc(l.id) + '" style="width:110px" aria-label="Volume of ' + esc(l.name) + '"><button class="btn sm danger" data-action="rx-disconnect" data-id="' + esc(l.id) + '">Disconnect</button></div>').join('') +
+  (rxState.links.length ? '<div class="row gap"><label class="hint" for="rx-keys">My Next, Replay and Stop keys control</label><select class="input" id="rx-keys" style="width:200px">' + opts(['', ...rxState.links.map(l => l.id)], state.settings.keysTo || '', ['This Scripty', ...rxState.links.map(l => l.name)]) + '</select></div>' : '') +
+  '<div class="hint">A link lets the other PC hear these sounds and, if you allow it, press Next, Replay and Stop. It can never read scripts, settings or keys, or use AI. Messages are not encrypted on your network, so use it on one you trust.</div></div>';
 function startRouting() {
+  api.onRxEvent((id, m) => { rxEvent(id, m).catch(() => {}); });
+  api.onRxStatus(gotRx);
+  api.rxReady().then(gotRx);
+  setInterval(() => { for (const l of rxState.links) if (l.online) rxClock(l.id); }, 30000);
   Sound.onRouted(m => api.routeEvent(m));
   api.onRouteStatus(gotLinks);
   api.routeStatus().then(gotLinks);
@@ -80,7 +123,7 @@ async function renderRouting() {
     r.devices.map(d => routeRow(d.id, d.name, d.on, d.volume, pick(d, 'Choose…'), word(d, routeResult.devices[d.id]), true)).join('') +
     routeLinks.rows.map(l => routeRow(l.id, l.name, l.on, l.volume,
       '<select class="input" data-route-set="method" style="width:130px" aria-label="Method">' + opts(['there'], l.method, ['Play there']) + '</select>' +
-      '<button class="btn sm" data-action="route-copy" data-id="' + esc(l.id) + '" title="Makes a new link. The old one stops working.">' + ic('copy') + (l.linked ? 'New link' : 'Copy link') + '</button>', linkWord(l), true)).join('') +
+      (l.kind === 'scripty' ? '<label class="hint" style="display:flex;gap:6px;align-items:center"><input type="checkbox" data-route-set="keys"' + (l.keys ? ' checked' : '') + '>Its keys work here</label>' : '<button class="btn sm" data-action="route-copy" data-id="' + esc(l.id) + '" title="Makes a new link. The old one stops working.">' + ic('copy') + (l.linked ? 'New link' : 'Copy link') + '</button>'), linkWord(l), true)).join('') +
     (routeLinks.error ? '<div class="advice"><div class="warn">' + esc(routeLinks.error) + '</div></div><div class="row gap"><input class="input" id="route-port" type="number" min="1024" max="65535" value="' + Number(routeLinks.configuredPort) + '" style="max-width:130px" aria-label="Port"><button class="btn sm" data-action="route-port">Use this port</button></div>' : '') +
     '<div class="row gap wrap"><button class="btn sm" data-action="route-add" data-where="here">' + ic('plus') + 'OBS on this PC</button><button class="btn sm" data-action="route-add" data-where="lan">' + ic('plus') + 'OBS on another PC</button>' +
     '<button class="btn sm" data-action="route-add-device"' + (r.devices.length >= ROUTE_MAX ? ' disabled' : '') + '>' + ic('plus') + 'Windows device</button></div>' +
@@ -88,6 +131,7 @@ async function renderRouting() {
     '<div class="hint">Keep the link private: whoever has it can hear these sounds on your network. It cannot read scripts, change anything or use AI.</div>' +
     '<div class="hint">Cue sounds from the reader, the table read, the cue deck and Perform go to every row that is on. Trying a sound (the library, the clip finder, the cue list, the next-source key) stays on this PC.</div>' +
     '<div class="hint"><b>Into OBS with a Windows device:</b> choose a device nothing else plays on, then add an Audio Output Capture of it in OBS. If OBS also captures the device This PC plays on, you hear each sound twice.</div></div>' +
+    rxHTML() +
     '<div class="card"><h3>' + ic('keyboard') + 'Stream Deck</h3><div class="hint">Add a System, Hotkey button' + (hk.next ? ' set to <b>' + hkLabel('next') + '</b>' : ', after giving “Play the next cue” a key in Settings') + '. It plays the next cue, in step with the reading.' +
       (hk.global ? '' : ' “Work in other apps” is off, so it only works while Scripty has focus.') + '</div>' +
       (hk.global ? '' : '<div class="row gap"><button class="btn sm primary" data-action="route-hk-global">Turn on “Work in other apps”</button></div>') + '</div>';
@@ -95,14 +139,21 @@ async function renderRouting() {
 Object.assign(ACTIONS, {
   'route-add-device': () => { const r = routeSettings(); if (r.devices.length < ROUTE_MAX) r.devices.push({ id: 'out-' + crypto.randomUUID(), name: 'Output ' + (r.devices.length + 1), on: true, volume: 1, device: '', label: '' }); return saveRoute(); },
   'route-add': el => routeAdd(el.dataset.where), 'route-copy': async el => { await routeCopy(el.dataset.id); toast('Link copied. Paste it into a Browser Source in OBS.', 'ok'); },
+  'route-pair': async () => gotLinks(await api.routePairOpen()), 'route-pair-stop': async () => gotLinks(await api.routePairClose()), 'route-pair-copy': async () => { await api.routePairCopy(); toast('Address copied. On the other PC, press Paste address.', 'ok'); },
+  'rx-find': async () => { rxNote = 'Searching…'; await renderRouting(); rxFound = await api.rxFind(); rxNote = rxFound.length ? '' : 'None found. On the other PC press “Let another Scripty connect”, or use Paste address.'; await renderRouting(); },
+  'rx-paste': async () => { const f = await api.rxPaste(); if (f) { rxFound = [f]; rxNote = ''; } await renderRouting(); },
+  'rx-pair': async el => { const s = await api.rxPair(el.dataset.id, $('[data-rx-code="' + CSS.escape(el.dataset.id) + '"]').value); rxFound = []; if (document.activeElement) document.activeElement.blur(); gotRx(s); toast('Linked.', 'ok'); },
+  'rx-disconnect': el => rxDisconnect(el.dataset.id),
   'route-port': async () => gotLinks(await api.routePort(Number($('#route-port').value))),
   'route-remove': el => { if (routeLinks.rows.some(l => l.id === el.dataset.id)) return routeRemove(el.dataset.id); const r = routeSettings(); r.devices = r.devices.filter(d => d.id !== el.dataset.id); return saveRoute(); },
   'route-hk-global': async () => { state.settings.hotkeys.global = true; saveSettings(); await applyHotkeys(); return renderRouting(); },
 });
 document.addEventListener('change', e => {
+  if (e.target.id === 'rx-keys') return rxKeysTo(e.target.value);
+  if (e.target.dataset && e.target.dataset.rxVolume) return void rxVolume(e.target.dataset.rxVolume, Number(e.target.value)).catch(err => toast(cleanErr(err), 'err'));
   const k = e.target.dataset && e.target.dataset.routeSet, row = k && e.target.closest('[data-route]');
   if (!row) return;
-  if (routeLinks.rows.some(l => l.id === row.dataset.route)) return void routeRowSet(row.dataset.route, { [k]: k === 'on' ? e.target.checked : k === 'volume' ? Number(e.target.value) : e.target.value }).catch(err => toast(cleanErr(err), 'err'));
+  if (routeLinks.rows.some(l => l.id === row.dataset.route)) return void routeRowSet(row.dataset.route, { [k]: k === 'on' || k === 'keys' ? e.target.checked : k === 'volume' ? Number(e.target.value) : e.target.value }).catch(err => toast(cleanErr(err), 'err'));
   const r = routeSettings(), d = row.dataset.route === 'local' ? r.local : r.devices.find(x => x.id === row.dataset.route);
   if (!d) return;
   if (k === 'on') d.on = e.target.checked;
