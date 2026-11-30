@@ -420,8 +420,26 @@ async function smokeRouting(errors) {
     const lost = await on('window.__lost'); if (lost !== 1) errors.push('routing: two pages with one link fought over it: ' + lost);
     twin.destroy(); await until(() => !routing.status().rows[0].online, 5000); if (!(await until(() => routing.status().rows[0].online, 9000))) errors.push('routing: the first page did not come back');
     await on('window.__got = []; true'); await until(() => on('player.clock.ready'), 3000);
-    const live = await js('setView("routing").then(() => /live/i.test(document.getElementById("routing-body").textContent) || !!document.querySelector("#routing-body option[value=live]"))');
-    if (live) errors.push('routing: a method that does not work yet is offered');
+    // Live: the real mixer, over the real connection, measured at the receiver
+    await js('setView("routing")'); if (!(await js('!!document.querySelector("#routing-body option[value=live]")'))) errors.push('live: not offered');
+    await js('Sound.setVolume(1); Sound.setVariation(0); true'); await js('routeRowSet(' + JSON.stringify(row.id) + ', { method: "live" })');
+    if (!(await until(() => js('liveState[' + JSON.stringify(row.id) + '] === "on"'), 9000))) errors.push('live: did not connect: ' + await js('JSON.stringify(liveState)'));
+    else {
+      if (!(await js('/Live/.test(document.querySelector("[data-route=\\"' + row.id + '\\"] .meta span").textContent)'))) errors.push('live: the row does not say so');
+      await js('(async () => { const t = Sound.tap(); await t.ctx.setSinkId({ type: "none" }).catch(() => {}); await t.ctx.resume(); return true; })()');
+      await on('(async () => { window.__c = new AudioContext({ sampleRate: 48000 }); await __c.setSinkId({ type: "none" }).catch(() => {}); await __c.resume(); window.__an = __c.createAnalyser(); __an.fftSize = 16384; __c.createMediaStreamSource(liveOut.stream).connect(__an); window.__peak = async ms => { let m = 0; const x = new Float32Array(16384); for (const t = performance.now(); performance.now() - t < ms; await new Promise(r => setTimeout(r, 40))) { __an.getFloatTimeDomainData(x); m = x.reduce((a, v) => Math.max(a, Math.abs(v)), m); } return m; }; return true; })()');
+      const hear = async (code, ms) => { await wait(600); const p = on('__peak(' + ms + ')'); await wait(100); await js(code); return p; };
+      const tone = '(() => { Sound.play(state.sfxLib.find(s => s.id === ' + JSON.stringify(id) + '), 2, true); return true; })()', quiet = await hear('true', 500), loud = await hear(tone, 1500);
+      if (!(quiet < 0.01 && loud > 0.35 && loud < 0.65)) errors.push('live: heard ' + loud + ' for a 0.5 tone, and ' + quiet + ' for silence');
+      const tried = await hear('(() => { playCueLabel("routing test tone", null, 1, true); return true; })()', 1200); if (tried > 0.01) errors.push('live: trying a sound reached the receiver: ' + tried);
+      await js(tone); await wait(250); await js('Sound.stopAll(true)'); await wait(500); const after = await on('__peak(400)'); if (after > 0.02) errors.push('live: Stop did not reach the receiver: ' + after);
+      await on('window.__got = []; true'); await js('playCueLabel("door knock")'); await wait(300); if ((await on('window.__got')).some(g => g[0] === 'playAs')) errors.push('live: the message method played as well');
+      const bits = await on('(async () => { const s = [...(await live.pc.getStats()).values()]; return { servers: live.pc.getConfiguration().iceServers.length, pair: s.filter(x => x.type === "candidate-pair" && x.state === "succeeded").length, hosts: [...new Set(s.filter(x => /candidate$/.test(x.type)).map(x => x.candidateType))].join() }; })()'); if (bits.servers || !bits.pair) errors.push('live: ' + JSON.stringify(bits));
+      await js('routeRowSet(' + JSON.stringify(row.id) + ', { volume: 0.5 })'); if (!(await until(() => on('Math.abs(liveOut.el.volume - 0.5) < 0.001'), 2000))) errors.push('live: the row volume was not used');
+      await js('routeRowSet(' + JSON.stringify(row.id) + ', { volume: 1, method: "there" })'); if (!(await until(() => on('!live.pc && !liveOut'), 3000)) || !(await until(() => js('!Sound.mixing() && !liveSenders.size'), 3000))) errors.push('live: changing the method left it running');
+      await js('(async () => { const t = Sound.tap(); await t.ctx.setSinkId("").catch(() => {}); return true; })()');
+    }
+    await js('Sound.setVariation(state.settings.sfxVary); Sound.setVolume(state.settings.sfxVolume); setView("studio")');
     // volume, off, and a replaced link
     await js('routeRowSet(' + JSON.stringify(row.id) + ', { volume: 0.5 })'); await js('Sound.setVolume(0.8); playCueLabel("door knock")');
     if (!(await until(async () => (await on('window.__got')).some(g => g[0] === 'playAs' && Math.abs(g[3] - 0.4) < 0.001), 2000))) errors.push('routing: the row volume was not used: ' + JSON.stringify(await on('window.__got')));
@@ -437,8 +455,8 @@ async function smokeRouting(errors) {
 async function smokeLink(errors) {
   const wait = ms => new Promise(r => setTimeout(r, ms)), js = c => win.webContents.executeJavaScript(c), until = async (f, ms) => { for (const t = Date.now(); Date.now() - t < ms; await wait(30)) if (await f()) return true; return false; };
   const wav = Buffer.from(W.encode([Float32Array.from({ length: 48000 }, (_, i) => 0.5 * Math.sin(i / 8))], 48000)), f = dataPath('other.wav'); fs.writeFileSync(f, wav);
-  let saved = null; const pressed = [];
-  const other = createRouting({ staticDir: path.join(__dirname, 'src'), load: () => saved, save: r => { saved = r; }, soundInfo: id => (id === 'other-snd-1' ? { ver: '1', size: wav.length } : null), soundFile: () => f, encrypt: k => ({ k }), decrypt: o => o.k, onCommand: t => pressed.push(t), port: 0, findPort: SMOKE_FIND, pcName: 'OTHER-PC <b id=evil5>' });
+  let saved = null; const pressed = [], heardSdp = [];
+  const other = createRouting({ staticDir: path.join(__dirname, 'src'), load: () => saved, save: r => { saved = r; }, soundInfo: id => (id === 'other-snd-1' ? { ver: '1', size: wav.length } : null), soundFile: () => f, onSignal: (id, s) => heardSdp.push(s), encrypt: k => ({ k }), decrypt: o => o.k, onCommand: t => pressed.push(t), port: 0, findPort: SMOKE_FIND, pcName: 'OTHER-PC <b id=evil5>' });
   try {
     // this window receives
     const { code } = await other.pairOpen(); await js('setView("routing")');
@@ -455,8 +473,15 @@ async function smokeLink(errors) {
     if (!(await until(() => js('window.__rx.some(x => x[0] === "playAs" && x[2] === ' + wav.length + ' && Math.abs(x[3] - 0.5) < 0.001)'), 3000))) errors.push('link: the sound did not play here: ' + JSON.stringify(await js('window.__rx')));
     if (routing.status().rows.length) errors.push('link: a received sound made a row'); other.send({ type: 'stop', n: 2 }); if (!(await until(() => js('window.__rx.some(x => x[0] === "stopReceived")'), 2000))) errors.push('link: Stop did not arrive');
     // messages are taken in the order they came, however long the clock takes
-    const order = await js('(async () => { const log = [], was = rxClock; let k = 0; rxClock = () => sleep(k++ ? 1 : 120); rxPlayers.set("t", { clock: { ready: false }, message: m => { log.push(m.k); }, lost() { log.push("lost"); } }); rxEvent("t", { type: "config", k: 1 }); rxEvent("t", { type: "config", k: 2 }); rxEvent("t", { type: "stop", k: 3 }); rxEvent("t", { type: "lost" }); await sleep(500); rxClock = was; rxPlayers.delete("t"); return log.join(); })()');
+    const order = await js('(async () => { const log = [], was = rxClock; let k = 0; rxClock = () => sleep(k++ ? 1 : 120); rxPlayers.set("t", { clock: { ready: false }, config: { on: false }, message: m => { log.push(m.k); }, lost() { log.push("lost"); } }); rxEvent("t", { type: "config", k: 1 }); rxEvent("t", { type: "config", k: 2 }); rxEvent("t", { type: "stop", k: 3 }); rxEvent("t", { type: "lost" }); await sleep(500); rxClock = was; rxPlayers.delete("t"); return log.join(); })()');
     if (order !== '1,2,3,lost') errors.push('link: messages were taken out of order: ' + order);
+    // Live from the other PC: an oscillator in this window plays its mixer, everything between is real
+    { const rid = other.status().rows[0].id; await other.set(rid, { method: 'live' }); await until(() => js('rxPlayer(rxState.links[0].id).config.method === "live"'), 3000);
+      await js('window.__sig = []; window.__lc = new AudioContext({ sampleRate: 48000 }); (async () => { await __lc.setSinkId({ type: "none" }).catch(() => {}); await __lc.resume(); const o = __lc.createOscillator(), d = __lc.createMediaStreamDestination(); o.connect(d); o.start(); window.__ls = new LiveSender({ RTC: RTCPeerConnection, stream: d.stream, send: s => { window.__offer = s; }, onState: s => window.__sig.push(s) }); await __ls.start(); return true; })()');
+      await until(() => js('!!window.__offer'), 4000); other.signal(rid, await js('window.__offer')); if (!(await until(() => heardSdp.length, 5000))) errors.push('live: no answer from the linked window'); else await js('__ls.answer(' + JSON.stringify(heardSdp[0]) + ')');
+      if (!(await until(() => js('window.__sig.includes("on") && !!rxLive.get(rxState.links[0].id).out'), 9000))) errors.push('live: the linked window did not connect: ' + await js('JSON.stringify(window.__sig)'));
+      else { const v = await js('rxLive.get(rxState.links[0].id).out.el.volume'); if (Math.abs(v - 0.5) > 0.01) errors.push('live: the link volume was not used: ' + v); await js('Sound.stopAll(true)'); if (!(await js('rxLive.get(rxState.links[0].id).out.el.muted'))) errors.push('live: Stop here does not silence it'); }
+      await other.set(rid, { method: 'there' }); if (!(await until(() => js('!rxLive.get(rxState.links[0].id).pc'), 3000))) errors.push('live: changing the method there left it running here'); await js('__ls.stop(); __lc.close(); true'); }
     // a received sound is never sent on
     await js('window.__out = 0; { const was = Sound.onRouted(null); Sound.onRouted(m => { if (m.type === "play") window.__out++; was && was(m); }); } true'); other.send(cleanEvent({ type: 'play', n: 3, id: 'rain', v: { pitch: 1, gain: 1, offset: 0 }, volume: 1, max: 0 }));
     await until(() => js('window.__rx.some(x => x[1] === "rain")'), 2000); if (await js('window.__out')) errors.push('link: a received sound was sent on');
@@ -465,6 +490,7 @@ async function smokeLink(errors) {
     // a link that is missing at the moment does not hand its keys back to this script
     await js('rxKeysTo(rxState.links[0].id); window.__s = rxState; gotRx({ links: [] }); true'); if (!(await js('state.settings.keysTo'))) errors.push('link: a missing link silently changed what the keys do'); await js('document.getElementById("toasts").innerHTML = ""; editor().value = "[SFX: rain]"; refreshAnalysis(); deckRestart(); gotRx(window.__s); state.settings.keysTo = "row-gone"; runHotkey("next"); true');
     if (!(await until(() => js('/no longer exists/.test(document.getElementById("toasts").textContent) && deck.i === 0'), 3000))) errors.push('link: a key for a missing link played here, or said nothing'); await js('rxKeysTo("")');
+    if (!(await js('(async () => { const was = [rxState, routeLinks]; gotRx({ links: [{ id: "row-lost", name: "<b id=evil6>", unavailable: true, volume: 1 }] }); gotLinks({ ...routeLinks, rows: [{ id: "row-gone", kind: "scripty", name: "Old PC", unavailable: true, volume: 1, missed: [] }] }); await setView("routing"); await renderRouting(); const t = document.getElementById("routing-body"), ok = (t.textContent.match(/Not available on this PC or account/g) || []).length === 2 && !!t.querySelector("[data-action=rx-disconnect][data-id=row-lost]") && !!t.querySelector("[data-action=route-remove][data-id=row-gone]") && !document.getElementById("evil6"); rxState = was[0]; gotLinks(was[1]); return ok; })()'))) errors.push('link: a link that cannot be used is not shown, or cannot be removed');
     // the sound keys drive the other PC, and only when asked to
     await js('runHotkey("stop")'); await wait(150); if (pressed.length) errors.push('link: a key reached the other PC without being told to');
     await js('rxKeysTo(rxState.links[0].id); for (const k of ["next", "replay", "stop", "source"]) runHotkey(k); true'); if (!(await until(() => pressed.length === 3, 3000)) || pressed.sort().join() !== 'next-sound,replay-sound,stop-sounds') errors.push('link: the keys sent ' + pressed.join());
@@ -580,6 +606,7 @@ function initRouting() {
     soundFile: file,
     onStatus: () => { if (win && !win.isDestroyed()) win.webContents.send('route:status', routing.status()); },
     encrypt: k => (safeStorage.isEncryptionAvailable() ? encKey(k) : null), decrypt: decKey,
+    onSignal: (id, sdp) => { if (win && !win.isDestroyed()) win.webContents.send('route:answer', id, sdp); },
     onCommand: type => { if (win && !win.isDestroyed()) win.webContents.send('remote:command', { type }); },
     ...(SMOKE ? { port: 0, findPort: SMOKE_FIND } : {}),
   });
@@ -851,6 +878,8 @@ function registerIPC() {
   handle('rx:time', (e, id) => routeLink.time(String(id)));
   handle('rx:report', (e, id, r) => routeLink.report(String(id), r));
   handle('rx:command', (e, id, type) => routeLink.command(String(id), String(type)));
+  ipcMain.on('route:signal', (e, id, sdp) => routing.signal(String(id), sdp));
+  handle('rx:signal', (e, id, sdp) => routeLink.signal(String(id), sdp));
   ipcMain.on('route:offer', (e, ids) => { try { routing.offer(ids); } catch (err) { console.error(err); } });
   ipcMain.on('route:event', (e, m) => routing.send(cleanEvent(m)));
   handle('remote:status', () => remoteStatus());

@@ -12,6 +12,7 @@
   const rxOf = g => { if (!rx.has(g)) rx.set(g, { node: gain(1, limiter), audio: new Set() }); return rx.get(g); };
   // // sounds received from another Scripty: apart from everything of our own
   const lv = e => { const n = Number(e.volume); return e.volume == null || !Number.isFinite(n) ? 1 : Math.max(0, Math.min(4, n)) || 1; }; // library.json can hold anything
+  const liveIn = new Map(); // Live streams from other PCs
   const outs = new Map(); // extra Windows devices: id -> { device, trim, dest, el }
   const R = (a, b) => a + Math.random() * (b - a);
 
@@ -315,6 +316,13 @@
       }
       if (ctx && master) { const old = master; fadeMaster(old, ctx.currentTime); setTimeout(() => old.disconnect(), 60); newMaster(); } // fade, then orphan every scheduled node (and every variation bus) at once
     },
+    /** A Live stream from another PC. */
+    liveIn(group, stream) {
+      const el = new Audio();
+      el.srcObject = stream; liveIn.set(group, el);
+      (sink ? el.setSinkId(sink).catch(() => {}) : Promise.resolve()).then(() => el.play()).catch(() => {});
+      return { el, stream, volume(v) { el.volume = v; }, stop() { clearTimeout(el.unmute); el.pause(); el.srcObject = null; if (liveIn.get(group) === el) liveIn.delete(group); } };
+    },
     /** Play a received sound exactly as told: { id } built-in, { recipe } or { blob, level }. Resolves when it ends. */
     playAs(target, maxSeconds, v, vol, group) {
       if (target.blob) {
@@ -345,6 +353,7 @@
     },
     /** group: only what came from that PC. */
     stopReceived(group) {
+      for (const [g, x] of liveIn) if (group === undefined || g === group) { x.muted = true; clearTimeout(x.unmute); x.unmute = setTimeout(() => { x.muted = false; }, 3000); } // a stream cannot be rewound: silent until what was playing is over
       const gone = [...rx].filter(([g]) => group === undefined || g === group), playing = gone.flatMap(([, x]) => [...x.audio]);
       for (const [g] of gone) rx.delete(g);
       setTimeout(() => { for (const a of playing) a.pause(); }, 40);

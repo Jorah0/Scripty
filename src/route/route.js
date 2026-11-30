@@ -19,6 +19,17 @@ const player = new RoutePlayer({
   reportMs: 250,
   report: r => fetch('/api/route/status', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify(r) }).then(x => x.ok, () => false),
 });
+let liveOut = null;
+const live = new LiveReceiver({
+  RTC: RTCPeerConnection,
+  answer: sdp => { fetch('/api/route/signal', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ sdp }) }).catch(() => {}); },
+  play: stream => { const o = Sound.liveIn('', stream), stop = o.stop; liveOut = o; o.stop = () => { stop(); if (liveOut === o) liveOut = null; }; return o; },
+});
+function take(m) {
+  if (m && m.type === 'signal') { if (player.config.on && player.config.method === 'live') live.offer(m.sdp, player.config.volume); return; }
+  player.message(m);
+  if (m && m.type === 'config') { if (player.config.on && player.config.method === 'live') live.volume(player.config.volume); else live.stop(); }
+}
 async function syncClock() {
   const t = now(), r = await fetch('/api/route/time', { headers: auth, cache: 'no-store' });
   if (!r.ok) return {};
@@ -46,9 +57,9 @@ async function listen() {
       if (buf.length > 4e6) break;
       const lines = buf.split('\n');
       buf = lines.pop();
-      for (const l of lines) if (l) { let m = null; try { m = JSON.parse(l); } catch { continue; } if (m && m.type === 'replaced') replaced = true; else player.message(m); }
+      for (const l of lines) if (l) { let m = null; try { m = JSON.parse(l); } catch { continue; } if (m && m.type === 'replaced') replaced = true; else take(m); }
     }
-  } catch { /* Scripty closed, or the network is gone: try again */ } finally { clearInterval(watch); clearInterval(tick); player.lost(); }
+  } catch { /* Scripty closed, or the network is gone: try again */ } finally { clearInterval(watch); clearInterval(tick); live.stop(); player.lost(); }
   if (replaced) { // the same link is open somewhere newer, which now plays: wait until it has gone
     for (;;) { await sleep(3000); try { if (!(await syncClock()).open) break; } catch { break; } }
     player.clock.reset();

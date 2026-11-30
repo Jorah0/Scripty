@@ -23,16 +23,16 @@ function offerSounds() {
   routeOffered = s; api.routeOffer(ids);
 }
 function gotLinks(s) {
-  routeLinks = s;
+  if (s !== routeLinks) { routeLinks = s; checkLive(); }
   if (state.view !== 'routing') return;
   const at = document.activeElement, body = $('#routing-body'), rows = [...body.querySelectorAll('[data-route^="row-"]')];
   // A control in use is left alone: only the words beside it change.
   if (at && body.contains(at) && /^(INPUT|SELECT)$/.test(at.tagName) && rows.map(x => x.dataset.route).join() === s.rows.map(l => l.id).join()) { for (const l of rxState.links) { const el = body.querySelector('[data-rx="' + CSS.escape(l.id) + '"] .meta span'); if (el) el.textContent = rxWord(l); } return s.rows.forEach((l, i) => { rows[i].querySelector('.meta span').textContent = linkWord(l); }); }
   renderRouting();
 }
-const linkWord = l => (!l.linked ? 'Copy the link, then add it in OBS' : !l.on ? 'Off' : !l.online ? 'Offline' : l.method === 'live' ? 'Live' : 'Ready, ' + l.ready + ' of ' + l.total + (l.total === 1 ? ' sound' : ' sounds')) +
+const linkWord = l => l.unavailable ? 'Not available on this PC or account' : (!l.linked ? 'Copy the link, then add it in OBS' : !l.on ? 'Off' : !l.online ? 'Offline' : l.method === 'live' ? ({ on: 'Live', failed: 'Live could not connect. Trying again soon' }[liveState[l.id]] || 'Live, connecting…') : 'Ready, ' + l.ready + ' of ' + l.total + (l.total === 1 ? ' sound' : ' sounds')) +
   (l.online && l.missed.length ? ' · missed: ' + l.missed.map(soundName).join(', ') : '') +
-  (l.on && l.method === 'there' && routeLinks.tooBig.length ? ' · too large to send ahead: ' + routeLinks.tooBig.map(soundName).join(', ') : '') +
+  (l.on && l.method === 'there' && routeLinks.tooBig.length ? ' · too large to send ahead: ' + routeLinks.tooBig.map(soundName).join(', ') + '. Use Live for them.' : '') +
   (l.on && l.method === 'there' && (routeLinks.unavailable || []).length ? ' · cannot be sent (not a WAV): ' + routeLinks.unavailable.map(soundName).join(', ') : '');
 const routeAdd = async where => gotLinks(await api.routeAdd(where));
 const routeRowSet = async (id, patch) => gotLinks(await api.routeSet(id, patch));
@@ -40,13 +40,18 @@ const routeRemove = async id => gotLinks(await api.routeRemove(id));
 const routeCopy = async id => gotLinks(await api.routeCopy(id));
 // ---------- links to other Scriptys: this window receives ----------
 let rxState = { links: [] }, rxFound = [], rxNote = '';
-const rxPlayers = new Map();
+const rxPlayers = new Map(), rxLive = new Map();
+const rxVol = id => (rxState.links.find(l => l.id === id) || { volume: 1 }).volume;
+function rxLiveOf(id) {
+  if (!rxLive.has(id)) rxLive.set(id, new LiveReceiver({ RTC: RTCPeerConnection, answer: sdp => { api.rxSignal(id, sdp).catch(() => {}); }, play: stream => Sound.liveIn(id, stream) }));
+  return rxLive.get(id);
+}
 function rxPlayer(id) {
   if (!rxPlayers.has(id)) rxPlayers.set(id, new RoutePlayer({
     now: () => performance.now(), reportMs: 250,
     fetchSound: async s => new Blob([await api.rxSound(id, s.id, s.ver)], { type: 'audio/wav' }),
     report: r => api.rxReport(id, r).catch(() => false),
-    sound: { has: Sound.has, stopReceived: () => Sound.stopReceived(id), playAs: (t, max, v, vol) => Sound.playAs(t, max, v, vol * ((rxState.links.find(l => l.id === id) || { volume: 1 }).volume), id) },
+    sound: { has: Sound.has, stopReceived: () => Sound.stopReceived(id), playAs: (t, max, v, vol) => Sound.playAs(t, max, v, vol * rxVol(id), id) },
   }));
   return rxPlayers.get(id);
 }
@@ -54,20 +59,24 @@ async function rxClock(id) { const p = rxPlayer(id), t = performance.now(); try 
 /** Never waits before handing a message on: an older list must not overtake a newer one. */
 async function rxEvent(id, m) {
   const p = rxPlayer(id);
-  if (m.type === 'lost') return p.lost();
+  if (m.type === 'lost') { rxLiveOf(id).stop(); return p.lost(); }
+  if (m.type === 'signal') { if (p.config.on && p.config.method === 'live') rxLiveOf(id).offer(m.sdp, p.config.volume * rxVol(id)); return; }
   if (m.type === 'config' && !p.clock.ready) (async () => { for (let i = 0; i < 3; i++) await rxClock(id); })();
-  return p.message(m);
+  const done = p.message(m);
+  if (m.type === 'config') { if (p.config.on && p.config.method === 'live') rxLiveOf(id).volume(p.config.volume * rxVol(id)); else rxLiveOf(id).stop(); }
+  return done;
 }
 function gotRx(s) {
   rxState = s;
-  for (const [id, p] of rxPlayers) if (!s.links.some(l => l.id === id)) { p.lost(); rxPlayers.delete(id); }
+  for (const [id, p] of rxPlayers) if (!s.links.some(l => l.id === id)) { p.lost(); rxPlayers.delete(id); if (rxLive.has(id)) { rxLive.get(id).stop(); rxLive.delete(id); } }
+  for (const [id, x] of rxLive) x.volume(rxPlayer(id).config.volume * rxVol(id));
   gotLinks(routeLinks);
 }
 const lostKeys = () => (state.settings.keysTo && !rxState.links.some(l => l.id === state.settings.keysTo) ? [state.settings.keysTo] : []);
 const rxVolume = async (id, v) => gotRx(await api.rxVolume(id, v));
 const rxDisconnect = async id => { if (state.settings.keysTo === id) rxKeysTo(''); gotRx(await api.rxDisconnect(id)); }; // the only thing that gives the keys back by itself
 function rxKeysTo(id) { state.settings.keysTo = rxState.links.some(l => l.id === id) ? id : ''; saveSettings(); }
-const rxWord = l => (l.refused ? 'The other PC refuses this link: it was probably removed there' : l.online ? 'Connected' : 'Offline: looking for it') + (l.kept ? '' : ' · until Scripty closes');
+const rxWord = l => l.unavailable ? 'Not available on this PC or account' : (l.refused ? 'The other PC refuses this link: it was probably removed there' : l.online ? 'Connected' : 'Offline: looking for it') + (l.kept ? '' : ' · until Scripty closes');
 const showCode = c => c.slice(0, 5) + '-' + c.slice(5);
 const rxHTML = () => '<div class="card"><h3>' + ic('share') + 'Another Scripty</h3>' +
   '<div class="hint"><b>To send from this PC:</b> let the other one connect, then type the code there. <b>To play sounds here:</b> find the PC that is sending and type its code.</div>' +
@@ -81,6 +90,7 @@ const rxHTML = () => '<div class="card"><h3>' + ic('share') + 'Another Scripty</
 function startRouting() {
   api.onRxEvent((id, m) => { rxEvent(id, m).catch(() => {}); });
   api.onRxStatus(gotRx);
+  api.onRouteAnswer((id, sdp) => { const s = liveSenders.get(id); if (s) s.answer(sdp); });
   api.rxReady().then(gotRx);
   setInterval(() => { for (const l of rxState.links) if (l.online) rxClock(l.id); }, 30000);
   Sound.onRouted(m => api.routeEvent(m));
@@ -89,9 +99,24 @@ function startRouting() {
   let ticks = 0; setInterval(() => { if (!state.project || !routeLinks.rows.some(r => r.on)) return; if (++ticks % 5 === 0) routeOffered = ""; offerSounds(); }, 1000); // every 5 s in any case: a sound may have been replaced under the same id
   return applyRoute();
 }
+// ---------- Live: one connection for each row that wants it ----------
+const liveSenders = new Map(), liveState = {};
+const wantsLive = l => l.on && l.method === 'live' && !l.unavailable;
+function syncLive() {
+  const stream = Sound.feed();
+  for (const [id, s] of liveSenders) { const l = routeLinks.rows.find(x => x.id === id); if (!l || !wantsLive(l) || !l.online || s.stream !== stream) { s.stop(); liveSenders.delete(id); delete liveState[id]; } }
+  if (stream) for (const l of routeLinks.rows) if (wantsLive(l) && l.online && !liveSenders.has(l.id)) {
+    const s = new LiveSender({ RTC: RTCPeerConnection, stream, send: sdp => api.routeSignal(l.id, sdp), onState: st => { if (liveSenders.get(l.id) !== s) return; liveState[l.id] = st; gotLinks(routeLinks); } });
+    liveSenders.set(l.id, s); s.start();
+  }
+}
+let liveWanted = false;
+/** The mixer runs only while something needs it. */
+function checkLive() { const want = routeLinks.rows.some(wantsLive); if (want !== liveWanted) { liveWanted = want; applyRoute().catch(() => {}); } else syncLive(); }
 async function applyRoute() {
   const r = routeSettings();
-  routeResult = await Sound.route({ local: r.local, devices: r.devices.filter(d => d.on && d.device).map(({ id, volume, device }) => ({ id, volume, device })) });
+  routeResult = await Sound.route({ local: r.local, devices: r.devices.filter(d => d.on && d.device).map(({ id, volume, device }) => ({ id, volume, device })), live: liveWanted });
+  syncLive();
   const note = routeResult.local ? 'This PC’s output “' + (r.local.label || 'device') + '” ' + (routeResult.local === 'missing' ? 'is not connected' : 'could not be opened') + ', so sounds play on the Windows default.' : '';
   if (note && note !== routeNote) toast(note, 'err');
   routeNote = note;
@@ -122,13 +147,13 @@ async function renderRouting() {
   $('#routing-body').innerHTML = '<div class="card"><h3>' + ic('wave') + 'Where cue sounds play</h3>' +
     routeRow('local', 'This PC', r.local.on, r.local.volume, pick(r.local, 'Windows default'), !r.local.on ? 'Off: the reading keeps its timing, silently' : routeResult.local ? 'Device not available, using the Windows default' : '', false) +
     r.devices.map(d => routeRow(d.id, d.name, d.on, d.volume, pick(d, 'Choose…'), word(d, routeResult.devices[d.id]), true)).join('') +
-    routeLinks.rows.map(l => routeRow(l.id, l.name, l.on, l.volume,
-      '<select class="input" data-route-set="method" style="width:130px" aria-label="Method">' + opts(['there'], l.method, ['Play there']) + '</select>' +
+    routeLinks.rows.map(l => l.unavailable ? '<div class="list-row" data-route="' + esc(l.id) + '"><div class="meta"><b>' + esc(l.name) + '</b><span>' + esc(linkWord(l)) + '</span></div><button class="btn sm danger" data-action="route-remove" data-id="' + esc(l.id) + '">Remove</button></div>' : routeRow(l.id, l.name, l.on, l.volume,
+      '<select class="input" data-route-set="method" style="width:130px" aria-label="Method">' + opts(['there', 'live'], l.method, ['Play there', 'Live']) + '</select>' +
       (l.kind === 'scripty' ? '<label class="hint" style="display:flex;gap:6px;align-items:center"><input type="checkbox" data-route-set="keys"' + (l.keys ? ' checked' : '') + '>Its keys work here</label>' : '<button class="btn sm" data-action="route-copy" data-id="' + esc(l.id) + '" title="Makes a new link. The old one stops working.">' + ic('copy') + (l.linked ? 'New link' : 'Copy link') + '</button>'), linkWord(l), true)).join('') +
     (routeLinks.error ? '<div class="advice"><div class="warn">' + esc(routeLinks.error) + '</div></div><div class="row gap"><input class="input" id="route-port" type="number" min="1024" max="65535" value="' + Number(routeLinks.configuredPort) + '" style="max-width:130px" aria-label="Port"><button class="btn sm" data-action="route-port">Use this port</button></div>' : '') +
     '<div class="row gap wrap"><button class="btn sm" data-action="route-add" data-where="here">' + ic('plus') + 'OBS on this PC</button><button class="btn sm" data-action="route-add" data-where="lan">' + ic('plus') + 'OBS on another PC</button>' +
     '<button class="btn sm" data-action="route-add-device"' + (r.devices.length >= ROUTE_MAX ? ' disabled' : '') + '>' + ic('plus') + 'Windows device</button></div>' +
-    '<div class="hint"><b>Into OBS with a link:</b> copy the link, add a Browser Source with it in OBS, and tick “Control audio via OBS”. <b>Play there</b> sends your sounds ahead and plays the original quality on time. Copy the link again if this PC’s address changes.</div>' +
+    '<div class="hint"><b>Into OBS with a link:</b> copy the link, add a Browser Source with it in OBS, and tick “Control audio via OBS”. <b>Play there</b> sends your sounds ahead and plays the original quality on time. <b>Live</b> streams the mix as it plays: nothing to send ahead and any length, but compressed and a little later. Copy the link again if this PC’s address changes.</div>' +
     '<div class="hint">Keep the link private: whoever has it can hear these sounds on your network. It cannot read scripts, change anything or use AI.</div>' +
     '<div class="hint">Cue sounds from the reader, the table read, the cue deck and Perform go to every row that is on. Trying a sound (the library, the clip finder, the cue list, the next-source key) stays on this PC.</div>' +
     '<div class="hint"><b>Into OBS with a Windows device:</b> choose a device nothing else plays on, then add an Audio Output Capture of it in OBS. If OBS also captures the device This PC plays on, you hear each sound twice.</div></div>' +

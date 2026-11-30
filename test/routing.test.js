@@ -303,6 +303,19 @@ test('asking for sounds is limited too, refused requests included, and a refused
   } finally { await s.routing.stop(); }
 });
 
+test('Live messages pass only between a live row and its own receiver, with only their addresses in them', async () => {
+  const got = [], cand = ip => 'a=candidate:1 1 udp 2113937151 ' + ip + ' 50000 typ host', body = (...l) => ['v=0', 'o=- 1 2 IN IP4 203.0.113.5', 's=-', 't=0 0', 'm=audio 9 UDP/TLS/RTP/SAVPF 111', 'c=IN IP4 203.0.113.5', 'a=mid:0', ...l].join('\r\n') + '\r\n';
+  let from = '192.168.1.9'; const s = setup({ addressOf: () => from, onSignal: (id, sdp) => got.push([id, sdp]) }), a = await obsRow(s, { where: 'lan', set: { method: 'live' } }), b = await obsRow(s, { where: 'lan', set: { method: 'there' } });
+  try {
+    const la = listen(a.port, a.key), lb = listen(b.port, b.key); await la.opened; await lb.opened; await until(() => la.got.length && lb.got.length);
+    const post = (key, o) => req(a.port, '/api/route/signal', { method: 'POST', key, body: o }).then(r => r.status);
+    assert.equal(await post(a.key, { sdp: body(cand('192.168.1.9'), cand('8.8.8.8')) }), 204); assert.equal(got.length, 1); assert.equal(got[0][0], a.id); assert.ok(got[0][1].includes('192.168.1.9') && !/8\.8\.8\.8|203\.0/.test(got[0][1]));
+    for (const bad of [{}, { sdp: 5 }, { sdp: 'x' }, { sdp: body() + 'm=video 9 UDP/TLS/RTP/SAVPF 96\r\n' }]) assert.equal(await post(a.key, bad), 400); assert.equal(await post(b.key, { sdp: body(cand('192.168.1.9')) }), 403, 'a row that is not live'); await s.routing.set(a.id, { on: false }); assert.equal(await post(a.key, { sdp: body(cand('192.168.1.9')) }), 403, 'or is off'); assert.equal(got.length, 1);
+    s.routing.signal(a.id, body(cand('127.0.0.1'))); await s.routing.set(a.id, { on: true }); const n = la.got.length; s.routing.signal(a.id, 'junk'); s.routing.signal(b.id, body()); s.routing.signal('nope', body()); s.routing.signal(a.id, body(cand('8.8.8.8'))); assert.ok(await until(() => la.got.length > n)); const m = la.got.at(-1); assert.equal(m.type, 'signal'); assert.ok(!/8\.8\.8\.8|203\.0/.test(m.sdp)); assert.ok(!lb.got.some(x => x.type === 'signal')); assert.equal(la.got.filter(x => x.type === 'signal').length, 1);
+    const codes = []; for (let i = 0; i < 30; i++) codes.push(await post(a.key, { sdp: body(cand('192.168.1.9')) })); assert.ok(codes.includes(429), 'connecting is limited');
+  } finally { await s.routing.stop(); }
+});
+
 test('settings from an older or edited file load safely', async () => {
   for (const bad of [null, 5, {}, { rows: 'x' }, { rows: [null, 5, { id: 1 }, { id: 'row-1', kind: 'phone' }, { id: 'row-2', kind: 'obs', volume: 'x', method: 'shell', where: 'internet', name: 5, on: 'yes', hash: 7 }] }]) {
     const routing = createRouting({ staticDir: '.', load: () => bad, save: () => {}, soundInfo: () => null, soundFile: () => null, port: 0 });

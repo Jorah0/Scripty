@@ -23,6 +23,7 @@ const STATIC = {
   '/route/route.js': ['route/route.js', 'text/javascript; charset=utf-8'],
   '/route/player.js': ['route/player.js', 'text/javascript; charset=utf-8'],
   '/scriptkit.js': ['core/scriptkit.js', 'text/javascript; charset=utf-8'],
+  '/route/live.js': ['route/live.js', 'text/javascript; charset=utf-8'],
   '/sfx.js': ['sfx.js', 'text/javascript; charset=utf-8'],
 };
 const CSP = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; media-src blob:";
@@ -40,6 +41,31 @@ function isPrivate(a) {
 
 const isLoopback = a => /^(::1|(::ffff:)?127\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i.test(String(a));
 
+const bare = a => String(a == null ? '' : a).replace(/^::ffff:/i, '');
+const ownAddresses = () => Object.values(os.networkInterfaces()).flat().filter(a => a && a.family === 'IPv4' && !a.internal && isPrivate(a.address)).map(a => a.address);
+/** The addresses a peer may name: the one it is connected from, or, on this very PC, the ones this PC has (a connection cannot use 127.0.0.1). */
+const peerAddresses = a => (isLoopback(bare(a)) ? ownAddresses() : [bare(a)]);
+/** A WebRTC description with only these addresses left in it, so it can make nobody contact anything else. '' when it is not one plain audio description. */
+function rewriteSdp(text, addresses) {
+  const ok = (Array.isArray(addresses) ? addresses : []).filter(a => net.isIPv4(String(a)) && isPrivate(a));
+  if (typeof text !== 'string' || text.length > 32768 || !ok.length) return '';
+  const lines = text.split(/\r?\n/).filter(Boolean), out = [];
+  if (lines[0] !== 'v=0' || lines.length > 500 || lines.filter(l => l.startsWith('m=')).length !== 1 || !lines.some(l => /^m=audio \d+ UDP\/TLS\/RTP\/SAVPF [\d ]+$/.test(l))) return '';
+  let n = 0;
+  for (const l of lines) {
+    if (l.length > 1000 || !/^[a-z]=[\x20-\x7e]*$/.test(l)) return '';
+    if (l.startsWith('a=candidate')) {
+      const f = /^a=candidate:([\w+/]{1,32}) (\d) udp (\d{1,10}) (\S+) (\d{1,5}) typ host/i.exec(l), port = f && Number(f[5]), at = f && (ok.includes(f[4]) ? f[4] : /^[\w-]{1,63}\.local$/i.test(f[4]) ? ok[0] : '');
+      if (at && port >= 1024 && port <= 65535 && n++ < 20) out.push('a=candidate:' + f[1] + ' ' + f[2] + ' udp ' + f[3] + ' ' + at + ' ' + port + ' typ host');
+    } else if (l.startsWith('a=remote-candidates')) continue;
+    else if (l.startsWith('c=')) out.push('c=IN IP4 0.0.0.0');
+    else if (l.startsWith('o=')) out.push('o=- ' + ((/^o=\S+ (\d{1,20}) (\d{1,10}) /.exec(l) || []).slice(1).join(' ') || '1 1') + ' IN IP4 127.0.0.1');
+    else if (l.startsWith('a=rtcp:')) out.push('a=rtcp:9 IN IP4 0.0.0.0');
+    else out.push(l);
+  }
+  return out.join('\r\n') + '\r\n';
+}
+
 /** What the window may announce, rebuilt field by field: no names, no labels, no paths. null: not something to send. */
 function cleanEvent(m) {
   if (!m || typeof m !== 'object' || !Number.isSafeInteger(m.n) || m.n < 0) return null;
@@ -52,7 +78,7 @@ function cleanEvent(m) {
   return e;
 }
 
-function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus = () => {}, port: forced, addressOf = req => req.socket.remoteAddress, nets = lanNets, findPort = FIND_PORT, pcName = os.hostname(), onCommand = () => {}, encrypt = () => null, decrypt = () => '', now = Date.now, pairMs = PAIR_MS, idleMs = 30000, replaceMs = 1000, beatMs = 1500, maxPending = 1024 * 1024 }) {
+function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus = () => {}, port: forced, addressOf = req => req.socket.remoteAddress, nets = lanNets, findPort = FIND_PORT, pcName = os.hostname(), onCommand = () => {}, onSignal = () => {}, encrypt = () => null, decrypt = () => '', now = Date.now, pairMs = PAIR_MS, idleMs = 30000, replaceMs = 1000, beatMs = 1500, maxPending = 1024 * 1024 }) {
   const raw = load() || {};
   const unlock = k => { try { return k && typeof k === 'object' ? String(decrypt(k) || '') : ''; } catch { return ''; } }; // stored on another PC or account: no use here
   const cfg = {
@@ -61,7 +87,8 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
       .map(r => ({ id: r.id, kind: r.kind, name: name(r.name) || (r.kind === 'obs' ? 'OBS' : 'Scripty'), where: r.where === 'lan' || r.kind === 'scripty' ? 'lan' : 'here', on: r.on === true, ...(r.kind === 'scripty' ? { keys: r.keys === true } : {}), volume: num(r.volume, 0, 1, 1), method: r.method === 'live' ? 'live' : 'there',
         hash: r.kind === 'obs' && typeof r.hash === 'string' && /^[0-9a-f]{64}$/.test(r.hash) ? r.hash : '', ...(r.kind === 'scripty' ? { stored: r.key, secret: unlock(r.key) } : {}) })).filter(r => r.kind === 'obs' || r.secret),
   };
-  const locked = (Array.isArray(raw.rows) ? raw.rows : []).filter(r => r && typeof r === 'object' && r.kind === 'scripty' && r.key && !cfg.rows.some(x => x.id === r.id)); // links that cannot be used on this PC or account now: kept as they are
+  const locked = (Array.isArray(raw.rows) ? raw.rows : []).filter(r => r && typeof r === 'object' && r.kind === 'scripty' && r.key && typeof r.id === 'string' && SOUND_ID.test(r.id) && !cfg.rows.some(x => x.id === r.id)).slice(0, MAX_ROWS); // links that cannot be used on this PC or account now: kept as they are, shown, removable
+  const full = () => cfg.rows.length + locked.length >= MAX_ROWS;
   let server = null, host = '', port = 0, linkServer = null, linkPort = 0, pairServer = null, pairPort = 0, error = '', offered = new Map(), tooBig = [], unavailable = [], queue = Promise.resolve();
   const sent = new Set(); // ids announced lately: the only other ones a receiver may name
   const sockets = new Set(), conns = new Map(), reports = new Map(), rates = new Map(), loads = new Map(), retired = new Map(); // by row id
@@ -178,6 +205,15 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
       res.writeHead(200, { 'Content-Type': 'audio/wav', 'Content-Length': s.size, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
       return pipeline(file, res, () => {});
     }
+    if (req.method === 'POST' && p === '/api/route/signal') {
+      if (!allow(r.id, 'signal:', 10)) return send(res, 429, { error: 'Slow down' });
+      let b; try { b = await readJSON(req); } catch { return send(res, 400, { error: 'Bad request' }); }
+      if (!cfg.rows.includes(r) || !r.on || r.method !== 'live') return send(res, 403, { error: 'Off' });
+      const sdp = rewriteSdp(b.sdp, peerAddresses(from));
+      if (!sdp) return send(res, 400, { error: 'Bad request' });
+      onSignal(r.id, sdp);
+      return send(res, 204);
+    }
     if (req.method === 'POST' && p === '/api/route/command') {
       if (r.kind !== 'scripty' || !r.keys) return send(res, 403, { error: 'Off' });
       if (!allow(r.id, 'press:', 20)) return send(res, 429, { error: 'Slow down' });
@@ -229,7 +265,7 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
       return send(res, 403, { error: 'That code is not right' });
     }
     pair = null; sessions.clear(); // a code works once
-    if (cfg.rows.length >= MAX_ROWS) { after(res); return send(res, 409, { error: 'Too many links' }); }
+    if (full()) { after(res); return send(res, 409, { error: 'Too many links' }); }
     const key = crypto.randomBytes(32).toString('base64url'), r = { id: 'row-' + crypto.randomUUID(), kind: 'scripty', name: name(b.name) || 'Scripty', where: 'lan', on: true, keys: true, volume: 1, method: 'there', hash: '', secret: key, stored: encrypt(key) || null };
     cfg.rows.push(r); store();
     await startLink();
@@ -336,7 +372,7 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
     stop() { pair = null; queue = queue.then(async () => { stopFinder(); for (const id of [...conns.keys()]) drop(id); await stopPair(); await stopLink(); return close(); }); return queue; },
     /** Shows a code for ten minutes, for one link. */
     async pairOpen() {
-      if (cfg.rows.length >= MAX_ROWS) throw new Error('There are already ' + MAX_ROWS + ' links.');
+      if (full()) throw new Error('There are already ' + MAX_ROWS + ' links.');
       const mine = pair = { code: H.newCode(), until: now() + pairMs, tries: 0 }; sessions.clear();
       setTimeout(pairing, pairMs + 50).unref();
       await sync();
@@ -349,7 +385,7 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
     ignore(n) { ownSearches.add(n); if (ownSearches.size > 50) ownSearches.delete(ownSearches.values().next().value); },
     add(kind, where) {
       if (kind !== 'obs') throw new Error('Unknown kind of link.');
-      if (cfg.rows.length >= MAX_ROWS) throw new Error('There are already ' + MAX_ROWS + ' links.');
+      if (full()) throw new Error('There are already ' + MAX_ROWS + ' links.');
       const r = { id: 'row-' + crypto.randomUUID(), kind, name: where === 'lan' ? 'OBS, other PC' : 'OBS on this PC', where: where === 'lan' ? 'lan' : 'here', on: false, volume: 1, method: 'there', hash: '' };
       cfg.rows.push(r); store();
       return r.id;
@@ -365,7 +401,10 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
       write(id, JSON.stringify(configOf(r)) + '\n');
       await sync();
     },
-    async remove(id) { row(id); cfg.rows = cfg.rows.filter(r => r.id !== id); store(); cut(id); rates.delete('sound:' + id); rates.delete('other:' + id); rates.delete('press:' + id); loads.delete(id); retired.delete(id); await sync(); },
+    async remove(id) {
+      const i = locked.findIndex(r => r.id === id);
+      if (i >= 0) { locked.splice(i, 1); store(); onStatus(); return; }
+      row(id); cfg.rows = cfg.rows.filter(r => r.id !== id); store(); cut(id); rates.delete('sound:' + id); rates.delete('other:' + id); rates.delete('press:' + id); rates.delete('signal:' + id); loads.delete(id); retired.delete(id); await sync(); },
     /** A fresh address for one row. The old one stops working. Goes to the clipboard, never to the window. */
     link(id) {
       const r = row(id), key = crypto.randomBytes(32).toString('base64url');
@@ -395,6 +434,13 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
       for (const r of cfg.rows) write(r.id, JSON.stringify(configOf(r)) + '\n');
       onStatus();
     },
+    /** A Live offer for one row's receiver. */
+    signal(id, text) {
+      const r = cfg.rows.find(x => x.id === id), c = conns.get(id);
+      if (!r || !c || !r.on || r.method !== 'live' || !c.res.socket) return;
+      const sdp = rewriteSdp(text, peerAddresses(c.res.socket.localAddress));
+      if (sdp) write(id, JSON.stringify({ type: 'signal', sdp }) + '\n');
+    },
     /** e: from cleanEvent. Never waits for anyone. */
     send(e) {
       if (!e) return;
@@ -408,9 +454,10 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
     },
     status() {
       return { running: !!(server || linkServer || pairServer), linkPort, pairPort, connections: sockets.size, host, port: port || cfg.port, configuredPort: cfg.port, error, pairing: pairing() ? { code: pair.code, until: pair.until } : null, tooBig: [...tooBig], unavailable: [...unavailable],
-        rows: cfg.rows.map(({ hash, secret, stored, ...r }) => ({ ...r, linked: !!(hash || secret), kept: !secret || !!stored, online: conns.has(r.id), total: offered.size, ready: 0, missed: [], ...reports.get(r.id) })) };
+        rows: cfg.rows.map(({ hash, secret, stored, ...r }) => ({ ...r, linked: !!(hash || secret), kept: !secret || !!stored, online: conns.has(r.id), total: offered.size, ready: 0, missed: [], ...reports.get(r.id) }))
+          .concat(locked.map(r => ({ id: r.id, kind: 'scripty', name: name(r.name) || 'Scripty', where: 'lan', unavailable: true, on: false, keys: false, volume: 1, method: 'there', linked: true, kept: true, online: false, total: 0, ready: 0, missed: [] }))) };
     },
   };
 }
 
-module.exports = { createRouting, cleanEvent, isPrivate, PORT, FIND_PORT };
+module.exports = { createRouting, cleanEvent, isPrivate, rewriteSdp, peerAddresses, PORT, FIND_PORT };
