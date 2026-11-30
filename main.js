@@ -503,7 +503,7 @@ function initRouting() {
   routing = createRouting({
     staticDir: path.join(__dirname, 'src'), load: () => config.remote.routing, save: r => { config.remote.routing = r; saveConfig(); },
     soundInfo: id => { const f = file(id); try { const s = fs.statSync(f); return { ver: s.mtimeMs.toString(36) + '-' + s.size.toString(36), size: s.size }; } catch { return null; } },
-    readSound: id => fs.readFileSync(file(id)),
+    soundFile: file,
     onStatus: () => { if (win && !win.isDestroyed()) win.webContents.send('route:status', routing.status()); },
     ...(SMOKE ? { port: 0 } : {}),
   });

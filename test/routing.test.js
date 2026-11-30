@@ -2,11 +2,15 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('http');
 const path = require('path');
+const fs = require('fs');
+const os = require('os');
 const crypto = require('crypto');
 const W = require('../src/core/wav.js');
 const { createRouting, isPrivate, cleanEvent } = require('../src/core/routing.js');
 const { RouteClock, RoutePlayer } = require('../src/route/player.js');
 
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'scripty-routing-'));
+test.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const until = async (f, ms = 2000) => { for (const t = Date.now(); Date.now() - t < ms; await sleep(10)) if (f()) return true; return false; };
 const wav = secs => Buffer.from(W.encode([new Float32Array(Math.round(48000 * secs)).fill(0.1)], 48000));
@@ -16,7 +20,7 @@ function setup(over) {
   const sounds = { 'sound-aaa': { buf: wav(0.1), ver: '1' }, 'sound-bbb': { buf: wav(0.2), ver: '1' } }, statuses = [];
   const routing = createRouting({
     staticDir: path.join(__dirname, '..', 'src'), load: () => saved, save: r => { saved = JSON.parse(JSON.stringify(r)); },
-    soundInfo: id => (Object.hasOwn(sounds, id) ? { ver: sounds[id].ver, size: sounds[id].size || sounds[id].buf.length } : null), readSound: id => sounds[id].buf, onStatus: () => statuses.push(1), port: 0, ...over,
+    soundInfo: id => (Object.hasOwn(sounds, id) ? { ver: sounds[id].ver, size: sounds[id].size || sounds[id].buf.length } : null), soundFile: id => { const f = path.join(tmp, id + '-' + crypto.randomUUID()); fs.writeFileSync(f, sounds[id].buf); return f; }, onStatus: () => statuses.push(1), port: 0, ...over,
   });
   return { routing, sounds, statuses, saved: () => saved };
 }
@@ -161,9 +165,45 @@ test('one receiver cannot use up the server', async () => {
   } finally { all.forEach(l => l.close()); await s.routing.stop(); }
 });
 
+test('a link that is off gives nothing away', async () => {
+  const s = setup(), a = await obsRow(s), b = await obsRow(s); s.routing.offer(['sound-aaa']);
+  try {
+    const l = listen(b.port, b.key); await l.opened; await until(() => l.got.length);
+    assert.equal((await req(b.port, '/api/route/sound/sound-aaa', { key: b.key })).status, 200);
+    await s.routing.set(b.id, { on: false }); assert.ok(await until(() => l.got.length === 2)); assert.deepEqual([l.got[1].on, l.got[1].sounds], [false, []]);
+    assert.equal((await req(b.port, '/api/route/sound/sound-aaa', { key: b.key })).status, 403);
+    assert.equal((await req(a.port, '/api/route/sound/sound-aaa', { key: a.key })).status, 200, 'the other row still works'); l.close();
+  } finally { await s.routing.stop(); }
+});
+
+test('a link for this PC is worth nothing from another one, even while the network can reach the server', async () => {
+  let from = '127.0.0.1'; const s = setup({ addressOf: () => from }), here = await obsRow(s), lan = await obsRow(s, { where: 'lan' }); s.routing.offer(['sound-aaa']);
+  const port = s.routing.status().port, paths = ['/api/route/time', '/api/route/events', '/api/route/sound/sound-aaa'];
+  try {
+    assert.equal(s.routing.status().host, '0.0.0.0');
+    for (from of ['192.168.1.9', '::ffff:10.0.0.4', '100.64.0.9']) for (const p of paths) assert.equal((await req(port, p, { key: here.key })).status, 403, from + p);
+    assert.equal((await req(port, '/api/route/status', { method: 'POST', key: here.key, body: { ready: 1 } })).status, 403);
+    assert.equal((await req(port, '/api/route/time', { key: lan.key })).status, 200, 'a network link works from there');
+    from = '8.8.8.8'; assert.equal((await req(port, '/api/route/time', { key: lan.key })).status, 403, 'but never from the internet');
+    for (from of ['127.0.0.1', '::1', '::ffff:127.0.0.1']) assert.equal((await req(port, '/api/route/time', { key: here.key })).status, 200, from);
+  } finally { await s.routing.stop(); }
+});
+
+test('downloads: two at a time for a link, and they end with it', async () => {
+  const s = setup({ idleMs: 400 }), a = await obsRow(s), big = wav(60); s.sounds['sound-big'] = { buf: big, ver: '1' }; s.routing.offer(['sound-big']);
+  const hold = key => new Promise(resolve => { const r = http.get({ host: '127.0.0.1', port: a.port, path: '/api/route/sound/sound-big', agent: false, headers: { authorization: 'Bearer ' + key } }, res => { res.pause(); res.on('error', () => {}); open.push(r); resolve(res.statusCode); }); r.on('error', () => resolve(0)); });
+  const open = []; // the server is asked, not the client: a paused client does not notice that it was cut off
+  try {
+    assert.deepEqual([await hold(a.key), await hold(a.key), await hold(a.key)], [200, 200, 429]);
+    let code = 429; for (const t = Date.now(); code === 429 && Date.now() - t < 5000; await sleep(50)) code = await hold(a.key);
+    assert.equal(code, 200, 'readers that stopped were dropped'); await hold(a.key); assert.equal(await hold(a.key), 429);
+    const key = keyOf(s.routing.link(a.id)); await sleep(50); assert.deepEqual([await hold(key), await hold(key)], [200, 200], 'a replaced link ends its downloads at once');
+  } finally { open.forEach(r => r.destroy()); await s.routing.stop(); }
+});
+
 test('settings from an older or edited file load safely', async () => {
   for (const bad of [null, 5, {}, { rows: 'x' }, { rows: [null, 5, { id: 1 }, { id: 'row-1', kind: 'phone' }, { id: 'row-2', kind: 'obs', volume: 'x', method: 'shell', where: 'internet', name: 5, on: 'yes', hash: 7 }] }]) {
-    const routing = createRouting({ staticDir: '.', load: () => bad, save: () => {}, soundInfo: () => null, readSound: () => null, port: 0 });
+    const routing = createRouting({ staticDir: '.', load: () => bad, save: () => {}, soundInfo: () => null, soundFile: () => null, port: 0 });
     const rows = routing.status().rows; assert.ok(rows.length <= 1);
     if (rows[0]) assert.deepEqual({ kind: rows[0].kind, volume: rows[0].volume, method: rows[0].method, where: rows[0].where, on: rows[0].on, linked: rows[0].linked }, { kind: 'obs', volume: 1, method: 'there', where: 'here', on: false, linked: false });
   }

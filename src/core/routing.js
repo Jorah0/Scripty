@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const net = require('net');
+const { pipeline } = require('stream');
 const K = require('./scriptkit.js');
 const W = require('./wav.js');
 const { lanNets, HOST_OK, sha } = require('./remote.js');
@@ -32,6 +33,8 @@ function isPrivate(a) {
   return x === 10 || x === 127 || (x === 172 && y >= 16 && y <= 31) || (x === 192 && y === 168) || (x === 169 && y === 254) || (x === 100 && y >= 64 && y <= 127);
 }
 
+const isLoopback = a => /^(::1|(::ffff:)?127\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i.test(String(a));
+
 /** What the window may announce, rebuilt field by field: no names, no labels, no paths. null: not something to send. */
 function cleanEvent(m) {
   if (!m || typeof m !== 'object' || !Number.isSafeInteger(m.n) || m.n < 0) return null;
@@ -44,7 +47,7 @@ function cleanEvent(m) {
   return e;
 }
 
-function createRouting({ staticDir, load, save, soundInfo, readSound, onStatus = () => {}, port: forced, beatMs = 1500, maxPending = 1024 * 1024 }) {
+function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus = () => {}, port: forced, addressOf = req => req.socket.remoteAddress, idleMs = 30000, beatMs = 1500, maxPending = 1024 * 1024 }) {
   const raw = load() || {};
   const cfg = {
     port: Number.isInteger(raw.port) && raw.port >= 1024 && raw.port <= 65535 ? raw.port : PORT,
@@ -53,7 +56,7 @@ function createRouting({ staticDir, load, save, soundInfo, readSound, onStatus =
         hash: typeof r.hash === 'string' && /^[0-9a-f]{64}$/.test(r.hash) ? r.hash : '' })),
   };
   let server = null, host = '', port = 0, error = '', offered = new Map(), tooBig = [], queue = Promise.resolve();
-  const sockets = new Set(), conns = new Map(), reports = new Map(), rates = new Map(); // by row id
+  const sockets = new Set(), conns = new Map(), reports = new Map(), rates = new Map(), loads = new Map(); // by row id
   const store = () => save({ port: cfg.port, rows: cfg.rows });
   const row = id => { const r = cfg.rows.find(x => x.id === id); if (!r) throw new Error('That link no longer exists.'); return r; };
   const clock = () => performance.now(); // never set back or forward, unlike the time of day
@@ -82,7 +85,7 @@ function createRouting({ staticDir, load, save, soundInfo, readSound, onStatus =
       req.on('error', reject);
     });
   }
-  const configOf = r => ({ type: 'config', on: r.on, volume: r.volume, method: r.method, sounds: [...offered].map(([id, s]) => ({ id, ver: s.ver, size: s.size })) });
+  const configOf = r => ({ type: 'config', on: r.on, volume: r.volume, method: r.method, sounds: !r.on ? [] : [...offered].map(([id, s]) => ({ id, ver: s.ver, size: s.size })) });
   function write(id, text) {
     const c = conns.get(id);
     if (!c) return;
@@ -97,8 +100,11 @@ function createRouting({ staticDir, load, save, soundInfo, readSound, onStatus =
     onStatus();
   }
 
+  function cut(id) { drop(id); for (const res of loads.get(id) || []) res.destroy(); }
+
   async function handle(req, res) {
-    if (!isPrivate(req.socket.remoteAddress)) return send(res, 403, { error: 'Only from this network' });
+    const from = addressOf(req);
+    if (!isPrivate(from)) return send(res, 403, { error: 'Only from this network' });
     const h = String(req.headers.host || '');
     if (!HOST_OK.test(h)) return send(res, 421, { error: 'Bad host' });
     if (req.headers.origin && req.headers.origin !== 'http://' + h) return send(res, 403, { error: 'Cross-origin requests are not allowed' });
@@ -110,6 +116,7 @@ function createRouting({ staticDir, load, save, soundInfo, readSound, onStatus =
     if (!p.startsWith('/api/route/')) return send(res, 404, { error: 'Not found' });
     const r = find(req);
     if (!r) return send(res, 401, { error: 'Not linked' });
+    if (r.where !== 'lan' && !isLoopback(from)) return send(res, 403, { error: 'This link is for the other PC only' });
     if (!allow(r.id)) return send(res, 429, { error: 'Slow down' });
     if (req.method === 'GET' && p === '/api/route/time') return send(res, 200, { t: clock() });
     if (req.method === 'GET' && p === '/api/route/events') {
@@ -125,11 +132,23 @@ function createRouting({ staticDir, load, save, soundInfo, readSound, onStatus =
     }
     const m = /^\/api\/route\/sound\/([^/]+)$/.exec(p);
     if (req.method === 'GET' && m) {
-      const s = offered.get(m[1]), now = s && soundInfo(m[1]);
+      if (!r.on) return send(res, 403, { error: 'Off' });
+      const s = offered.get(m[1]), now = s && soundInfo(m[1]), mine = loads.get(r.id) || new Set();
+      if (mine.size >= 2) return send(res, 429, { error: 'Slow down' });
       if (!s || !now || now.ver !== s.ver) return send(res, 404, { error: 'Not found' });
-      let wav;
-      try { wav = readSound(m[1]); W.check(wav); } catch { return send(res, 404, { error: 'Not found' }); }
-      return send(res, 200, wav, 'audio/wav');
+      let fd = -1;
+      try { // streamed in pieces: Windows would take a whole file into memory at once and never push back
+        fd = fs.openSync(soundFile(m[1]), 'r');
+        const head = Buffer.alloc(44); fs.readSync(fd, head, 0, 44, 0);
+        if (fs.fstatSync(fd).size !== s.size) throw new Error('changed');
+        W.check(head, s.size);
+      } catch { if (fd >= 0) fs.closeSync(fd); return send(res, 404, { error: 'Not found' }); }
+      loads.set(r.id, mine.add(res));
+      const idle = setInterval(() => { if (res.socket && res.socket.bytesWritten === seen) res.destroy(); else seen = res.socket ? res.socket.bytesWritten : -1; }, idleMs);
+      let seen = -1;
+      res.on('close', () => { clearInterval(idle); mine.delete(res); });
+      res.writeHead(200, { 'Content-Type': 'audio/wav', 'Content-Length': s.size, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+      return pipeline(fs.createReadStream('', { fd, start: 0, end: s.size - 1 }), res, () => {});
     }
     if (req.method === 'POST' && p === '/api/route/status') {
       if (!String(req.headers['content-type'] || '').startsWith('application/json')) return send(res, 415, { error: 'JSON only' });
@@ -190,11 +209,11 @@ function createRouting({ staticDir, load, save, soundInfo, readSound, onStatus =
       write(id, JSON.stringify(configOf(r)) + '\n');
       await sync();
     },
-    async remove(id) { row(id); cfg.rows = cfg.rows.filter(r => r.id !== id); store(); drop(id); rates.delete(id); await sync(); },
+    async remove(id) { row(id); cfg.rows = cfg.rows.filter(r => r.id !== id); store(); cut(id); rates.delete(id); loads.delete(id); await sync(); },
     /** A fresh address for one row. The old one stops working. Goes to the clipboard, never to the window. */
     link(id) {
       const r = row(id), key = crypto.randomBytes(32).toString('base64url');
-      r.hash = sha(key).toString('hex'); store(); drop(id);
+      r.hash = sha(key).toString('hex'); store(); cut(id);
       const at = r.where === 'lan' ? (lanNets(port || cfg.port)[0] || {}).url : 'http://127.0.0.1:' + (port || cfg.port) + '/';
       if (!at) throw new Error('No network connection found.');
       return at + 'route/#' + key;

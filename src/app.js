@@ -151,6 +151,7 @@ function normalizeProject(p) {
   const SAFE = /^[\w-]{1,64}$/;
   const safeRun = r => r && SAFE.test(r.id) && Array.isArray(r.lanes) && r.lanes.every(l => l && SAFE.test(l.id) && SAFE.test(String(l.provider || '')))
     && [r.final, r.activeLane, r.winner, r.applied].every(x => x == null || SAFE.test(x));
+  const timing = l => (Array.isArray(l) ? l : []).filter(x => x && typeof x === 'object').slice(0, 5000).map(x => ({ label: String(x.label).slice(0, 500), t: Math.max(0, Number(x.t) || 0) })), fresh = timing(p && p.cueTimingNew);
   const fixRun = r => r.status === 'running' ? { ...r, status: 'cancelled', lanes: (r.lanes || []).map(l => ['running', 'waiting'].includes(l.status) ? { ...l, status: 'cancelled' } : l) } : r;
   return {
     ...d, ...p,
@@ -159,6 +160,7 @@ function normalizeProject(p) {
       characters: Array.isArray(b.characters) && b.characters.length ? b.characters : d.brief.characters },
     snapshots: (p.snapshots || []).filter(s => s && SAFE.test(s.id) && typeof s.content === 'string').map(s => ({ ...s, words: Number(s.words) || K.countWords(s.content), t: Number(s.t) || Date.now(), label: String(s.label || 'Snapshot') })),
     runs: (p.runs || []).filter(safeRun).map(fixRun), voices: p.voices || {}, sfxOverrides: p.sfxOverrides || {},
+    cueTiming: timing(p.cueTiming), cueTimingNew: fresh.length ? fresh : undefined,
   };
 }
 function welcomeProject() {
@@ -2850,6 +2852,8 @@ window.__scripty = {
       ok(onDisk.cueTiming[0].label === 'kept' && onDisk.cueTimingNew.length === 2 && onDisk.content === kept0, 'the saved timing stays and the new one is kept beside it: ' + JSON.stringify([onDisk.cueTiming, onDisk.cueTimingNew]));
       await openProject(home); setTool('cues'); const use = $('[data-action="deck-rec-use"]'); ok(!!use, 'the deck offers it'); if (use) use.click();
       ok(state.project.cueTiming.length === 2 && !state.project.cueTimingNew && !$('[data-action="deck-rec-use"]'), 'and uses it when asked'); await api.deleteProject(other); setEditorMode('perform');
+      const evil = normalizeProject({ ...state.project, cueTiming: { length: '<img id=evil3>' }, cueTimingNew: { length: '<img id=evil4>' } }); ok(Array.isArray(evil.cueTiming) && !evil.cueTimingNew, 'a project file cannot pass something else off as a recording: ' + JSON.stringify([evil.cueTiming, evil.cueTimingNew]));
+      const odd = normalizeProject({ ...state.project, cueTimingNew: [null, 5, { label: 7, t: 'x' }, { label: 'a', t: 2, extra: 1 }, { label: 'b', t: -3 }] }); ok(JSON.stringify(odd.cueTimingNew) === JSON.stringify([{ label: '7', t: 0 }, { label: 'a', t: 2 }, { label: 'b', t: 0 }]), 'and its entries are text and times: ' + JSON.stringify(odd.cueTimingNew));
       state.settings.hotkeys.global = false; await setView('settings'); $('[data-action="hk-global-on"]').click(); ok(state.settings.hotkeys.global && !$('[data-action="hk-global-on"]') && $('#hk-global').checked, 'one press turns on Work in other apps');
       $('#hk-global').click(); await sleep(20); ok(!state.settings.hotkeys.global && !!$('[data-action="hk-global-on"]'), 'the help follows the switch');
       state.settings.hotkeys.global = true; hkFailed = ['F9']; renderSettings(); ok(/F9 is taken by another app/.test($('#hk-deck').textContent), 'a key that could not be registered is named'); hkFailed = []; state.settings.hotkeys.global = false; await applyHotkeys(); await setView('studio'); setEditorMode('perform');
