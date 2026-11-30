@@ -134,7 +134,7 @@ async function routeCheck() {
     Sound.setVariation(0); Sound.setVolume(0.5);
     AudioContext.prototype.createMediaElementSource = function (...a) { graph++; return keep.src.apply(this, a); };
     HTMLMediaElement.prototype.setSinkId = async function (id) { this.sinkAsked = id; };
-    Sound.onRouted(m => out.push(m));
+    keep.onRouted = Sound.onRouted(m => out.push(m));
     // everything off: files play exactly as before
     await Sound.route({});
     ok(!Sound.mixing(), 'nothing configured: no mixer');
@@ -234,7 +234,7 @@ async function routeCheck() {
     state.settings.hotkeys.global = false; await renderRouting(); ok(/F9/.test($('#routing-body').textContent) && !!$('[data-action="route-hk-global"]'), 'the Stream Deck steps are there');
   } catch (e) { errs.push(e.message + ' ' + String(e.stack).split('\n')[1]); } finally {
     navigator.mediaDevices.enumerateDevices = keep.enumerate; HTMLMediaElement.prototype.setSinkId = keep.elSink; HTMLMediaElement.prototype.play = keep.elPlay;
-    AudioContext.prototype.setSinkId = keep.ctxSink; AudioContext.prototype.createMediaElementSource = keep.src; Sound.play = keep.play; Sound.onRouted(m => api.routeEvent(m));
+    AudioContext.prototype.setSinkId = keep.ctxSink; AudioContext.prototype.createMediaElementSource = keep.src; Sound.play = keep.play; Sound.onRouted(keep.onRouted); // what startup installed, not a copy of it
     state.settings.route = keep.route; await Sound.route({}); Sound.setVariation(keep.vary); Sound.setVolume(state.settings.sfxVolume); urls.forEach(u => URL.revokeObjectURL(u));
     api.setReading(false);
     const t = Sound.tap(); if (t.ctx) await t.ctx.setSinkId('').catch(() => {});

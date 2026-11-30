@@ -339,11 +339,12 @@ function runSmoke() {
   win.webContents.on('console-message', (e) => { if (e.level === 'error') errors.push(e.message + ' @' + e.sourceId + ':' + e.lineNumber); });
   win.webContents.on('preload-error', (e, p, err) => errors.push('preload: ' + err));
   win.webContents.on('render-process-gone', (e, d) => errors.push('renderer gone: ' + d.reason));
+  const seen = []; for (const ev of ['show', 'hide', 'minimize', 'restore', 'ready-to-show']) win.on(ev, () => seen.push(ev + ' ' + Math.round(performance.now()))); // seen a few times, never reproduced: leave evidence
   win.setAlwaysOnTop(true); // covered windows stop painting, which would make screenshots show stale frames
   win.webContents.once('did-finish-load', async () => {
     await new Promise(r => setTimeout(r, 1500));
     // The window must be visible without relying on 'ready-to-show'. Asked now: later, whoever sits here may have minimised it.
-    if (!win.isVisible()) errors.push('window: not visible after load');
+    if (!win.isVisible()) errors.push('window: not visible after load: ' + JSON.stringify({ seen, minimized: win.isMinimized(), focused: win.isFocused(), bounds: win.getBounds() }));
     let result = null;
     try { result = await win.webContents.executeJavaScript('window.__scripty.selfTest()'); } catch (e) { errors.push('selfTest threw: ' + e.message); }
     // and a second launch must bring a hidden one back

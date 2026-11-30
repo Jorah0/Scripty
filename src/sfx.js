@@ -349,7 +349,7 @@
       setTimeout(() => { for (const a of playing) a.pause(); }, 40);
       if (rx) { const old = rx; rx = null; fadeMaster(old, ctx.currentTime); setTimeout(() => old.disconnect(), 60); }
     },
-    onRouted(fn) { onRouted = fn; },
+    onRouted(fn) { const was = onRouted; onRouted = fn; return was; },
     mixing: () => !!feed,
     feed: () => (live ? live.stream : null),
     /** Where routed sounds play: { local: { on, volume, device }, devices: [{ id, device, volume }], live }. Resolves to what could not be done. */
