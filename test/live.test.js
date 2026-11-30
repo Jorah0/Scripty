@@ -35,26 +35,33 @@ class FakeRTC {
   go(s) { this.connectionState = s; if (this.onconnectionstatechange) this.onconnectionstatechange(); } close() { this.closed = true; this.connectionState = 'closed'; }
 }
 const fresh = () => { FakeRTC.all = []; FakeRTC.refuse = false; };
-function sender(o) { fresh(); const sent = [], states = []; const s = new LiveSender({ RTC: FakeRTC, stream: { getAudioTracks: () => ['t'] }, send: x => sent.push(x), onState: x => states.push(x), connectMs: 60, retryMs: 120, ...o }); return { s, sent, states }; }
+function sender(o) { fresh(); const sent = [], states = [], keys = []; const s = new LiveSender({ RTC: FakeRTC, stream: { getAudioTracks: () => ['t'] }, send: (x, k) => { sent.push(x); keys.push(k); }, onState: x => states.push(x), connectMs: 60, retryMs: 120, ...o }); return { s, sent, states, keys }; }
 
 test('a browser that refuses to make a connection breaks nothing', async () => {
   fresh(); class No { constructor() { throw new Error('too many'); } } const states = [], s = new LiveSender({ RTC: No, stream: { getAudioTracks: () => ['t'] }, send() {}, onState: x => states.push(x), connectMs: 60, retryMs: 30 }); await s.start(); assert.equal(states.at(-1), 'failed'); assert.ok(await until(() => states.filter(x => x === 'connecting').length >= 2), 'and it is tried again later'); s.stop();
   const r = new LiveReceiver({ RTC: No, answer() { throw new Error('answered'); }, play() {} }); await r.offer(SDP(), 1); assert.equal(r.pc, null); r.stop();
 });
 test('sender: no servers, one offer, connected', async () => {
-  const x = sender(); await x.s.start(); assert.deepEqual(FakeRTC.all[0].o, { iceServers: [] }); assert.equal(x.sent.length, 1); assert.match(x.sent[0], /maxaveragebitrate=256000/); await x.s.answer(SDP()); FakeRTC.all[0].go('connected'); assert.deepEqual(x.states, ['connecting', 'on']); await sleep(150); assert.equal(FakeRTC.all.length, 1, 'and left alone'); assert.ok(!FakeRTC.all[0].closed); x.s.stop(); assert.ok(FakeRTC.all[0].closed);
+  const x = sender(); await x.s.start(); assert.deepEqual(FakeRTC.all[0].o, { iceServers: [] }); assert.equal(x.sent.length, 1); assert.match(x.sent[0], /maxaveragebitrate=256000/); for (const k of [undefined, x.keys[0] + 1, '1']) { await x.s.answer(SDP(), k); assert.ok(!FakeRTC.all[0].remote, 'an answer to another offer'); } await x.s.answer(SDP(), x.keys[0]); FakeRTC.all[0].go('connected'); assert.deepEqual(x.states, ['connecting', 'on']); await sleep(150); assert.equal(FakeRTC.all.length, 1, 'and left alone'); assert.ok(!FakeRTC.all[0].closed); const first = FakeRTC.all[0].remote; await x.s.answer(SDP(), x.keys.at(-1)); assert.equal(FakeRTC.all[0].remote, first, 'a second answer changes nothing'); x.s.stop(); assert.ok(FakeRTC.all[0].closed); await x.s.start(); assert.equal(FakeRTC.all.length, 1, 'and it does not start again');
 });
 test('sender: not connected in time is said and tried again later, never sooner', async () => {
   const x = sender(); await x.s.start(); assert.ok(await until(() => x.states.at(-1) === 'failed', 300)); assert.ok(FakeRTC.all[0].closed); await sleep(60); assert.equal(FakeRTC.all.length, 1, 'not at once'); assert.ok(await until(() => FakeRTC.all.length === 2, 400)); x.s.stop(); const n = FakeRTC.all.length; await sleep(300); assert.equal(FakeRTC.all.length, n, 'stopped means stopped');
 });
 test('sender: a connection that fails is closed and tried again; a late or second answer is ignored', async () => {
-  const x = sender(); await x.s.start(); await x.s.answer(SDP()); FakeRTC.all[0].go('connected'); FakeRTC.all[0].go('failed'); assert.equal(x.states.at(-1), 'failed'); assert.ok(FakeRTC.all[0].closed); const r = FakeRTC.all[0].remote; await x.s.answer(SDP()); assert.equal(FakeRTC.all[0].remote, r); assert.ok(await until(() => FakeRTC.all.length === 2, 500)); FakeRTC.refuse = true; await x.s.answer('junk'); assert.ok(!FakeRTC.all[1].remote); x.s.stop();
+  const x = sender(); await x.s.start(); await x.s.answer(SDP(), x.keys[0]); FakeRTC.all[0].go('connected'); FakeRTC.all[0].go('failed'); assert.equal(x.states.at(-1), 'failed'); assert.ok(FakeRTC.all[0].closed); const r = FakeRTC.all[0].remote; await x.s.answer(SDP(), x.keys[0]); assert.equal(FakeRTC.all[0].remote, r); assert.ok(await until(() => FakeRTC.all.length === 2, 500)); await until(() => x.keys.length === 2); FakeRTC.refuse = true; await x.s.answer('junk', x.keys[1]); assert.ok(!FakeRTC.all[1].remote); assert.notEqual(x.keys[0], x.keys[1]); x.s.stop();
   const y = sender(); y.s.start(); y.s.stop(); await sleep(30); assert.equal(y.sent.length, 0, 'stopped while it was being prepared'); assert.ok(FakeRTC.all.every(p => p.closed));
 });
+test('sender: a connection that came from an address it was not given is ended', async () => {
+  for (const [ip, ok] of [['192.168.1.9', true], ['203.0.113.7', false], ['', false]]) {
+    const x = sender(); await x.s.start(); await x.s.answer(SDP('a=candidate:1 1 udp 1 192.168.1.9 50000 typ host'), x.keys[0]);
+    FakeRTC.all[0].getStats = async () => new Map([['t', { id: 't', type: 'transport', selectedCandidatePairId: 'p' }], ['p', { id: 'p', type: 'candidate-pair', state: 'succeeded', remoteCandidateId: 'r' }], ['r', { id: 'r', type: 'remote-candidate', candidateType: ok ? 'host' : 'prflx', address: ip }]]);
+    FakeRTC.all[0].go('connected'); await sleep(20); assert.equal(!!FakeRTC.all[0].closed, !ok, ip); assert.equal(x.states.at(-1), ok ? 'on' : 'failed'); x.s.stop();
+  }
+});
 test('receiver: answers, plays at the volume it is told, and ends', async () => {
-  fresh(); const sent = [], log = []; const r = new LiveReceiver({ RTC: FakeRTC, answer: x => sent.push(x), play: s => { log.push('play ' + s.id); return { volume: v => log.push('v' + v), stop: () => log.push('stop') }; } });
-  await r.offer(SDP(), 0.5); assert.deepEqual(FakeRTC.all[0].o, { iceServers: [] }); assert.deepEqual(log, ['play s', 'v0.5']); assert.match(sent[0], /stereo=1/); r.volume(0.2); assert.equal(log.at(-1), 'v0.2');
-  await r.offer(SDP(), 0.3); assert.ok(FakeRTC.all[0].closed && log.includes('stop'), 'a new offer replaces the old connection'); r.stop(); assert.ok(FakeRTC.all[1].closed); assert.equal(log.filter(x => x === 'stop').length, 2); r.stop(); r.volume(1); assert.equal(log.filter(x => x === 'stop').length, 2);
+  fresh(); const sent = [], log = []; const r = new LiveReceiver({ RTC: FakeRTC, answer: (x, k) => { sent.push(x); log.push('k' + k); }, play: s => { log.push('play ' + s.id); return { volume: v => log.push('v' + v), stop: () => log.push('stop') }; } });
+  await r.offer(SDP(), 0.5, 7); assert.deepEqual(FakeRTC.all[0].o, { iceServers: [] }); assert.deepEqual(log, ['play s', 'v0.5', 'k7']); FakeRTC.all[0].ontrack({ streams: [{ id: 'second' }] }); assert.ok(!log.includes('play second'), 'one stream, once'); assert.match(sent[0], /stereo=1/); r.volume(0.2); assert.equal(log.at(-1), 'v0.2');
+  await r.offer(SDP(), 0.3); assert.ok(FakeRTC.all[0].closed && log.includes('stop'), 'a new offer replaces the old connection'); r.stop(); FakeRTC.all[1].ontrack({ streams: [{ id: 'late' }] }); assert.ok(!log.includes('play late'), 'nothing starts after the end'); assert.ok(FakeRTC.all[1].closed); assert.equal(log.filter(x => x === 'stop').length, 2); r.stop(); r.volume(1); assert.equal(log.filter(x => x === 'stop').length, 2);
   FakeRTC.refuse = true; await r.offer('junk', 1); assert.equal(sent.length, 2, 'nonsense gets no answer'); assert.ok(FakeRTC.all[2].closed);
   fresh(); const z = new LiveReceiver({ RTC: FakeRTC, answer: x => sent.push(x), play: () => ({ volume() {}, stop() {} }) }), n = sent.length; z.offer(SDP(), 1); z.stop(); await sleep(30); assert.equal(sent.length, n); assert.ok(FakeRTC.all[0].closed);
 });

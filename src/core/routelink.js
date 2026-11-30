@@ -72,7 +72,8 @@ function cleanMessage(m) {
     return { type: 'config', on: m.on === true, volume: num(m.volume, 0, 1, 1), method: m.method === 'live' ? 'live' : 'there', sounds };
   }
   if (m.type === 'replaced') return { type: 'replaced' };
-  if (m.type === 'signal') return typeof m.sdp === 'string' ? { type: 'signal', sdp: m.sdp } : null;
+  if (m.type === 'signal') return typeof m.sdp === 'string' && Number.isSafeInteger(m.k) ? { type: 'signal', sdp: m.sdp, k: m.k } : null;
+  if (m.type === 'wake') return Number.isSafeInteger(m.n) ? { type: 'wake', n: m.n } : null;
   const e = cleanEvent(m);
   if (!e || e.type === 'stop') return e;
   return Number.isFinite(m.at) ? { ...e, at: m.at, ...(typeof m.ver === 'string' && m.ver.length <= 60 ? { ver: m.ver } : {}) } : null;
@@ -184,6 +185,7 @@ function createRouteLink({ load, save, encrypt, decrypt, onEvent = () => {}, onS
       if (a.status !== 200 || !H.isNonce(a.body.s) || typeof a.body.id !== 'string') throw new Error('The other PC did not answer as Scripty does.');
       const k = await H.keys(code, c, a.body.s);
       const b = await askJSON(where, { method: 'POST', path: '/api/route/pair/finish', body: { id: a.body.id, proof: H.proof(k.mac, 'client'), name: name(pcName) } });
+      if (b.status === 503) throw new Error('The other PC cannot open its port for links. Its Routing page says which one to change.');
       if (b.status === 403) throw new Error('That code is not right.');
       if (b.status !== 200 || !H.same(b.body.proof, H.proof(k.mac, 'server'))) throw new Error('The other PC could not prove it knows the code, so nothing was linked.');
       let got = null; try { got = H.open(k.enc, b.body.box); } catch { /* not sealed by it */ }
@@ -215,7 +217,7 @@ function createRouteLink({ load, save, encrypt, decrypt, onEvent = () => {}, onS
     },
     async time(id) { const l = link(id); if (!l.online) throw new Error('Offline.'); const r = await askJSON(at(l), { path: '/api/route/time', as: l, ms: 3000 }); if (r.status !== 200 || !Number.isFinite(r.body.t)) throw new Error('Offline.'); return r.body.t; },
     async report(id, r) { const l = link(id); if (!l.online) return false; return (await ask(at(l), { method: 'POST', path: '/api/route/status', as: l, body: { ready: num(r && r.ready, 0, 500, 0), missed: (r && Array.isArray(r.missed) ? r.missed : []).filter(x => typeof x === 'string' && SOUND_ID.test(x)).slice(0, 20) } })).status === 204; },
-    async signal(id, sdp) { const l = link(id), t = rewriteSdp(sdp, l.req && l.req.socket ? peerAddresses(l.req.socket.localAddress) : []); if (!t || !l.online) throw new Error('Not available.'); await ask(at(l), { method: 'POST', path: '/api/route/signal', as: l, body: { sdp: t } }); },
+    async signal(id, sdp, k) { const l = link(id), t = rewriteSdp(sdp, l.req && l.req.socket ? peerAddresses(l.req.socket.localAddress) : []); if (!t || !l.online) throw new Error('Not available.'); await ask(at(l), { method: 'POST', path: '/api/route/signal', as: l, body: { sdp: t, k: Number.isSafeInteger(k) ? k : 0 } }); },
     async command(id, type) {
       const l = link(id);
       if (!COMMANDS.includes(type)) throw new Error('Unknown command.');

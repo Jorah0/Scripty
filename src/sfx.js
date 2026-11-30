@@ -217,11 +217,11 @@
   }
 
   const fadeMaster = (m, t) => m.gain.setTargetAtTime(0, t, 0.005);
+  /** To silence in 20 ms, then f. In a hidden page timers are too slow for a fade. */
+  function ease(x, f) { clearInterval(x.easing); if (document.hidden) return f(); const v = x.volume; let k = 4; x.easing = setInterval(() => { k--; x.volume = Math.max(0, v * k / 4); if (!k) { clearInterval(x.easing); f(); } }, 5); }
   function closeOut(id) { const o = outs.get(id); if (!o) return; outs.delete(id); o.trim.disconnect(); o.el.pause(); o.el.srcObject = null; }
   function closeFeed() {
     for (const id of [...outs.keys()]) closeOut(id);
-    for (const a of mixedAudio) fadeOut(a);
-    mixedAudio.clear();
     if (feed) feed.disconnect();
     if (feedOut) feedOut.disconnect();
     feed = feedLimit = feedOut = live = null;
@@ -233,6 +233,8 @@
     const there = local.device || devices.length ? (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audiooutput').map(d => d.deviceId) : [];
     if (wantMixer && ctx && ctx.sampleRate !== 48000) { // the mixer runs at the rate sounds are stored at
       closeFeed(); Sound.stopAll();
+      for (const a of mixedAudio) fadeOut(a); // only when the engine itself is replaced: otherwise a cue goes on, and so does the reading's clock
+      mixedAudio.clear();
       const old = ctx;
       ctx = master = limiter = localIn = null; rx.clear(); sink = '';
       for (const k of Object.keys(noiseBufs)) delete noiseBufs[k];
@@ -264,6 +266,7 @@
         try { await ctx.setSinkId(sink); } catch { sink = ''; await ctx.setSinkId('').catch(() => {}); }
         await ctx.resume().catch(() => {});
       }
+      for (const el of liveIn.values()) el.setSinkId(sink).catch(() => el.setSinkId('').catch(() => {}));
     }
     if (localIn) localIn.gain.value = local.on ? local.volume : 0;
     return result;
@@ -321,8 +324,11 @@
       const el = new Audio();
       el.srcObject = stream; liveIn.set(group, el);
       (sink ? el.setSinkId(sink).catch(() => {}) : Promise.resolve()).then(() => el.play()).catch(() => {});
-      return { el, stream, volume(v) { el.volume = v; }, stop() { clearTimeout(el.unmute); el.pause(); el.srcObject = null; if (liveIn.get(group) === el) liveIn.delete(group); } };
+      el.level = 1;
+      return { el, stream, volume(v) { el.level = v; el.volume = v; }, stop() { if (liveIn.get(group) === el) liveIn.delete(group); ease(el, () => { el.pause(); el.srcObject = null; }); } };
     },
+    /** Something new plays there: an earlier Stop here does not silence it. */
+    wakeLive(group) { const x = liveIn.get(group); if (x) { clearInterval(x.easing); x.easing = 0; x.muted = false; x.volume = x.level; } },
     /** Play a received sound exactly as told: { id } built-in, { recipe } or { blob, level }. Resolves when it ends. */
     playAs(target, maxSeconds, v, vol, group) {
       if (target.blob) {
@@ -353,7 +359,7 @@
     },
     /** group: only what came from that PC. */
     stopReceived(group) {
-      for (const [g, x] of liveIn) if (group === undefined || g === group) { x.muted = true; clearTimeout(x.unmute); x.unmute = setTimeout(() => { x.muted = false; }, 3000); } // a stream cannot be rewound: silent until what was playing is over
+      for (const [g, x] of liveIn) if (group === undefined || g === group) ease(x, () => { x.muted = true; x.volume = x.level; }); // a stream cannot be rewound: silent until something new plays
       const gone = [...rx].filter(([g]) => group === undefined || g === group), playing = gone.flatMap(([, x]) => [...x.audio]);
       for (const [g] of gone) rx.delete(g);
       setTimeout(() => { for (const a of playing) a.pause(); }, 40);

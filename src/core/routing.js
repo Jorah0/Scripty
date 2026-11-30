@@ -89,7 +89,8 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
   };
   const locked = (Array.isArray(raw.rows) ? raw.rows : []).filter(r => r && typeof r === 'object' && r.kind === 'scripty' && r.key && typeof r.id === 'string' && SOUND_ID.test(r.id) && !cfg.rows.some(x => x.id === r.id)).slice(0, MAX_ROWS); // links that cannot be used on this PC or account now: kept as they are, shown, removable
   const full = () => cfg.rows.length + locked.length >= MAX_ROWS;
-  let server = null, host = '', port = 0, linkServer = null, linkPort = 0, pairServer = null, pairPort = 0, error = '', offered = new Map(), tooBig = [], unavailable = [], queue = Promise.resolve();
+  let server = null, host = '', port = 0, linkServer = null, linkPort = 0, pairServer = null, pairPort = 0, offered = new Map(), tooBig = [], unavailable = [], queue = Promise.resolve();
+  let connN = 0;
   const sent = new Set(); // ids announced lately: the only other ones a receiver may name
   const sockets = new Set(), conns = new Map(), reports = new Map(), rates = new Map(), loads = new Map(), retired = new Map(); // by row id
   const linked = new Set(); // connections of linked Scriptys
@@ -126,7 +127,7 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
       req.on('error', reject);
     });
   }
-  const configOf = r => ({ type: 'config', on: r.on, volume: r.volume, method: r.method, sounds: !r.on ? [] : [...offered].map(([id, s]) => ({ id, ver: s.ver, size: s.size })) });
+  const configOf = r => ({ type: 'config', on: r.on, volume: r.volume, method: r.method, sounds: !r.on || r.method === 'live' ? [] : [...offered].map(([id, s]) => ({ id, ver: s.ver, size: s.size })) });
   function write(id, text) {
     const c = conns.get(id);
     if (!c) return;
@@ -176,7 +177,7 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
       if (old) { conns.delete(r.id); clearInterval(old.beat); retire(r.id, old.res); }
       res.writeHead(200, { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
       req.socket.setNoDelay(true);
-      const c = { res, beat: setInterval(() => write(r.id, '\n'), beatMs) };
+      const c = { res, n: ++connN, beat: setInterval(() => write(r.id, '\n'), beatMs) };
       conns.set(r.id, c);
       res.on('error', () => {});
       res.on('close', () => { if (conns.get(r.id) === c) drop(r.id); });
@@ -211,7 +212,7 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
       if (find(req) !== r || !r.on || r.method !== 'live') return send(res, 403, { error: 'Off' });
       const sdp = rewriteSdp(b.sdp, peerAddresses(from));
       if (!sdp) return send(res, 400, { error: 'Bad request' });
-      onSignal(r.id, sdp);
+      onSignal(r.id, sdp, Number.isSafeInteger(b.k) ? b.k : 0);
       return send(res, 204);
     }
     if (req.method === 'POST' && p === '/api/route/command') {
@@ -268,9 +269,10 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
     pair = null; sessions.clear(); // a code works once
     if (full()) { after(res); return send(res, 409, { error: 'Too many links' }); }
     const key = crypto.randomBytes(32).toString('base64url'), r = { id: 'row-' + crypto.randomUUID(), kind: 'scripty', name: name(b.name) || 'Scripty', where: 'lan', on: true, keys: true, volume: 1, method: 'there', hash: '', secret: key, stored: encrypt(key) || null };
-    cfg.rows.push(r); store();
-    await startLink();
+    await (queue = queue.then(startLink));
     after(res);
+    if (!linkPort) return send(res, 503, { error: 'port' }); // nothing is stored that could never connect
+    cfg.rows.push(r); store();
     return send(res, 200, { proof: H.proof(k.mac, 'server'), box: H.seal(k.enc, { key, id: r.id, name: name(pcName), link: linkPort }) });
   }
   /** Answers a search on the network: while linking, or from a PC that is linked and looks for this one. Never says anything secret. */
@@ -291,13 +293,22 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
   }
   function stopFinder() { const s = finder; finder = null; if (s) try { s.close(); } catch { /* closed */ } }
 
+  /** One machine gets so many connections and no more, so it cannot keep the others out. */
+  function admit(k, most) {
+    if (!isPrivate(k.remoteAddress) || [...sockets].filter(x => x.server === k.server && x.remoteAddress === k.remoteAddress).length >= most) return k.destroy();
+    sockets.add(k); k.on('error', () => {}); k.on('close', () => sockets.delete(k));
+  }
+  const errors = { http: '', link: '', pair: '' };
+  const failed = (which, e, p) => { errors[which] = e.code === 'EADDRINUSE' ? 'Port ' + p + ' is already in use. Pick another port.' : 'Port ' + p + ' cannot be used (' + (e.code || 'error') + ').'; };
+  const shut = s => { for (const k of sockets) if (k.server === s) k.destroy(); };
+
   function listen(at) {
     return new Promise(resolve => {
-      const s = http.createServer((req, res) => handle(req, res).catch(() => { if (!res.headersSent) send(res, 500, { error: 'Server error' }); }));
-      s.on('connection', k => { sockets.add(k); k.on('close', () => sockets.delete(k)); });
+      const s = http.createServer({ connectionsCheckingInterval: 1000 }, (req, res) => handle(req, res).catch(() => { if (!res.headersSent) send(res, 500, { error: 'Server error' }); }));
+      s.on('connection', k => admit(k, 24));
       s.maxConnections = 64; s.headersTimeout = 10000; s.requestTimeout = 15000; s.keepAliveTimeout = 5000;
-      s.once('error', e => { error = e.code === 'EADDRINUSE' ? 'Port ' + cfg.port + ' is already in use. Pick another port.' : e.message; resolve(); });
-      s.listen(forced != null ? forced : cfg.port, at, () => { server = s; host = at; port = s.address().port; error = ''; resolve(); });
+      s.on('error', e => { failed('http', e, cfg.port); resolve(); });
+      s.listen(forced != null ? forced : cfg.port, at, () => { server = s; host = at; port = s.address().port; errors.http = ''; resolve(); });
     });
   }
   /** Where linked Scriptys connect. The handshake decides who they are: no key, no connection. */
@@ -305,14 +316,14 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
     if (linkServer) return Promise.resolve();
     return new Promise(resolve => {
       const who = id => cfg.rows.find(r => r.kind === 'scripty' && r.secret && r.id === id);
-      const s = https.createServer({ ...H.TLS, handshakeTimeout: 5000, pskCallback: (k, id) => { const r = who(id); if (!r) return null; k.scriptyRow = r.id; return H.psk(r.secret); } },
+      const s = https.createServer({ ...H.TLS, connectionsCheckingInterval: 1000, handshakeTimeout: 5000, pskCallback: (k, id) => { const r = who(id); if (!r) return null; k.scriptyRow = r.id; return H.psk(r.secret); } },
         (req, res) => handle(req, res).catch(() => { if (!res.headersSent) send(res, 500, { error: 'Server error' }); }));
-      s.on('connection', k => { if (!isPrivate(k.remoteAddress)) return k.destroy(); sockets.add(k); k.on('close', () => sockets.delete(k)); });
+      s.on('connection', k => admit(k, 12));
       s.on('secureConnection', k => { linked.add(k); k.on('close', () => linked.delete(k)); if (!who(k.scriptyRow)) k.destroy(); });
       s.on('tlsClientError', (e, k) => k.destroy());
       s.maxConnections = 64; s.headersTimeout = 10000; s.requestTimeout = 15000; s.keepAliveTimeout = 5000;
-      s.once('error', e => { error = e.code === 'EADDRINUSE' ? 'Port ' + linkPortWanted() + ' is already in use. Pick another port.' : e.message; resolve(); });
-      s.listen(forced != null ? forced : linkPortWanted(), '0.0.0.0', () => { linkServer = s; linkPort = s.address().port; resolve(); });
+      s.on('error', e => { failed('link', e, linkPortWanted()); resolve(); });
+      s.listen(forced != null ? forced : linkPortWanted(), '0.0.0.0', () => { linkServer = s; linkPort = s.address().port; errors.link = ''; resolve(); });
     });
   }
   /** Close the linking server once its last answer is out: at once when nobody is left to read it, and soon in any case. */
@@ -324,24 +335,25 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
   function startPair() {
     if (pairServer) return Promise.resolve();
     return new Promise(resolve => {
-      const s = http.createServer((req, res) => greet(req, res).catch(() => { if (!res.headersSent) send(res, 500, { error: 'Server error' }); }));
-      s.on('connection', k => { if (!isPrivate(k.remoteAddress)) return k.destroy(); sockets.add(k); k.on('close', () => sockets.delete(k)); });
+      const s = http.createServer({ connectionsCheckingInterval: 1000 }, (req, res) => greet(req, res).catch(() => { if (!res.headersSent) send(res, 500, { error: 'Server error' }); }));
+      s.on('connection', k => admit(k, 12));
       s.maxConnections = 32; s.headersTimeout = 5000; s.requestTimeout = 10000; s.keepAliveTimeout = 1000;
       const want = cfg.port + 4 <= 65535 ? cfg.port + 4 : cfg.port - 4;
-      s.once('error', e => { error = e.code === 'EADDRINUSE' ? 'Port ' + want + ' is already in use. Pick another port.' : e.message; resolve(); });
-      s.listen(forced != null ? forced : want, '0.0.0.0', () => { pairServer = s; pairPort = s.address().port; resolve(); });
+      s.on('error', e => { failed('pair', e, want); resolve(); });
+      s.listen(forced != null ? forced : want, '0.0.0.0', () => { pairServer = s; pairPort = s.address().port; errors.pair = ''; resolve(); });
     });
   }
   function stopPair() {
-    const s = pairServer; pairServer = null; pairPort = 0;
+    const s = pairServer; pairServer = null; pairPort = 0; errors.pair = '';
     if (!s) return Promise.resolve();
     return new Promise(r => { s.close(() => r()); for (const k of sockets) if (k.server === s) k.destroy(); });
   }
   const linkPortWanted = () => (cfg.port + 2 <= 65535 ? cfg.port + 2 : cfg.port - 2);
   function stopLink() {
     const s = linkServer; linkServer = null; linkPort = 0;
+    if (s) errors.link = '';
     for (const k of linked) k.destroy();
-    return s ? new Promise(r => s.close(() => r())) : Promise.resolve();
+    return s ? new Promise(r => { s.close(() => r()); shut(s); }) : Promise.resolve();
   }
   function close() {
     return new Promise(resolve => {
@@ -357,7 +369,7 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
     queue = queue.then(async () => {
       const scriptys = cfg.rows.some(r => r.kind === 'scripty'); // their keys work even while their sound is off
       const need = cfg.rows.some(r => r.kind === 'obs' && r.on && r.where === 'lan') ? '0.0.0.0' : cfg.rows.some(r => r.kind === 'obs' && r.on) ? '127.0.0.1' : '';
-      if (need !== host) { await close(); error = ''; if (need) await listen(need); }
+      if (need !== host) { await close(); errors.http = ''; if (need) await listen(need); }
       if (scriptys) await startLink(); else await stopLink();
       if (pair) await startPair(); else await stopPair();
       if (pair || scriptys) startFinder(); else stopFinder();
@@ -374,9 +386,10 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
     /** Shows a code for ten minutes, for one link. */
     async pairOpen() {
       if (full()) throw new Error('There are already ' + MAX_ROWS + ' links.');
-      const mine = pair = { code: H.newCode(), until: now() + pairMs, tries: 0 }; sessions.clear();
+      const mine = pair = { code: H.newCode(), until: now() + pairMs, tries: 0 }; sessions.clear(); errors.link = errors.pair = '';
       setTimeout(pairing, pairMs + 50).unref();
       await sync();
+      if (!pairPort && pair === mine) { const why = errors.pair; pair = null; await sync(); errors.pair = why; onStatus(); throw new Error(why || 'The linking server could not start.'); }
       return { code: mine.code };
     },
     async pairClose() { pair = null; sessions.clear(); await sync(); },
@@ -436,11 +449,11 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
       onStatus();
     },
     /** A Live offer for one row's receiver. */
-    signal(id, text) {
+    signal(id, text, k) {
       const r = cfg.rows.find(x => x.id === id), c = conns.get(id);
       if (!r || !c || !r.on || r.method !== 'live' || !c.res.socket) return;
       const sdp = rewriteSdp(text, peerAddresses(c.res.socket.localAddress));
-      if (sdp) write(id, JSON.stringify({ type: 'signal', sdp }) + '\n');
+      if (sdp) write(id, JSON.stringify({ type: 'signal', sdp, k: Number.isSafeInteger(k) ? k : 0 }) + '\n');
     },
     /** e: from cleanEvent. Never waits for anyone. */
     send(e) {
@@ -451,11 +464,11 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
         if (e.file) try { ver = (soundInfo(e.id) || {}).ver; } catch { /* then whatever the receiver holds */ }
       }
       const text = JSON.stringify({ ...e, ...(ver ? { ver } : {}), at: clock() }) + '\n';
-      for (const r of cfg.rows) if (r.on && r.method === 'there') write(r.id, text);
+      for (const r of cfg.rows) if (r.on) { if (r.method === 'there') write(r.id, text); else if (e.type === 'play') write(r.id, JSON.stringify({ type: 'wake', n: e.n }) + '\n'); }
     },
     status() {
-      return { running: !!(server || linkServer || pairServer), linkPort, pairPort, connections: sockets.size, host, port: port || cfg.port, configuredPort: cfg.port, error, pairing: pairing() ? { code: pair.code, until: pair.until } : null, tooBig: [...tooBig], unavailable: [...unavailable],
-        rows: cfg.rows.map(({ hash, secret, stored, ...r }) => ({ ...r, linked: !!(hash || secret), kept: !secret || !!stored, online: conns.has(r.id), total: offered.size, ready: 0, missed: [], ...reports.get(r.id) }))
+      return { running: !!(server || linkServer || pairServer), linkPort, pairPort, connections: sockets.size, host, port: port || cfg.port, configuredPort: cfg.port, error: [errors.http, errors.link, errors.pair].filter(Boolean).join(' '), pairing: pairing() ? { code: pair.code, until: pair.until } : null, tooBig: [...tooBig], unavailable: [...unavailable],
+        rows: cfg.rows.map(({ hash, secret, stored, ...r }) => ({ ...r, linked: !!(hash || secret), kept: !secret || !!stored, online: conns.has(r.id), conn: conns.has(r.id) ? conns.get(r.id).n : 0, total: offered.size, ready: 0, missed: [], ...reports.get(r.id) }))
           .concat(locked.map(r => ({ id: r.id, kind: 'scripty', name: name(r.name) || 'Scripty', where: 'lan', unavailable: true, on: false, keys: false, volume: 1, method: 'there', linked: true, kept: true, online: false, total: 0, ready: 0, missed: [] }))) };
     },
   };

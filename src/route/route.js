@@ -22,11 +22,12 @@ const player = new RoutePlayer({
 let liveOut = null;
 const live = new LiveReceiver({
   RTC: RTCPeerConnection,
-  answer: sdp => { fetch('/api/route/signal', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ sdp }) }).catch(() => {}); },
+  answer: (sdp, k) => { fetch('/api/route/signal', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ sdp, k }) }).catch(() => {}); },
   play: stream => { const o = Sound.liveIn('', stream), stop = o.stop; liveOut = o; o.stop = () => { stop(); if (liveOut === o) liveOut = null; }; return o; },
 });
 function take(m) {
-  if (m && m.type === 'signal') { if (player.config.on && player.config.method === 'live') live.offer(m.sdp, player.config.volume); return; }
+  if (m && m.type === 'signal') { if (player.config.on && player.config.method === 'live') live.offer(m.sdp, player.config.volume, m.k); return; }
+  if (m && m.type === 'wake') return Sound.wakeLive('');
   player.message(m);
   if (m && m.type === 'config') { if (player.config.on && player.config.method === 'live') live.volume(player.config.volume); else live.stop(); }
 }

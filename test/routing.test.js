@@ -121,7 +121,7 @@ test('play and stop reach every row that is on, in order, stamped with the time'
     const t = JSON.parse((await req(a.port, '/api/route/time', { key: a.key })).body).t; assert.ok(t >= la.got[1].at && t - la.got[1].at < 2000, 'the same clock');
     await sleep(50); assert.ok(!lb.got.some(m => m.type === 'play'), 'a row that is off hears nothing');
     await s.routing.set(a.id, { volume: 0.25, method: 'live' }); assert.ok(await until(() => la.got.at(-1).type === 'config')); assert.equal(la.got.at(-1).volume + la.got.at(-1).method, '0.25live');
-    const n = la.got.length; s.routing.send(play(3)); await sleep(60); assert.ok(!la.got.slice(n).some(m => m.type === 'play'), 'Live gets the audio, not the messages');
+    const n = la.got.length; s.routing.send(play(3)); await sleep(60); assert.deepEqual(la.got.slice(n), [{ type: 'wake', n: 3 }], 'Live gets the audio, and only a word that something new plays');
     s.routing.send({ type: 'stop', n: 4 });
   } finally { await s.routing.stop(); }
 });
@@ -172,7 +172,7 @@ test('a link that is off gives nothing away', async () => {
   try {
     const l = listen(b.port, b.key); await l.opened; await until(() => l.got.length);
     assert.equal((await req(b.port, '/api/route/sound/sound-aaa', { key: b.key })).status, 200);
-    await s.routing.set(b.id, { on: false }); assert.ok(await until(() => l.got.length === 2)); assert.deepEqual([l.got[1].on, l.got[1].sounds], [false, []]);
+    await s.routing.set(b.id, { on: false }); assert.ok(await until(() => l.got.length === 2)); assert.deepEqual([l.got[1].on, l.got[1].sounds], [false, []]); await s.routing.set(b.id, { on: true, method: 'live' }); assert.ok(await until(() => l.got.length >= 3)); assert.deepEqual([l.got.at(-1).on, l.got.at(-1).sounds], [true, []], 'a Live row is sent no list: it has nothing to fetch'); await s.routing.set(b.id, { on: false, method: 'there' }); await until(() => !l.got.at(-1).on);
     assert.equal((await req(b.port, '/api/route/sound/sound-aaa', { key: b.key })).status, 403);
     assert.equal((await req(a.port, '/api/route/sound/sound-aaa', { key: a.key })).status, 200, 'the other row still works'); l.close();
   } finally { await s.routing.stop(); }
@@ -227,7 +227,7 @@ test('a second page with the same link: the newest one plays, and the older one 
   const s = setup(), a = await obsRow(s);
   try {
     const x = listen(a.port, a.key); await x.opened; await until(() => x.got.length); assert.equal(JSON.parse((await req(a.port, '/api/route/time', { key: a.key })).body).open, true);
-    const y = listen(a.port, a.key); await y.opened; assert.ok(await until(() => x.got.closed)); assert.equal(x.got.at(-1).type, 'replaced'); assert.ok(!y.got.closed);
+    const before = s.routing.status().rows[0].conn; const y = listen(a.port, a.key); await y.opened; assert.ok(Number.isInteger(before) && s.routing.status().rows[0].conn !== before, 'the page can see that it is another connection'); assert.ok(await until(() => x.got.closed)); assert.equal(x.got.at(-1).type, 'replaced'); assert.ok(!y.got.closed);
     y.close(); assert.ok(await until(() => !s.routing.status().rows[0].online)); assert.equal(JSON.parse((await req(a.port, '/api/route/time', { key: a.key })).body).open, false, 'so the older one knows when it may come back');
   } finally { await s.routing.stop(); }
 });
@@ -324,6 +324,12 @@ test('a key that was replaced while a message was arriving is worth nothing', as
     assert.notEqual(await held('/api/route/signal', body, () => { s.routing.link(a.id); }), 204); assert.equal(got.length, 1); l.close();
   } finally { await s.routing.stop(); }
   const u = setup(), b = await obsRow(u); u.routing.offer(['sound-aaa']); try { const l = listen(b.port, b.key); await l.opened; await until(() => u.routing.status().rows[0].online); const text = JSON.stringify({ ready: 1, missed: ['sound-aaa'] }); const p = new Promise(resolve => { const q = http.request({ host: '127.0.0.1', port: b.port, path: '/api/route/status', method: 'POST', agent: false, headers: { authorization: 'Bearer ' + b.key, 'content-type': 'application/json', 'content-length': text.length } }, r => { r.resume(); resolve(r.statusCode); }); q.on('error', () => resolve(0)); q.write(text.slice(0, 5)); setTimeout(async () => { const k = keyOf(u.routing.link(b.id)), m = listen(b.port, k); await m.opened; setTimeout(() => m.close(), 400); q.end(text.slice(5)); }, 80); }); assert.notEqual(await p, 204); assert.equal(u.routing.status().rows[0].ready, 0); l.close(); } finally { await u.routing.stop(); }
+});
+
+test('an error goes away when what it was about does', async () => {
+  const blocker = http.createServer(); await new Promise(r => blocker.listen(0, '127.0.0.1', r)); const taken = blocker.address().port;
+  const s = setup({ port: undefined }); await s.routing.setPort(taken); const id = s.routing.add('obs', 'here'); await s.routing.set(id, { on: true }); assert.match(s.routing.status().error, new RegExp('Port ' + taken)); blocker.close(); await new Promise(r => setTimeout(r, 50));
+  await s.routing.set(id, { on: false }); await s.routing.set(id, { on: true }); assert.equal(s.routing.status().error, ''); assert.equal(s.routing.status().running, true); await s.routing.stop();
 });
 
 test('settings from an older or edited file load safely', async () => {

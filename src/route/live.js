@@ -17,23 +17,35 @@
     async start() {
       if (this.over) return;
       let pc = null;
+      const k = this.k = (this.k || 0) + 1;
+      this.given = null;
       this.onState('connecting');
       const fail = () => { if (this.pc !== pc) return; this.end(); if (this.over) return; this.onState('failed'); this.timer = setTimeout(() => this.start(), this.retryMs); };
       try { pc = this.pc = new this.RTC({ iceServers: [] }); } catch { return fail(); }
       this.timer = setTimeout(fail, this.connectMs);
-      pc.onconnectionstatechange = () => { if (this.pc !== pc) return; if (pc.connectionState === 'connected') { clearTimeout(this.timer); this.onState('on'); } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') fail(); };
+      pc.onconnectionstatechange = () => { if (this.pc !== pc) return; if (pc.connectionState === 'connected') { clearTimeout(this.timer); this.onState('on'); this.proper(pc).then(ok => { if (!ok) fail(); }); } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') fail(); };
       try {
         pc.addTrack(this.stream.getAudioTracks()[0], this.stream);
         const o = await pc.createOffer();
         if (this.pc !== pc) return;
         await pc.setLocalDescription({ type: 'offer', sdp: opusHigh(o.sdp) });
         await gathered(pc);
-        if (this.pc === pc) this.send(pc.localDescription.sdp);
+        if (this.pc === pc) this.send(pc.localDescription.sdp, k);
       } catch { fail(); }
     }
-    async answer(sdp) {
+    /** Is it connected to an address main let through? ICE also accepts a peer from an address nobody named: that ends here. */
+    async proper(pc) {
+      if (!pc.getStats || !this.given) return true;
+      try {
+        const all = [...(await pc.getStats()).values()], t = all.find(x => x.type === 'transport' && x.selectedCandidatePairId), p = all.find(x => x.id === (t && t.selectedCandidatePairId)), r = p && all.find(x => x.id === p.remoteCandidateId);
+        return !r || this.given.includes(r.address);
+      } catch { return true; }
+    }
+    async answer(sdp, k) {
       const pc = this.pc;
-      if (!pc || pc.signalingState !== 'have-local-offer') return; // late, repeated, or for a connection that is gone
+      if (!pc || k !== this.k || pc.signalingState !== 'have-local-offer') return; // late, repeated, or for a connection that is gone
+      const given = [...String(sdp).matchAll(/a=candidate:\S+ \d udp \d+ (\S+)/gi)].map(m => m[1]);
+      this.given = given.length ? given : null;
       try { await pc.setRemoteDescription({ type: 'answer', sdp }); } catch { /* not an answer to this: the time limit ends it */ }
     }
     end() { clearTimeout(this.timer); const pc = this.pc; this.pc = null; if (pc) { pc.onconnectionstatechange = null; pc.close(); } }
@@ -43,7 +55,7 @@
   class LiveReceiver {
     /** play(stream) -> { volume(v), stop() } */
     constructor({ RTC, answer, play }) { Object.assign(this, { RTC, answer, play, pc: null, out: null }); }
-    async offer(sdp, volume) {
+    async offer(sdp, volume, k) {
       this.stop();
       let pc;
       try { pc = this.pc = new this.RTC({ iceServers: [] }); } catch { return; }
@@ -54,7 +66,7 @@
         if (this.pc !== pc) return;
         await pc.setLocalDescription({ type: 'answer', sdp: opusHigh(a.sdp) });
         await gathered(pc);
-        if (this.pc === pc) this.answer(pc.localDescription.sdp);
+        if (this.pc === pc) this.answer(pc.localDescription.sdp, k);
       } catch { if (this.pc === pc) this.stop(); }
     }
     volume(v) { if (this.out) this.out.volume(v); }

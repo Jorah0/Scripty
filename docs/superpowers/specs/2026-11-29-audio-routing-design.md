@@ -95,7 +95,8 @@ other Scripty instead of the local one. The next-source key stays local. If that
 
 **Live.** One `RTCPeerConnection` per receiver, made in the window; messages pass through main over the same authenticated connection.
 - Opus stereo at 256 kbps, no STUN or TURN servers. Main lets only the address of the authenticated connection through (on this PC, its own addresses), so
-  the window never names an address and a holder of a key cannot point Scripty at another machine (call).
+  the window never names an address. One limit remains: WebRTC answers a connection check from any address that holds this session's password, so a holder of
+  a key can make Scripty send small check packets (never audio) to another address; a connection made that way is ended at once (call).
 - No connection within 10 s: "Live could not connect" on the row, retried every 30 s. Never a silent change of method.
 
 **Windows device.** The chosen output plays the same mix, beside This PC. This PC's own device works the same way.

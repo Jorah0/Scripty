@@ -43,7 +43,7 @@ let rxState = { links: [] }, rxFound = [], rxNote = '';
 const rxPlayers = new Map(), rxLive = new Map();
 const rxVol = id => (rxState.links.find(l => l.id === id) || { volume: 1 }).volume;
 function rxLiveOf(id) {
-  if (!rxLive.has(id)) rxLive.set(id, new LiveReceiver({ RTC: RTCPeerConnection, answer: sdp => { api.rxSignal(id, sdp).catch(() => {}); }, play: stream => Sound.liveIn(id, stream) }));
+  if (!rxLive.has(id)) rxLive.set(id, new LiveReceiver({ RTC: RTCPeerConnection, answer: (sdp, k) => { api.rxSignal(id, sdp, k).catch(() => {}); }, play: stream => Sound.liveIn(id, stream) }));
   return rxLive.get(id);
 }
 function rxPlayer(id) {
@@ -60,7 +60,8 @@ async function rxClock(id) { const p = rxPlayer(id), t = performance.now(); try 
 async function rxEvent(id, m) {
   const p = rxPlayer(id);
   if (m.type === 'lost') { rxLiveOf(id).stop(); return p.lost(); }
-  if (m.type === 'signal') { if (p.config.on && p.config.method === 'live') rxLiveOf(id).offer(m.sdp, p.config.volume * rxVol(id)); return; }
+  if (m.type === 'signal') { if (p.config.on && p.config.method === 'live') rxLiveOf(id).offer(m.sdp, p.config.volume * rxVol(id), m.k); return; }
+  if (m.type === 'wake') return Sound.wakeLive(id);
   if (m.type === 'config' && !p.clock.ready) (async () => { for (let i = 0; i < 3; i++) await rxClock(id); })();
   const done = p.message(m);
   if (m.type === 'config') { if (p.config.on && p.config.method === 'live') rxLiveOf(id).volume(p.config.volume * rxVol(id)); else rxLiveOf(id).stop(); }
@@ -90,7 +91,7 @@ const rxHTML = () => '<div class="card"><h3>' + ic('share') + 'Another Scripty</
 function startRouting() {
   api.onRxEvent((id, m) => { rxEvent(id, m).catch(() => {}); });
   api.onRxStatus(gotRx);
-  api.onRouteAnswer((id, sdp) => { const s = liveSenders.get(id); if (s) s.answer(sdp); });
+  api.onRouteAnswer((id, sdp, k) => { const s = liveSenders.get(id); if (s) s.answer(sdp, k); });
   api.rxReady().then(gotRx);
   setInterval(() => { for (const l of rxState.links) if (l.online) rxClock(l.id); }, 30000);
   Sound.onRouted(m => api.routeEvent(m));
@@ -104,15 +105,15 @@ const liveSenders = new Map(), liveState = {};
 const wantsLive = l => l.on && l.method === 'live' && !l.unavailable;
 function syncLive() {
   const stream = Sound.feed();
-  for (const [id, s] of liveSenders) { const l = routeLinks.rows.find(x => x.id === id); if (!l || !wantsLive(l) || !l.online || s.stream !== stream) { s.stop(); liveSenders.delete(id); delete liveState[id]; } }
+  for (const [id, s] of liveSenders) { const l = routeLinks.rows.find(x => x.id === id); if (!l || !wantsLive(l) || !l.online || s.conn !== l.conn || s.stream !== stream) { s.stop(); liveSenders.delete(id); delete liveState[id]; } }
   if (stream) for (const l of routeLinks.rows) if (wantsLive(l) && l.online && !liveSenders.has(l.id)) {
-    const s = new LiveSender({ RTC: RTCPeerConnection, stream, send: sdp => api.routeSignal(l.id, sdp), onState: st => { if (liveSenders.get(l.id) !== s) return; liveState[l.id] = st; gotLinks(routeLinks); } });
-    liveSenders.set(l.id, s); s.start();
+    const s = new LiveSender({ RTC: RTCPeerConnection, stream, send: (sdp, k) => api.routeSignal(l.id, sdp, k), onState: st => { if (liveSenders.get(l.id) !== s) return; liveState[l.id] = st; gotLinks(routeLinks); } });
+    s.conn = l.conn; liveSenders.set(l.id, s); s.start();
   }
 }
 let liveWanted = false;
 /** The mixer runs only while something needs it. */
-function checkLive() { const want = routeLinks.rows.some(wantsLive); if (want !== liveWanted) { liveWanted = want; applyRoute().catch(() => {}); } else syncLive(); }
+function checkLive() { const want = routeLinks.rows.some(wantsLive); if (want !== liveWanted) { liveWanted = want; applyRoute().catch(() => { liveWanted = !want; setTimeout(checkLive, 2000); }); } else syncLive(); }
 async function applyRoute() {
   const r = routeSettings();
   routeResult = await Sound.route({ local: r.local, devices: r.devices.filter(d => d.on && d.device).map(({ id, volume, device }) => ({ id, volume, device })), live: liveWanted });
@@ -279,6 +280,12 @@ async function routeCheck() {
       ok(both.level - one.level > 4 && one.level > -14, 'one PC’s Stop leaves another PC’s sound alone: ' + both.level + ' ' + one.level); Sound.stopReceived(); await sleep(450); ok((await measure(t.local)).level < -60, 'and Stop here ends them all'); await p; }
     for (const volume of ['loud', -3, NaN, {}]) { out.length = 0; let err = ''; await Promise.resolve().then(() => Sound.play({ ...clip(0.1, 0.2), volume }, 1, true)).catch(e => { err = e.message; }); ok(!err && out.length === 1 && out[0].level >= 0 && out[0].level <= 4, 'a damaged library volume does not break a reading: ' + err + JSON.stringify(out)); }
     await Sound.route({}); ok(!Sound.mixing() && !Object.keys(Sound.tap().outs).length, 'and off again'); graph = 0;
+    // a method that changes during a cue: the cue and the reading's clock go on
+    for (const to of [{}, { local: { on: true, volume: 1, device: '' } }]) { await Sound.route({ live: true }); t = await silent(); const t2 = performance.now(), long = Sound.play(clip(1.6, 0.5), 5, true); await sleep(400); await Sound.route(to); const now = Sound.tap().local; await sleep(500); const still = await measure(now); await long; ok(performance.now() - t2 > 1400 && still.level > -20, 'changing the method during a cue does not cut it: ' + Math.round(performance.now() - t2) + ' ms ' + still.level); }
+    await Sound.route({ live: true }); t = await silent(); p = Sound.play(clip(3, 0.5), 5, true); await sleep(300); await Sound.route({}); await sleep(100); { const t3 = performance.now(); Sound.stopAll(true); await p; ok(performance.now() - t3 < 500, 'and Stop still ends it: ' + Math.round(performance.now() - t3)); }
+    // Live from another PC: the output device, Stop, and the next sound
+    { const g = keep.ctxSink, c9 = new AudioContext(), d9 = c9.createMediaStreamDestination(); await g.call(c9, { type: 'none' }).catch(() => {}); const o = Sound.liveIn('L', d9.stream); o.volume(0.8); AudioContext.prototype.setSinkId = async () => {}; await Sound.route({ local: { on: true, volume: 1, device: 'mix' } }); ok(o.el.sinkAsked === 'mix', 'Live follows this PC’s output: ' + o.el.sinkAsked); await Sound.route({ local: { on: true, volume: 1, device: '' } }); ok(o.el.sinkAsked === '', 'and back'); AudioContext.prototype.setSinkId = keep.ctxSink;
+      Sound.stopReceived(); await sleep(200); ok(o.el.muted, 'Stop silences it'); await sleep(3500); ok(o.el.muted, 'for as long as nothing new plays'); Sound.wakeLive('other'); ok(o.el.muted, 'another PC’s sound does not bring it back'); Sound.wakeLive('L'); ok(!o.el.muted && Math.abs(o.el.volume - 0.8) < 0.01, 'the next sound does, at its volume: ' + o.el.volume); o.stop(); await sleep(60); ok(!o.el.srcObject, 'and it ends'); await c9.close(); }
     // what counts as a performance
     const calls = []; Sound.play = (x, max, routed) => { calls.push(!!routed); return sleep(1); };
     const stops = [], stop0 = Sound.stopAll; Sound.stopAll = x => stops.push(!!x);
@@ -310,6 +317,7 @@ async function routeCheck() {
       gotLinks(links()); await sleep(60); const s = $('[data-route="row-x"] input[type=range]'); s.focus(); s.value = '0.3'; gotLinks(links({ ready: 2 })); await sleep(60);
       ok(document.contains(s) && s.value === '0.3' && /2 of 2/.test($('[data-route="row-x"]').textContent), 'a status message does not snatch a slider away: ' + document.contains(s) + ' ' + $('[data-route="row-x"]').textContent); s.blur();
       gotLinks({ ...links(), error: 'Port 47831 is already in use. Pick another port.', unavailable: ['zz-1'] }); await sleep(60); ok(!!$('#route-port') && !!$('[data-action="route-port"]') && /cannot be sent/.test($('[data-route="row-x"]').textContent), 'a taken port can be changed, and sounds that cannot be sent are named'); gotLinks(real); await sleep(60); }
+    { const was = rxFound; rxFound = [{ id: 'found-1', name: '<b id=evil7>' }]; await renderRouting(); ok(!$('#evil7') && !!$('[data-rx-code="found-1"]'), 'a found PC’s name is text'); rxFound = was; }
     state.settings.hotkeys.global = false; await renderRouting(); ok(/F9/.test($('#routing-body').textContent) && !!$('[data-action="route-hk-global"]'), 'the Stream Deck steps are there');
   } catch (e) { errs.push(e.message + ' ' + String(e.stack).split('\n')[1]); } finally {
     navigator.mediaDevices.enumerateDevices = keep.enumerate; HTMLMediaElement.prototype.setSinkId = keep.elSink; HTMLMediaElement.prototype.play = keep.elPlay;
