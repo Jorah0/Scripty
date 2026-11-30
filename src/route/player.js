@@ -24,11 +24,21 @@
 
   class RoutePlayer {
     /** fetchSound({ id, ver, size }) -> something playAs can play; sound: the engine (sfx.js); report({ ready, missed }). */
-    constructor({ now, fetchSound, sound, report, wait = LATE }) {
-      Object.assign(this, { now, fetchSound, sound, report, wait });
+    constructor({ now, fetchSound, sound, report, wait = LATE, retryMs = 2000, reportMs = 0 }) {
+      Object.assign(this, { now, fetchSound, sound, report, wait, retryMs, reportMs, lives: 0, timer: null });
       this.clock = new RouteClock(); this.held = new Map(); this.missed = []; this.config = { on: false, volume: 1, method: 'there' }; this.last = -1; this.stopped = -1; this.gen = 0; this.told = '';
     }
-    tell() { const r = { ready: [...this.held.values()].filter(h => h.sound).length, missed: this.missed.slice(-20) }, s = JSON.stringify(r); if (s !== this.told) { this.told = s; this.report(r); } }
+    /** Reports what changed: at most one message per reportMs, and again later when it was not accepted. */
+    tell() {
+      if (this.timer) return;
+      const r = { ready: [...this.held.values()].filter(h => h.sound).length, missed: this.missed.slice(-20) }, s = JSON.stringify(r);
+      if (s === this.told) return;
+      this.told = s;
+      const later = ms => { if (!this.timer) this.timer = setTimeout(() => { this.timer = null; this.tell(); }, ms); };
+      if (this.reportMs) later(this.reportMs);
+      const life = this.lives;
+      Promise.resolve(this.report(r)).catch(() => false).then(ok => { if (ok === false && life === this.lives) { this.told = ''; later(this.retryMs); } });
+    }
     miss(id) { if (!this.missed.includes(id)) this.missed.push(id); this.tell(); }
     async message(m) {
       if (!m || typeof m !== 'object') return;
@@ -54,7 +64,12 @@
         const h = this.held.get(s.id);
         if (this.gen !== gen) return; // a newer list took over
         if (!h || h.sound || h.ver !== s.ver) continue;
-        try { const got = await this.fetchSound(s); if (this.held.get(s.id) === h) h.sound = got; } catch { if (this.held.get(s.id) === h) h.failed = true; }
+        for (const life = this.lives; !h.sound; ) {
+          try { h.getting = h.getting || this.fetchSound(s); h.sound = await h.getting; h.failed = false; } catch { h.failed = true; h.getting = null; }
+          if (h.sound) break;
+          this.tell(); await sleep(this.retryMs);
+          if (this.gen !== gen || life !== this.lives || this.held.get(s.id) !== h) return;
+        }
         this.tell();
       }
     }
@@ -70,6 +85,7 @@
       else return;
       if (!this.clock.ready || this.clock.age(m.at, t0) > LATE) return this.miss(m.id);
       if (m.file) {
+        if (m.file && typeof m.ver === 'string' && this.held.has(m.id) && this.held.get(m.id).ver !== m.ver) return this.miss(m.id);
         for (const until = Date.now() + this.wait; ; await sleep(5)) { // it may be arriving right now
           const h = this.held.get(m.id);
           if (h && h.sound) { target.blob = h.sound; break; }
@@ -80,7 +96,7 @@
       return this.sound.playAs(target, num(m.max, 0, 3600, 0), { pitch: num(v.pitch, 0.25, 4, 1), gain: num(v.gain, 0, 4, 1), offset: num(v.offset, 0, 1, 0) }, volume);
     }
     /** The sender is gone: nothing may keep playing that nobody can stop. A new connection counts from the start. */
-    lost() { this.sound.stopReceived(); this.clock.reset(); this.last = this.stopped = -1; this.told = ''; this.missed = []; }
+    lost() { this.lives++; clearTimeout(this.timer); this.timer = null; this.sound.stopReceived(); this.clock.reset(); this.last = this.stopped = -1; this.told = ''; this.missed = []; }
   }
 
   const api = { RouteClock, RoutePlayer, SOUND_ID, MAX_SOUND, MAX_ALL };

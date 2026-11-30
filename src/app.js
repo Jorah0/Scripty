@@ -151,7 +151,7 @@ function normalizeProject(p) {
   const SAFE = /^[\w-]{1,64}$/;
   const safeRun = r => r && SAFE.test(r.id) && Array.isArray(r.lanes) && r.lanes.every(l => l && SAFE.test(l.id) && SAFE.test(String(l.provider || '')))
     && [r.final, r.activeLane, r.winner, r.applied].every(x => x == null || SAFE.test(x));
-  const timing = l => (Array.isArray(l) ? l : []).filter(x => x && typeof x === 'object').slice(0, 5000).map(x => ({ label: String(x.label).slice(0, 500), t: Math.max(0, Number(x.t) || 0) })), fresh = timing(p && p.cueTimingNew);
+  const timing = l => (Array.isArray(l) ? l : []).filter(x => x && typeof x === 'object').slice(0, 5000).map(x => ({ label: String(x.label).slice(0, 500), t: Math.max(0, Number(x.t) || 0) })), spare = p && Array.isArray(p.cueTimings) ? p.cueTimings : [];
   const fixRun = r => r.status === 'running' ? { ...r, status: 'cancelled', lanes: (r.lanes || []).map(l => ['running', 'waiting'].includes(l.status) ? { ...l, status: 'cancelled' } : l) } : r;
   return {
     ...d, ...p,
@@ -160,7 +160,7 @@ function normalizeProject(p) {
       characters: Array.isArray(b.characters) && b.characters.length ? b.characters : d.brief.characters },
     snapshots: (p.snapshots || []).filter(s => s && SAFE.test(s.id) && typeof s.content === 'string').map(s => ({ ...s, words: Number(s.words) || K.countWords(s.content), t: Number(s.t) || Date.now(), label: String(s.label || 'Snapshot') })),
     runs: (p.runs || []).filter(safeRun).map(fixRun), voices: p.voices || {}, sfxOverrides: p.sfxOverrides || {},
-    cueTiming: timing(p.cueTiming), cueTimingNew: fresh.length ? fresh : undefined,
+    cueTiming: timing(p.cueTiming), cueTimings: spare.map(timing).filter(t => t.length),
   };
 }
 function welcomeProject() {
@@ -720,6 +720,7 @@ async function tableRead(from) {
   updateReadBtn();
   api.setReading(true);
   deckFrom(from || 0);
+  try {
   for (let i = from || 0; i < state.readSeq.length; i++) {
     if (state.readToken !== token) return;
     if (readingStale()) return;
@@ -732,7 +733,7 @@ async function tableRead(from) {
     else if (it.type === 'pause') await sleep(it.seconds * 1000 / (Number(state.settings.readRate) || 1));
     else if (state.settings.readSfx && !deckPass(it)) { const p = playCueLabel(it.label, it.el, it.type === 'music' ? 4 : 6); if (p) await p; }
   }
-  if (state.readToken === token) stopRead();
+  } finally { if (state.readToken === token) stopRead(); } // however it ends, the screen is released
 }
 function stopRead() {
   readerStop();
@@ -1358,7 +1359,8 @@ async function openProjectObj(p) {
   closeFinder();
   lastCue = '';
   if (deck.rec) { // a recording belongs to the script it was made in; a saved one is only replaced when the user says so
-    if (state.project && deck.rec.length) state.project[(state.project.cueTiming || []).length ? 'cueTimingNew' : 'cueTiming'] = deck.rec;
+    const pr = state.project;
+    if (pr && deck.rec.length) { if ((pr.cueTiming || []).length) pr.cueTimings = [deck.rec, ...(pr.cueTimings || [])]; else pr.cueTiming = deck.rec; }
     deck.rec = null;
   }
   if (state.project) await saveNow();
@@ -1846,7 +1848,7 @@ function deckHTML() {
       '<button class="btn sm ghost" data-action="deck-reset" title="Start again from the first cue">' + ic('history') + 'Restart</button></div>' +
     '<div class="row gap wrap"><button class="btn sm' + (deck.rec ? ' danger' : '') + '" data-action="deck-rec">' + ic(deck.rec ? 'stop' : 'mic') + (deck.rec ? 'Stop recording (' + deck.rec.length + ' presses)' : 'Record timing') + '</button>' +
       (timing.length ? '<button class="btn sm" data-action="deck-play-timed">' + ic('timer') + 'Play timed · ' + timing.length + ' cues over ' + (Number(timing[timing.length - 1].t) || 0).toFixed(1) + 's</button>' : '') +
-      ((state.project.cueTimingNew || []).length ? '<button class="btn sm" data-action="deck-rec-use" title="You opened another script while recording this">' + ic('history') + 'Use the interrupted recording · ' + state.project.cueTimingNew.length + ' cues</button>' : '') + '</div>' +
+      ((state.project.cueTimings || []).length ? '<button class="btn sm" data-action="deck-rec-use" title="Recordings you interrupted by opening another script. None is thrown away.">' + ic('history') + 'Switch recording · ' + state.project.cueTimings.length + ' other' + (state.project.cueTimings.length === 1 ? '' : 's') + '</button>' : '') + '</div>' +
     '<div class="hint">Every press plays a new variation of the sound. Record timing remembers when you pressed Next; Play timed fires the same cues on the same beats.</div></div>';
 }
 function renderDeck() { const el = $('#deck-box'); if (el) el.outerHTML = deckHTML(); }
@@ -2067,7 +2069,7 @@ Object.assign(ACTIONS, {
     } else { deckStop(); deckRestart(); deck.rec = []; deck.t0 = performance.now(); toast('Recording — press Next (' + (state.settings.hotkeys.next || 'button') + ') on each beat.'); }
     renderDeck();
   },
-  'deck-rec-use': () => { state.project.cueTiming = state.project.cueTimingNew; delete state.project.cueTimingNew; markDirty(); renderDeck(); toast('Now using that recording.', 'ok'); },
+  'deck-rec-use': () => { const p = state.project; p.cueTimings.push(p.cueTiming); p.cueTiming = p.cueTimings.shift(); markDirty(); renderDeck(); },
   'deck-play-timed': () => {
     deckStop();
     for (const m of state.project.cueTiming || []) deck.timers.push(setTimeout(() => playCueLabel(m.label), Math.max(0, Number(m.t) || 0) * 1000));
@@ -2849,11 +2851,12 @@ window.__scripty = {
       ok(deck.rec && deck.rec.length === 2 && editor().value === S3, 'opening the script that is open changes nothing: ' + JSON.stringify(deck.rec));
       const home = state.project.id, kept0 = editor().value; await newScript('youtube'); const other = state.project.id;
       ok(!deck.rec, 'another script: not recording'); const onDisk = await api.loadProject(home);
-      ok(onDisk.cueTiming[0].label === 'kept' && onDisk.cueTimingNew.length === 2 && onDisk.content === kept0, 'the saved timing stays and the new one is kept beside it: ' + JSON.stringify([onDisk.cueTiming, onDisk.cueTimingNew]));
-      await openProject(home); setTool('cues'); const use = $('[data-action="deck-rec-use"]'); ok(!!use, 'the deck offers it'); if (use) use.click();
-      ok(state.project.cueTiming.length === 2 && !state.project.cueTimingNew && !$('[data-action="deck-rec-use"]'), 'and uses it when asked'); await api.deleteProject(other); setEditorMode('perform');
-      const evil = normalizeProject({ ...state.project, cueTiming: { length: '<img id=evil3>' }, cueTimingNew: { length: '<img id=evil4>' } }); ok(Array.isArray(evil.cueTiming) && !evil.cueTimingNew, 'a project file cannot pass something else off as a recording: ' + JSON.stringify([evil.cueTiming, evil.cueTimingNew]));
-      const odd = normalizeProject({ ...state.project, cueTimingNew: [null, 5, { label: 7, t: 'x' }, { label: 'a', t: 2, extra: 1 }, { label: 'b', t: -3 }] }); ok(JSON.stringify(odd.cueTimingNew) === JSON.stringify([{ label: '7', t: 0 }, { label: 'a', t: 2 }, { label: 'b', t: 0 }]), 'and its entries are text and times: ' + JSON.stringify(odd.cueTimingNew));
+      ok(onDisk.cueTiming[0].label === 'kept' && onDisk.cueTimings.length === 1 && onDisk.cueTimings[0].length === 2 && onDisk.content === kept0, 'the saved timing stays and the new one is kept beside it: ' + JSON.stringify([onDisk.cueTiming, onDisk.cueTimings]));
+      await openProject(home); setEditorMode('perform'); ACTIONS['deck-rec'](); deckNext(); await openProject(other); await openProject(home); ok(state.project.cueTimings.length === 2, 'a second interrupted recording replaces nothing: ' + JSON.stringify(state.project.cueTimings));
+      setTool('cues'); const press = () => $('[data-action="deck-rec-use"]').click(), sizes = () => [state.project.cueTiming, ...state.project.cueTimings].map(t => t.length).join(), seen = [sizes()]; for (let i = 0; i < 3; i++) { press(); seen.push(sizes()); }
+      ok(new Set(seen.slice(0, 3).map(x => x[0] + x)).size === 3 && seen[3] === seen[0], 'switching goes round and loses none: ' + seen.join(' | ')); await api.deleteProject(other); setEditorMode('perform');
+      const evil = normalizeProject({ ...state.project, cueTiming: { length: '<img id=evil3>' }, cueTimings: { length: '<img id=evil4>' } }); ok(Array.isArray(evil.cueTiming) && Array.isArray(evil.cueTimings) && !evil.cueTimings.length, 'a project file cannot pass something else off as a recording: ' + JSON.stringify([evil.cueTiming, evil.cueTimings]));
+      const odd = normalizeProject({ ...state.project, cueTimings: [null, 5, [], [{ label: 7, t: 'x' }, null, { label: 'a', t: 2, extra: 1 }, { label: 'b', t: -3 }]] }); ok(JSON.stringify(odd.cueTimings) === JSON.stringify([[{ label: '7', t: 0 }, { label: 'a', t: 2 }, { label: 'b', t: 0 }]]), 'and its entries are text and times: ' + JSON.stringify(odd.cueTimings));
       state.settings.hotkeys.global = false; await setView('settings'); $('[data-action="hk-global-on"]').click(); ok(state.settings.hotkeys.global && !$('[data-action="hk-global-on"]') && $('#hk-global').checked, 'one press turns on Work in other apps');
       $('#hk-global').click(); await sleep(20); ok(!state.settings.hotkeys.global && !!$('[data-action="hk-global-on"]'), 'the help follows the switch');
       state.settings.hotkeys.global = true; hkFailed = ['F9']; renderSettings(); ok(/F9 is taken by another app/.test($('#hk-deck').textContent), 'a key that could not be registered is named'); hkFailed = []; state.settings.hotkeys.global = false; await applyHotkeys(); await setView('studio'); setEditorMode('perform');
@@ -2864,9 +2867,10 @@ window.__scripty = {
       load(T3); run = tableRead(0); await sleep(200); editor().value += '\nSAM: more'; refreshAnalysis(); await run; ok(ids() === 'paper' && !state.reading, 'an edit stops the table read: ' + ids()); readMode = 'reader';
       load(T3); state.settings.readSfx = false; run = tableRead(0); await sleep(250); ok(!ids() && deck.i === 0, 'table read, sounds off: Next is the user’s: ' + deck.i); stopRead(); await run; state.settings.readSfx = true;
       load('[SFX: page turn]\n[PAUSE 0.5s]\n[SFX: door knock]\n[PAUSE 0.3s]\n[SFX: rain]'); run = tableRead(0); for (let i = 0; i < 200 && state.readAt !== 3; i++) await sleep(20); deckRestart(); ok(deck.i === 2, 'table read: Restart is from its place: ' + deck.i); stopRead(); await run; readMode = 'reader';
+      { const p1 = Sound.play; Sound.play = () => { throw new Error('broken sound'); }; load(T3); let err = ''; await tableRead(0).catch(e => { err = e.message; }); Sound.play = p1; ok(err === 'broken sound' && !state.reading, 'a table read that fails lets go of everything: ' + err + ' ' + state.reading); stopRead(); readMode = 'reader'; }
       load(T3); deck.i = 2; deck.last = 1; deck.rec = [{ label: 'x', t: 1 }]; state.project.cueTiming = [{ label: 'kept', t: 1 }]; deck.done.add(1);
       await openProjectObj(state.project); setEditorMode('perform');
-      delete state.project.cueTimingNew; ok(deck.i === 0 && deck.last === -1 && !deck.done.size && !deck.rec && state.project.cueTiming[0].label === 'kept', 'opening a script resets the deck and keeps its saved timing: ' + JSON.stringify(deck));
+      state.project.cueTimings = []; ok(deck.i === 0 && deck.last === -1 && !deck.done.size && !deck.rec && state.project.cueTiming[0].label === 'kept', 'opening a script resets the deck and keeps its saved timing: ' + JSON.stringify(deck));
       state.project.cueTiming = []; deck.rec = [{ label: 'fresh', t: 1 }]; await openProjectObj(state.project);
       ok((await api.loadProject(state.project.id)).cueTiming.map(x => x.label).join() === 'fresh', 'a recording is kept, on disk, with the script it was made in');
       const was = state.project; deck.rec = [{ label: 'x', t: 1 }]; state.project = null; await openProjectObj(was); ok(state.project === was && !deck.rec, 'and a deleted script does not block opening another');

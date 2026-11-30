@@ -320,7 +320,7 @@ function createWindow() {
   });
   win.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:\/\//.test(url)) shell.openExternal(url); return { action: 'deny' }; });
   win.webContents.on('will-navigate', (e) => e.preventDefault());
-  for (const ev of ['render-process-gone', 'did-start-loading']) win.webContents.on(ev, () => setAwake(false)); // a reload or crash cannot say it stopped
+  for (const ev of ['render-process-gone', 'did-start-loading']) win.webContents.on(ev, () => { setAwake(false); if (routing) routing.silence(); }); // a reload or crash cannot say it stopped
   win.on('closed', () => setAwake(false));
   win.webContents.on('context-menu', (e, params) => {
     const items = [];
@@ -342,10 +342,11 @@ function runSmoke() {
   win.setAlwaysOnTop(true); // covered windows stop painting, which would make screenshots show stale frames
   win.webContents.once('did-finish-load', async () => {
     await new Promise(r => setTimeout(r, 1500));
+    // The window must be visible without relying on 'ready-to-show'. Asked now: later, whoever sits here may have minimised it.
+    if (!win.isVisible()) errors.push('window: not visible after load');
     let result = null;
     try { result = await win.webContents.executeJavaScript('window.__scripty.selfTest()'); } catch (e) { errors.push('selfTest threw: ' + e.message); }
-    // The window must be visible without relying on 'ready-to-show', and a second launch must bring a hidden one back.
-    if (!win.isVisible()) errors.push('window: not visible after load');
+    // and a second launch must bring a hidden one back
     win.hide();
     try { const r = await win.webContents.executeJavaScript('window.__scripty.readerHidden()'); if (r !== true) errors.push('reader while hidden: ' + r); } catch (e) { errors.push('reader while hidden: ' + e.message); }
     await win.webContents.executeJavaScript('(async () => { const t = editor().value; setEditorMode("perform"); editor().value = "[PAUSE 3s]"; refreshAnalysis(); tableRead(0); await sleep(50); window.__t = t; return true; })()');
@@ -404,8 +405,18 @@ async function smokeRouting(errors) {
     // trying a sound stays here; a missing sound is reported by name
     await on('window.__got = []; true'); await js('playCueLabel("door knock", null, 1, true)'); await wait(200);
     if ((await on('window.__got')).some(g => g[0] === 'playAs')) errors.push('routing: trying a sound reached the page');
-    await js('Sound.play({ id: "not-there-1", path: "C:/nowhere/x.wav", volume: 1 }, 1, true)');
-    if (!(await until(() => js('setView("routing").then(() => renderRouting()).then(() => document.querySelector("[data-route=\\"' + row.id + '\\"]").textContent.length > 0)'), 2000))) errors.push('routing: the row is not on the page');
+    await js('state.sfxLib.push({ id: "not-there-1", name: "Vanished sound", keywords: [], volume: 1, path: "C:/nowhere/x.wav" }); api.routeEvent({ type: "play", n: 1e9, id: "not-there-1", file: true, level: 1, v: { pitch: 1, gain: 1, offset: 0 }, volume: 1, max: 0 }); setView("routing")');
+    if (!(await until(() => js('/missed: .*Vanished sound/.test(document.getElementById("routing-body").textContent)'), 3000))) errors.push('routing: a missed sound is not named on the page: ' + (await js('document.getElementById("routing-body").textContent')).slice(0, 300));
+    await js('state.sfxLib.pop(); api.routeEvent({ type: "stop", n: 1e9 + 1 }); setView("studio")');
+    // a real library file, from disk, through the mixer
+    const peak = await js('(async () => { await Sound.route({ live: true }); const t = Sound.tap(); await t.ctx.setSinkId({ type: "none" }).catch(() => {}); await t.ctx.resume(); Sound.setVolume(1); Sound.setVariation(0); const done = Sound.play(state.sfxLib.find(s => s.id === ' + JSON.stringify(id) + '), 2, true); await sleep(700); const x = new Float32Array(16384); t.feed.getFloatTimeDomainData(x); await done; await t.ctx.setSinkId("").catch(() => {}); await Sound.route({}); Sound.setVariation(state.settings.sfxVary); return x.reduce((m, v) => Math.max(m, Math.abs(v)), 0); })()');
+    if (Math.abs(peak - 0.5) > 0.05) errors.push('routing: a library file reached the mixer at ' + peak);
+    // the same link open twice
+    await on('window.__lost = 0; { const f = player.lost; player.lost = function (...a) { window.__lost++; return f.apply(this, a); }; } true');
+    const twin = new BrowserWindow({ show: false, webPreferences: { sandbox: true, backgroundThrottling: false } }); twin.webContents.setAudioMuted(true); await twin.loadURL(link); await wait(6000);
+    const lost = await on('window.__lost'); if (lost !== 1) errors.push('routing: two pages with one link fought over it: ' + lost);
+    twin.destroy(); await until(() => !routing.status().rows[0].online, 5000); if (!(await until(() => routing.status().rows[0].online, 9000))) errors.push('routing: the first page did not come back');
+    await on('window.__got = []; true'); await until(() => on('player.clock.ready'), 3000);
     const live = await js('setView("routing").then(() => /live/i.test(document.getElementById("routing-body").textContent) || !!document.querySelector("#routing-body option[value=live]"))');
     if (live) errors.push('routing: a method that does not work yet is offered');
     // volume, off, and a replaced link
@@ -436,7 +447,7 @@ async function smokeRemote(errors) {
     const title = await phone.webContents.executeJavaScript('document.getElementById("h-title").textContent');
     if (!/Welcome/.test(title)) errors.push('remote: desktop state not mirrored to phone (title=' + title + ')');
     await phone.webContents.executeJavaScript('document.getElementById("b-mode").click()');
-    await wait(900);
+    for (let i = 0; i < 50 && !/Write/.test(await phone.webContents.executeJavaScript('document.getElementById("b-mode").textContent')); i++) await wait(100);
     const mode = await win.webContents.executeJavaScript('document.getElementById("perform").classList.contains("hidden") ? "edit" : "perform"');
     if (mode !== 'perform') errors.push('remote: phone command did not reach the desktop');
     const btn = await phone.webContents.executeJavaScript('document.getElementById("b-mode").textContent');
@@ -504,7 +515,7 @@ function initRouting() {
   const file = id => { const s = readJSON(SFX_INDEX(), []).find(x => x.id === id && x.file); return s && /^[\w-]+\.wav$/i.test(s.file) ? path.join(SFX_DIR(), s.file) : null; };
   routing = createRouting({
     staticDir: path.join(__dirname, 'src'), load: () => config.remote.routing, save: r => { config.remote.routing = r; saveConfig(); },
-    soundInfo: id => { const f = file(id); try { const s = fs.statSync(f); return { ver: s.mtimeMs.toString(36) + '-' + s.size.toString(36), size: s.size }; } catch { return null; } },
+    soundInfo: id => { try { const s = fs.statSync(file(id)); return { ver: s.mtimeMs.toString(36) + '-' + s.size.toString(36), size: s.size }; } catch { return null; } },
     soundFile: file,
     onStatus: () => { if (win && !win.isDestroyed()) win.webContents.send('route:status', routing.status()); },
     ...(SMOKE ? { port: 0 } : {}),
@@ -751,7 +762,7 @@ function registerIPC() {
   handle('route:remove', async (e, id) => { await routing.remove(String(id)); return routing.status(); });
   handle('route:copy', (e, id) => { copyText(routing.link(String(id))); return routing.status(); }); // the key goes to the clipboard, never to the window
   handle('route:port', async (e, p) => { await routing.setPort(Number(p)); return routing.status(); });
-  ipcMain.on('route:offer', (e, ids) => routing.offer(ids));
+  ipcMain.on('route:offer', (e, ids) => { try { routing.offer(ids); } catch (err) { console.error(err); } });
   ipcMain.on('route:event', (e, m) => routing.send(cleanEvent(m)));
   handle('remote:status', () => remoteStatus());
   handle('remote:enable', async (e, on) => {

@@ -16,15 +16,19 @@ const player = new RoutePlayer({
     if (!b || b.size !== s.size) throw new Error('not available');
     return b;
   },
-  report(r) { fetch('/api/route/status', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify(r) }).catch(() => {}); },
+  reportMs: 250,
+  report: r => fetch('/api/route/status', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify(r) }).then(x => x.ok, () => false),
 });
 async function syncClock() {
   const t = now(), r = await fetch('/api/route/time', { headers: auth, cache: 'no-store' });
-  if (r.ok) player.clock.sample(t, now(), (await r.json()).t);
+  if (!r.ok) return {};
+  const got = await r.json();
+  player.clock.sample(t, now(), got.t);
+  return got;
 }
 async function listen() {
   const stop = new AbortController();
-  let heard = now();
+  let heard = now(), replaced = false;
   const watch = setInterval(() => { if (now() - heard > SILENCE) stop.abort(); }, 500), tick = setInterval(() => syncClock().catch(() => {}), 30000);
   try {
     for (let i = 0; i < 3; i++) await syncClock();
@@ -42,9 +46,14 @@ async function listen() {
       if (buf.length > 4e6) break;
       const lines = buf.split('\n');
       buf = lines.pop();
-      for (const l of lines) if (l) { let m = null; try { m = JSON.parse(l); } catch { continue; } player.message(m); }
+      for (const l of lines) if (l) { let m = null; try { m = JSON.parse(l); } catch { continue; } if (m && m.type === 'replaced') replaced = true; else player.message(m); }
     }
   } catch { /* Scripty closed, or the network is gone: try again */ } finally { clearInterval(watch); clearInterval(tick); player.lost(); }
+  if (replaced) { // the same link is open somewhere newer, which now plays: wait until it has gone
+    for (;;) { await sleep(3000); try { if (!(await syncClock()).open) break; } catch { break; } }
+    player.clock.reset();
+    return 0;
+  }
   return 2000;
 }
 (async () => {

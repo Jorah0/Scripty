@@ -47,7 +47,7 @@ function cleanEvent(m) {
   return e;
 }
 
-function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus = () => {}, port: forced, addressOf = req => req.socket.remoteAddress, idleMs = 30000, beatMs = 1500, maxPending = 1024 * 1024 }) {
+function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus = () => {}, port: forced, addressOf = req => req.socket.remoteAddress, nets = lanNets, idleMs = 30000, beatMs = 1500, maxPending = 1024 * 1024 }) {
   const raw = load() || {};
   const cfg = {
     port: Number.isInteger(raw.port) && raw.port >= 1024 && raw.port <= 65535 ? raw.port : PORT,
@@ -55,7 +55,8 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
       .map(r => ({ id: r.id, kind: r.kind, name: name(r.name) || 'OBS', where: r.where === 'lan' ? 'lan' : 'here', on: r.on === true, volume: num(r.volume, 0, 1, 1), method: r.method === 'live' ? 'live' : 'there',
         hash: typeof r.hash === 'string' && /^[0-9a-f]{64}$/.test(r.hash) ? r.hash : '' })),
   };
-  let server = null, host = '', port = 0, error = '', offered = new Map(), tooBig = [], queue = Promise.resolve();
+  let server = null, host = '', port = 0, error = '', offered = new Map(), tooBig = [], unavailable = [], queue = Promise.resolve();
+  const sent = new Set(); // ids announced lately: the only other ones a receiver may name
   const sockets = new Set(), conns = new Map(), reports = new Map(), rates = new Map(), loads = new Map(); // by row id
   const store = () => save({ port: cfg.port, rows: cfg.rows });
   const row = id => { const r = cfg.rows.find(x => x.id === id); if (!r) throw new Error('That link no longer exists.'); return r; };
@@ -118,10 +119,12 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
     const r = find(req);
     if (!r) return send(res, 401, { error: 'Not linked' });
     if (r.where !== 'lan' && !isLoopback(from)) return send(res, 403, { error: 'This link is for the other PC only' });
-    if (!allow(r.id)) return send(res, 429, { error: 'Slow down' });
-    if (req.method === 'GET' && p === '/api/route/time') return send(res, 200, { t: clock() });
+    const m = /^\/api\/route\/sound\/([^/]+)$/.exec(p);
+    if (!m && !allow(r.id)) return send(res, 429, { error: 'Slow down' }); // sounds are limited by how many at once, not by their number
+    if (req.method === 'GET' && p === '/api/route/time') return send(res, 200, { t: clock(), open: conns.has(r.id) });
     if (req.method === 'GET' && p === '/api/route/events') {
-      drop(r.id); // one connection per link: the newest
+      const old = conns.get(r.id); // one connection per link: the newest. The older page is told, so the two do not take turns cutting each other off.
+      if (old) { conns.delete(r.id); clearInterval(old.beat); old.res.end(JSON.stringify({ type: 'replaced' }) + '\n'); }
       res.writeHead(200, { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
       req.socket.setNoDelay(true);
       const c = { res, beat: setInterval(() => write(r.id, '\n'), beatMs) };
@@ -131,7 +134,6 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
       res.write(JSON.stringify(configOf(r)) + '\n');
       return onStatus();
     }
-    const m = /^\/api\/route\/sound\/([^/]+)$/.exec(p);
     if (req.method === 'GET' && m) {
       if (!r.on) return send(res, 403, { error: 'Off' });
       const s = offered.get(m[1]), now = s && soundInfo(m[1]), mine = loads.get(r.id) || new Set();
@@ -156,7 +158,7 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
     if (req.method === 'POST' && p === '/api/route/status') {
       if (!String(req.headers['content-type'] || '').startsWith('application/json')) return send(res, 415, { error: 'JSON only' });
       let b; try { b = await readJSON(req); } catch { return send(res, 400, { error: 'Bad request' }); }
-      const known = id => typeof id === 'string' && (offered.has(id) || K.BUILTIN_SOUNDS.some(x => x.id === id));
+      const known = id => typeof id === 'string' && (offered.has(id) || sent.has(id) || K.BUILTIN_SOUNDS.some(x => x.id === id));
       if (conns.has(r.id)) reports.set(r.id, { ready: Math.round(num(b.ready, 0, offered.size, 0)), missed: (Array.isArray(b.missed) ? b.missed : []).filter(known).slice(0, 20) });
       onStatus();
       return send(res, 204);
@@ -194,6 +196,8 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
 
   return {
     sync,
+    /** The window is gone or reloading: nobody could stop what is playing, so every receiver is cut off and falls silent. */
+    silence() { for (const id of [...conns.keys()]) drop(id); },
     stop() { queue = queue.then(close); return queue; },
     add(kind, where) {
       if (kind !== 'obs') throw new Error('Unknown kind of link.');
@@ -216,37 +220,44 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
     /** A fresh address for one row. The old one stops working. Goes to the clipboard, never to the window. */
     link(id) {
       const r = row(id), key = crypto.randomBytes(32).toString('base64url');
-      r.hash = sha(key).toString('hex'); store(); cut(id);
-      const at = r.where === 'lan' ? (lanNets(port || cfg.port)[0] || {}).url : 'http://127.0.0.1:' + (port || cfg.port) + '/';
+      const at = r.where === 'lan' ? (nets(port || cfg.port)[0] || {}).url : 'http://127.0.0.1:' + (port || cfg.port) + '/';
       if (!at) throw new Error('No network connection found.');
+      r.hash = sha(key).toString('hex'); store(); cut(id);
       return at + 'route/#' + key;
     },
     async setPort(p) { if (!Number.isInteger(p) || p < 1024 || p > 65535) throw new Error('Use a port from 1024 to 65535.'); cfg.port = p; store(); queue = queue.then(close); await sync(); },
     /** The sounds of the open script, most urgent first. Receivers fetch them ahead of time. */
     offer(ids) {
-      const next = new Map(), big = [];
+      const next = new Map(), big = [], gone = [];
       let total = 0;
       for (const id of Array.isArray(ids) ? ids : []) {
         if (typeof id !== 'string' || !SOUND_ID.test(id) || next.has(id) || next.size >= MAX_SOUNDS) continue;
-        const s = soundInfo(id);
-        if (!s) continue;
+        let s = null;
+        try { s = soundInfo(id); } catch { /* the library cannot be read */ }
+        if (!s) { if (gone.length < 50 && !gone.includes(id)) gone.push(id); continue; }
         if (s.size > MAX_SOUND || total + s.size > MAX_ALL) { if (!big.includes(id)) big.push(id); continue; }
         total += s.size; next.set(id, { ver: s.ver, size: s.size });
       }
-      const same = JSON.stringify([...next]) === JSON.stringify([...offered]) && JSON.stringify(big) === JSON.stringify(tooBig);
-      offered = next; tooBig = big;
+      const flat = x => JSON.stringify(x.map(y => JSON.stringify(y)).sort()); // the order alone is not worth a message
+      const same = flat([...next]) === flat([...offered]) && flat(big) === flat(tooBig) && flat(gone) === flat(unavailable);
       if (same) return;
+      offered = next; tooBig = big; unavailable = gone;
       for (const r of cfg.rows) write(r.id, JSON.stringify(configOf(r)) + '\n');
       onStatus();
     },
     /** e: from cleanEvent. Never waits for anyone. */
     send(e) {
       if (!e) return;
-      const text = JSON.stringify({ ...e, at: clock() }) + '\n';
+      let ver;
+      if (e.type === 'play') {
+        sent.delete(e.id); sent.add(e.id); if (sent.size > 200) sent.delete(sent.values().next().value);
+        if (e.file) try { ver = (soundInfo(e.id) || {}).ver; } catch { /* then whatever the receiver holds */ }
+      }
+      const text = JSON.stringify({ ...e, ...(ver ? { ver } : {}), at: clock() }) + '\n';
       for (const r of cfg.rows) if (r.on && r.method === 'there') write(r.id, text);
     },
     status() {
-      return { running: !!server, host, port: port || cfg.port, configuredPort: cfg.port, error, tooBig: [...tooBig],
+      return { running: !!server, host, port: port || cfg.port, configuredPort: cfg.port, error, tooBig: [...tooBig], unavailable: [...unavailable],
         rows: cfg.rows.map(({ hash, ...r }) => ({ ...r, linked: !!hash, online: conns.has(r.id), total: offered.size, ready: 0, missed: [], ...reports.get(r.id) })) };
     },
   };

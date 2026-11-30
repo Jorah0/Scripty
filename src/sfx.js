@@ -8,12 +8,13 @@
   // Routing. A routed (performed) sound also reaches `feed`, which exists only while something needs it; trying a sound never does.
   let local = { on: true, volume: 1, device: '' }, sink = '', wantMixer = false, onRouted = null, routeN = 0, routing = Promise.resolve();
   let localIn = null, feed = null, feedLimit = null, feedOut = null, live = null;
-  let rx = null; const rxAudio = new Set(); // sounds received from another Scripty: apart from everything of our own
+  let rx = null, rx48 = false; const rxAudio = new Set(); // sounds received from another Scripty: apart from everything of our own
+  const lv = e => { const n = Number(e.volume); return e.volume == null || !Number.isFinite(n) ? 1 : Math.max(0, Math.min(4, n)) || 1; }; // library.json can hold anything
   const outs = new Map(); // extra Windows devices: id -> { device, trim, dest, el }
   const R = (a, b) => a + Math.random() * (b - a);
 
   function ac() {
-    if (!ctx) { ctx = new AudioContext(wantMixer ? { sampleRate: 48000 } : undefined); newMaster(); }
+    if (!ctx) { ctx = new AudioContext(wantMixer || rx48 ? { sampleRate: 48000 } : undefined); newMaster(); }
     if (ctx.state === 'suspended') ctx.resume();
     return ctx;
   }
@@ -195,7 +196,7 @@
   function fadeOut(a) { if (a.quit) return a.quit(); const v = a.volume; let k = 4; const t = setInterval(() => { k--; a.volume = Math.max(0, v * k / 4); if (!k) { clearInterval(t); a.pause(); } }, 5); }
   function playFile(entry, maxSeconds, v, routed) {
     return new Promise(resolve => {
-      const a = new Audio(entry.url || fileUrl(entry.path)), level = Math.min(1, volume * (entry.volume || 1) * v.gain), mixed = routed && feed, set = mixed ? mixedAudio : playingAudio;
+      const a = new Audio(entry.url || fileUrl(entry.path)), level = Math.min(1, volume * lv(entry) * v.gain), mixed = routed && feed, set = mixed ? mixedAudio : playingAudio;
       if (mixed) { const g = gain(volume ? level / volume : 0, localIn); g.connect(feed); ctx.createMediaElementSource(a).connect(g); }
       else a.volume = level * (!routed ? 1 : local.on ? local.volume : 0);
       a.preservesPitch = false; a.playbackRate = v.pitch; // varispeed: pitch and length shift together, like a tape
@@ -255,7 +256,11 @@
     if (want && !there.includes(want)) { result.local = 'missing'; want = ''; }
     if (ctx && want !== sink) {
       try { await ctx.setSinkId(want); sink = want; }
-      catch { result.local = 'failed'; sink = ''; await ctx.setSinkId('').catch(() => {}); await ctx.resume().catch(() => {}); } // a refused switch suspends everything
+      catch { // a refused switch suspends everything: go back to the device before it, or else to the default
+        result.local = 'failed';
+        try { await ctx.setSinkId(sink); } catch { sink = ''; await ctx.setSinkId('').catch(() => {}); }
+        await ctx.resume().catch(() => {});
+      }
     }
     if (localIn) localIn.gain.value = local.on ? local.volume : 0;
     return result;
@@ -269,7 +274,7 @@
       const v = lastVar[id] = root.ScriptKit.soundVariation(vary, lastVar[id]);
       const file = !!(target && typeof target === 'object' && (target.path || target.url)), made = !file && target && typeof target === 'object' && target.recipe;
       if (routed && onRouted && (file || made || RECIPES[id])) {
-        onRouted({ type: 'play', n: ++routeN, id, ...(file ? { file: true, level: target.volume || 1 } : made ? { layers: made.layers } : {}),
+        onRouted({ type: 'play', n: ++routeN, id, ...(file ? { file: true, level: lv(target) } : made ? { layers: made.layers } : {}),
           v: { pitch: v.pitch, gain: v.gain, offset: v.offset }, volume, max: maxSeconds || 0 });
       }
       if (file) return playFile(target, maxSeconds, v, routed);
@@ -311,17 +316,21 @@
     /** Play a received sound exactly as told: { id } built-in, { recipe } or { blob, level }. Resolves when it ends. */
     playAs(target, maxSeconds, v, vol) {
       if (target.blob) {
-        const level = Math.min(1, vol * target.level * v.gain);
+        const level = vol * target.level * v.gain;
         if (!level) return Promise.resolve();
+        rx48 = true; ac(); // a page that only receives runs at the rate sounds are stored at
+        rx = rx || gain(1, limiter);
+        const bus = gain(level, rx);
         return new Promise(resolve => {
           const url = URL.createObjectURL(target.blob), a = new Audio(url);
           let timer = null;
-          const done = () => { clearTimeout(timer); rxAudio.delete(a); URL.revokeObjectURL(url); resolve(); };
-          a.volume = level; a.preservesPitch = false; a.playbackRate = v.pitch;
+          const done = () => { clearTimeout(timer); rxAudio.delete(a); URL.revokeObjectURL(url); setTimeout(() => bus.disconnect(), 200); resolve(); };
+          a.preservesPitch = false; a.playbackRate = v.pitch;
+          ctx.createMediaElementSource(a).connect(bus); // through the limiter: overlapping sounds must not clip
           rxAudio.add(a);
           a.onended = done; a.onerror = done; a.onpause = done;
-          if (maxSeconds) timer = setTimeout(() => fadeOut(a), maxSeconds * 1000);
-          (sink ? a.setSinkId(sink).catch(() => {}) : Promise.resolve()).then(() => (rxAudio.has(a) ? a.play() : done())).catch(done);
+          if (maxSeconds) { bus.gain.setTargetAtTime(0, ctx.currentTime + maxSeconds, 0.005); timer = setTimeout(() => a.pause(), maxSeconds * 1000 + 40); } // faded by the engine: a hidden page's timers are too slow for it
+          a.play().catch(done);
         });
       }
       ac();
@@ -335,8 +344,9 @@
       return sleep(Math.min(dur, maxSeconds || dur) * 1000);
     },
     stopReceived() {
-      for (const a of rxAudio) { if (document.hidden) a.pause(); else fadeOut(a); } // a hidden page's timers are too slow to fade with
+      const playing = [...rxAudio];
       rxAudio.clear();
+      setTimeout(() => { for (const a of playing) a.pause(); }, 40);
       if (rx) { const old = rx; rx = null; fadeMaster(old, ctx.currentTime); setTimeout(() => old.disconnect(), 60); }
     },
     onRouted(fn) { onRouted = fn; },
