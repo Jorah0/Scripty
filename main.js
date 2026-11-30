@@ -13,6 +13,7 @@ const { execFile } = require('child_process');
 const { createRouting, cleanEvent } = require('./src/core/routing.js');
 const { createRouteLink } = require('./src/core/routelink.js');
 const { createRemote, apkFor } = require('./src/core/remote.js');
+const { createVoice } = require('./src/core/voice.js');
 const QRCode = require('qrcode');
 
 const SMOKE = process.argv.includes('--smoke');
@@ -38,7 +39,7 @@ function writeJSON(p, v) {
 const DEFAULT_SETTINGS = {
   theme: 'dark', accent: 'violet', editorFont: 'sans', editorSize: 16, temperature: 0.8, maxTokens: 8192,
   topP: null, topK: null, minP: null, frequencyPenalty: null, presencePenalty: null, repeatPenalty: null, seed: null, stop: '', effort: '', numCtx: null, keepAlive: null,
-  sfxVolume: 0.8, defaultType: 'youtube', readRate: 1, readSfx: true, minimizeOnClose: true, openAtLogin: false,
+  sfxVolume: 0.8, defaultType: 'youtube', readRate: 1, readSfx: true, minimizeOnClose: true, openAtLogin: false, aiVoice: false,
 };
 // Start with Windows. The portable build runs from a temp copy, so register the real exe it was launched from.
 function applyLoginItem() {
@@ -47,7 +48,7 @@ function applyLoginItem() {
 }
 function loadConfig() {
   const c = readJSON(CONFIG(), {});
-  return { settings: { ...DEFAULT_SETTINGS, ...(c.settings || {}) }, providers: c.providers || {}, keys: c.keys || {},
+  return { settings: { ...DEFAULT_SETTINGS, ...(c.settings || {}) }, providers: c.providers || {}, keys: c.keys || {}, voice: c.voice || null,
     remote: { enabled: false, port: 47830, devices: [], ...(c.remote || {}) } };
 }
 let config;
@@ -56,7 +57,7 @@ const saveConfig = () => writeJSON(CONFIG(), config);
 // ---------- API keys: encrypted with the OS keystore (DPAPI on Windows); never sent to the renderer ----------
 const ENV_KEYS = { anthropic: ['ANTHROPIC_API_KEY'], openai: ['OPENAI_API_KEY'], gemini: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
   openrouter: ['OPENROUTER_API_KEY'], groq: ['GROQ_API_KEY'], mistral: ['MISTRAL_API_KEY'], deepseek: ['DEEPSEEK_API_KEY'],
-  xai: ['XAI_API_KEY'], together: ['TOGETHER_API_KEY'] };
+  xai: ['XAI_API_KEY'], together: ['TOGETHER_API_KEY'], elevenlabs: ['ELEVENLABS_API_KEY'] };
 function envKey(id) { for (const k of ENV_KEYS[id] || []) if (process.env[k]) return process.env[k]; return ''; }
 function encKey(k) {
   if (safeStorage.isEncryptionAvailable()) return { enc: true, data: safeStorage.encryptString(k).toString('base64') };
@@ -85,7 +86,7 @@ function publicProviders() {
 
 // ---------- AI streaming ----------
 // A stored key must only travel to that vendor's own URL; only local/custom servers take a renderer-supplied URL.
-const urlOverridable = id => !!(P.PROVIDERS[id] && (P.PROVIDERS[id].local || id === 'custom'));
+const urlOverridable = id => !!(Object.hasOwn(P.PROVIDERS, id) && (P.PROVIDERS[id].local || id === 'custom'));
 const running = new Map();
 function friendlyError(id, err, status, bodyText) {
   const p = P.PROVIDERS[id] || { label: id };
@@ -101,7 +102,7 @@ function friendlyError(id, err, status, bodyText) {
 
 async function streamAI(sender, req) {
   const { reqId, provider, model, baseUrl, system, messages, params } = req;
-  const p = P.PROVIDERS[provider];
+  const p = Object.hasOwn(P.PROVIDERS, provider) && P.PROVIDERS[provider];
   if (!p) throw new Error('Unknown provider ' + provider);
   const cfg = providerCfg(provider, { ...(model ? { model } : {}), ...(baseUrl && urlOverridable(provider) ? { baseUrl } : {}) });
   if (p.needsKey && !cfg.apiKey) throw new Error(p.label + ' has no API key yet. Add one on the Providers page.');
@@ -272,7 +273,7 @@ function exportKit(o) {
 }
 
 // ---------- sound hotkeys: work system-wide (e.g. while OBS or a game has focus) when "global" is on ----------
-const HOTKEY_ACTIONS = ['next', 'source', 'replay', 'stop'];
+const HOTKEY_ACTIONS = ['next', 'source', 'replay', 'stop', 'aivoice'];
 function applyHotkeys(hk) {
   globalShortcut.unregisterAll();
   const failed = [];
@@ -611,7 +612,7 @@ const SMOKE_FIND = 41000 + Math.floor(Math.random() * 6000); // a self-check nev
 const copyText = t => { if (SMOKE) copied = t; else clipboard.writeText(t); }; // a self-check leaves the user's clipboard alone
 /** config.remote.routing: older versions keep what is inside config.remote and never read it. */
 function initRouting() {
-  const file = id => { const s = readJSON(SFX_INDEX(), []).find(x => x.id === id && x.file); return s && /^[\w-]+\.wav$/i.test(s.file) ? path.join(SFX_DIR(), s.file) : null; };
+  const file = id => { const line = voice.file(id); if (line) return line; const s = readJSON(SFX_INDEX(), []).find(x => x.id === id && x.file); return s && /^[\w-]+\.wav$/i.test(s.file) ? path.join(SFX_DIR(), s.file) : null; };
   routing = createRouting({
     staticDir: path.join(__dirname, 'src'), load: () => config.remote.routing, save: r => { config.remote.routing = r; saveConfig(); },
     soundInfo: id => { try { const s = fs.statSync(file(id)); return { ver: s.mtimeMs.toString(36) + '-' + s.size.toString(36), size: s.size }; } catch { return null; } },
@@ -631,6 +632,27 @@ function initRouting() {
   });
 }
 
+// ---------- AI voices (ElevenLabs) ----------
+let voice = null;
+const spoken = []; // self-check only: what would have been sent
+/** The self-check's stand-in for the service: a tone as long as the text. */
+async function fakeSpeech(url, o) {
+  spoken.push({ url, body: o.body ? JSON.parse(o.body) : null });
+  const json = x => new Response(JSON.stringify(x), { headers: { 'content-type': 'application/json' } });
+  if (url.includes('/v2/voices')) return json({ voices: [{ voice_id: 'smokeVoice0001', name: 'Test <b>voice</b>', category: 'premade' }], has_more: false });
+  if (url.includes('/v1/models')) return json([{ model_id: 'eleven_multilingual_v2', name: 'Multilingual', can_do_text_to_speech: true, can_use_style: true, can_use_speaker_boost: true, maximum_text_length_per_request: 10000, model_rates: { character_cost_multiplier: 1 } }]);
+  if (url.includes('/subscription')) return json({ tier: 'test', character_count: 0, character_limit: 5000 });
+  const n = Math.round(48000 * 0.02 * JSON.parse(o.body).text.length), b = Buffer.alloc(n * 2);
+  for (let i = 0; i < n; i++) b.writeInt16LE(Math.round(8000 * Math.sin(i / 48000 * 2 * Math.PI * 1000)), i * 2);
+  return new Response(b, { headers: { 'content-type': 'audio/pcm' } });
+}
+const voiceKey = () => { const k = config.keys.elevenlabs; return k && k.enc ? decKey(k) : envKey('elevenlabs'); }; // one stored in clear is never used
+function initVoice() {
+  voice = createVoice({ dir: dataPath('voices'), key: voiceKey, enabled: () => config.settings.aiVoice === true, options: () => config.settings,
+    load: () => config.voice, save: v => { config.voice = v; saveConfig(); }, fetchFn: SMOKE ? fakeSpeech : (u, o) => fetch(u, o) });
+}
+const voiceStatus = () => ({ ...voice.status(), key: config.keys.elevenlabs && voiceKey() ? 'saved' : voiceKey() ? 'env' : 'none', made: voice.size() });
+
 // ---------- IPC ----------
 const SAFE_ID = /^[a-z0-9-]{6,64}$/;
 function handle(ch, fn) { ipcMain.handle(ch, async (e, ...a) => fn(e, ...a)); }
@@ -645,7 +667,7 @@ function registerIPC() {
     return config.settings;
   });
   handle('config:setProvider', (e, id, patch) => {
-    if (!P.PROVIDERS[id]) throw new Error('Unknown provider');
+    if (!Object.hasOwn(P.PROVIDERS, id)) throw new Error('Unknown provider');
     const allowed = {};
     for (const k of ['model', 'baseUrl', 'enabled', 'models']) if (patch && k in patch) allowed[k] = patch[k];
     config.providers[id] = { ...(config.providers[id] || {}), ...allowed };
@@ -653,7 +675,7 @@ function registerIPC() {
     return publicProviders()[id];
   });
   handle('config:setKey', (e, id, key) => {
-    if (!P.PROVIDERS[id]) throw new Error('Unknown provider');
+    if (!Object.hasOwn(P.PROVIDERS, id)) throw new Error('Unknown provider');
     key = String(key || '').trim();
     if (key) config.keys[id] = encKey(key); else delete config.keys[id];
     saveConfig();
@@ -894,6 +916,21 @@ function registerIPC() {
   handle('rx:signal', (e, id, sdp, k) => routeLink.signal(String(id), sdp, k));
   ipcMain.on('route:offer', (e, ids) => { try { routing.offer(ids); } catch (err) { console.error(err); } });
   ipcMain.on('route:event', (e, m) => routing.send(cleanEvent(m)));
+  handle('voice:status', () => voiceStatus());
+  handle('voice:setKey', (e, key) => {
+    key = str(key, 500).trim();
+    if (key && !safeStorage.isEncryptionAvailable()) throw new Error('This PC cannot encrypt the key, so Scripty does not keep it.');
+    if (key) config.keys.elevenlabs = encKey(key); else delete config.keys.elevenlabs;
+    saveConfig();
+    return voiceStatus();
+  });
+  handle('voice:refresh', async () => { await voice.refresh(); return voiceStatus(); });
+  handle('voice:find', (e, lines) => voice.find(lines));
+  handle('voice:cost', (e, lines) => voice.cost(lines));
+  handle('voice:make', (e, line) => voice.make(line));
+  handle('voice:save', (e, id, wav) => voice.save(id, wav));
+  handle('voice:clear', () => { voice.clear(); return voice.size(); });
+  if (SMOKE) handle('smoke:spoken', (e, id) => (id ? fs.readFileSync(voice.file(id)) : spoken));
   handle('remote:status', () => remoteStatus());
   handle('remote:enable', async (e, on) => {
     config.remote.enabled = !!on; saveConfig();
@@ -926,6 +963,7 @@ else {
   app.whenReady().then(() => {
     config = loadConfig();
     initRemote();
+    initVoice();
     initRouting();
     Menu.setApplicationMenu(null);
     registerIPC();

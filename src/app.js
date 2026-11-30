@@ -128,7 +128,7 @@ function withDefaults(s) {
   if (s.autoApply == null) s.autoApply = true;
   if (s.sfxVary == null) s.sfxVary = 0.5;
   const taken = Object.values(s.hotkeys || {}).includes('F7');
-  s.hotkeys = { next: 'F9', source: taken ? '' : 'F7', replay: 'F8', stop: 'F10', global: false, ...(s.hotkeys || {}) };
+  s.hotkeys = { next: 'F9', source: taken ? '' : 'F7', replay: 'F8', stop: 'F10', aivoice: '', global: false, ...(s.hotkeys || {}) };
   return s;
 }
 
@@ -136,7 +136,7 @@ function newProject(type) {
   type = K.SCRIPT_TYPES[type] ? type : 'youtube';
   const t = K.typeOf(type);
   return {
-    id: uid(), title: 'Untitled script', createdAt: Date.now(), updatedAt: Date.now(), content: '', snapshots: [], runs: [], voices: {}, sfxOverrides: {},
+    id: uid(), title: 'Untitled script', createdAt: Date.now(), updatedAt: Date.now(), content: '', snapshots: [], runs: [], voices: {}, aiVoices: {}, sfxOverrides: {},
     brief: {
       mode: 'create', type, title: '', ideas: '', focus: '', audience: '', tones: [], tags: [], pov: '', rating: '', language: 'English',
       people: 1, characters: [{ name: '', notes: '', lore: '' }], scene: { location: '', describe: '', context: '' }, length: { value: t.defaultLength[0], unit: t.defaultLength[1] }, wpm: 0, options: [],
@@ -159,7 +159,7 @@ function normalizeProject(p) {
       scene: { ...d.brief.scene, ...(b.scene && typeof b.scene === 'object' ? b.scene : {}) },
       characters: Array.isArray(b.characters) && b.characters.length ? b.characters : d.brief.characters },
     snapshots: (p.snapshots || []).filter(s => s && SAFE.test(s.id) && typeof s.content === 'string').map(s => ({ ...s, words: Number(s.words) || K.countWords(s.content), t: Number(s.t) || Date.now(), label: String(s.label || 'Snapshot') })),
-    runs: (p.runs || []).filter(safeRun).map(fixRun), voices: p.voices || {}, sfxOverrides: p.sfxOverrides || {},
+    runs: (p.runs || []).filter(safeRun).map(fixRun), voices: p.voices || {}, aiVoices: cleanVoices(p.aiVoices), sfxOverrides: p.sfxOverrides || {},
     cueTiming: timing(p.cueTiming), cueTimings: spare.map(timing).filter(t => t.length),
   };
 }
@@ -300,6 +300,7 @@ function onBind(el) {
   if (p === 'brief.wpm') { syncWpm(); readerStatus(); }
   if (el.dataset.apply != null) applySettings();
   if (p === 'sfxVolume') Sound.setVolume(v);
+  if (isS && p.startsWith('voice')) voiceChanged();
   if (el.dataset.rerender != null) renderBrief();
 }
 function onTypeChanged() {
@@ -614,7 +615,7 @@ function fmtInline(s) { return esc(s).replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>').r
 function buildPerform(text, interactive) {
   const seq = [], html = [], colors = {};
   const cueAt = K.parseCues(text).filter(c => c.kind !== 'pause').map((c, i) => ({ start: c.start, i, label: c.label })); // the order the cue deck uses
-  let ci = 0, current = null, bid = 0, cid = 0, pos = 0, after = 0, here = [];
+  let ci = 0, current = null, bid = 0, cid = 0, pos = 0, after = 0, here = [], held = ''; // held: a direction on its own line, for the line after it
   const next = () => (here.length ? here[0].i : after); // the first cue at or after this place in the text
   const color = n => colors[n] || (colors[n] = SPK_COLORS[ci++ % SPK_COLORS.length]);
   const chip = c => {
@@ -631,7 +632,7 @@ function buildPerform(text, interactive) {
     const line = raw.trim(), at = text.indexOf(raw, pos);
     pos = at + raw.length;
     here = cueAt.filter(c => c.start >= at && c.start < pos); after = cueAt.filter(c => c.start < pos).length;
-    if (!line) { current = null; continue; }
+    if (!line) { current = null; held = ''; continue; }
     if (/^#{1,6}\s/.test(line)) { html.push('<div class="blk blk-heading md">' + fmtInline(line.replace(/^#+\s*/, '')) + '</div>'); current = null; continue; }
     if (/^(INT[./ ]|EXT[./ ]|I\/E[. ]|SCENE\s+\d|ACT\s+[IVX\d])/i.test(line)) { html.push('<div class="blk blk-heading">' + esc(line) + '</div>'); current = null; continue; }
     const cues = K.parseCues(line);
@@ -639,7 +640,7 @@ function buildPerform(text, interactive) {
     for (const c of cues.slice().reverse()) rest = rest.slice(0, c.start) + rest.slice(c.end);
     if (cues.length && !rest.replace(/[\s*_-]/g, '')) { html.push('<div class="blk blk-cue">' + cues.map(chip).join(' ') + '</div>'); continue; }
     if (NON_SPOKEN.test(line)) { html.push('<div class="blk blk-visual">' + fmtInline(line) + '</div>'); continue; }
-    if (/^[A-Z][A-Z0-9'. -]{1,28}(\s*\([^)]*\))?$/.test(line) && line.split(/\s+/).length <= 4) { current = line.replace(/\s*\(.*\)$/, '').trim(); continue; }
+    if (/^[A-Z][A-Z0-9'. -]{1,28}(\s*\([^)]*\))?$/.test(line) && line.split(/\s+/).length <= 4) { current = line.replace(/\s*\(.*\)$/, '').trim(); held = ''; continue; }
     let speaker = current, body = line;
     const sp = /^\s*(?:\*\*)?([A-Z][A-Za-z0-9'. -]{0,28}?)(?:\s*\(([^)]*)\))?(?:\*\*)?\s*:\s*(?:\*\*)?\s*(.*)$/.exec(line);
     if (sp && sp[1].trim().split(/\s+/).length <= 3) { speaker = sp[1].trim().toUpperCase(); body = (sp[2] ? '(' + sp[2] + ') ' : '') + sp[3]; }
@@ -648,7 +649,8 @@ function buildPerform(text, interactive) {
     const part = raw => {
       const t = speechText(raw), seg = id + 's' + seq.length;
       inner += t && interactive ? '<span id="' + seg + '">' + fmtInline(raw) + '</span>' : fmtInline(raw); // the reader finds its words inside this span
-      if (t) seq.push({ type: 'speech', speaker: speaker || 'NARRATOR', text: t, el: id, seg, next: next() });
+      if (t) { seq.push({ type: 'speech', speaker: speaker || 'NARRATOR', text: t, say: held + raw.trim(), el: id, seg, next: next() }); held = ''; }
+      else if (/^\s*\([^()]{1,80}\)\s*$/.test(raw)) held += raw.trim() + ' ';
     };
     for (const c of K.parseCues(body)) { part(body.slice(last, c.start)); inner += chip(c); last = c.end; }
     part(body.slice(last));
@@ -721,6 +723,7 @@ async function tableRead(from) {
   api.setReading(true);
   deckFrom(from || 0);
   try {
+  if (aiVoiceOn()) { await voicesReady(true); if (state.readToken !== token) return; }
   for (let i = from || 0; i < state.readSeq.length; i++) {
     if (state.readToken !== token) return;
     if (readingStale()) return;
@@ -729,7 +732,9 @@ async function tableRead(from) {
     $$('#perform .reading').forEach(x => x.classList.remove('reading'));
     const el = document.getElementById(it.el);
     if (el) { (el.closest('.blk') || el).classList.add('reading'); el.scrollIntoView({ block: 'center', behavior: 'smooth' }); }
-    if (it.type === 'speech') await speak(it.text, it.speaker, token);
+    const line = clipFor(it);
+    if (line) await speakLine(line, token);
+    else if (it.type === 'speech') await speak(it.text, it.speaker, token);
     else if (it.type === 'pause') await sleep(it.seconds * 1000 / (Number(state.settings.readRate) || 1));
     else if (state.settings.readSfx && !deckPass(it)) { const p = playCueLabel(it.label, it.el, it.type === 'music' ? 4 : 6); if (p) await p; }
   }
@@ -748,7 +753,7 @@ function updateReadBtn() { const b = $('[data-action="read-play"]'); b.innerHTML
 
 // ================= paced reader =================
 // The user reads aloud; this keeps their place at their words per minute: marks each word, holds the pauses, fires the sounds.
-const reader = { token: null, paused: false, i: 0, w: 0, text: '', wait: null };
+const reader = { token: null, paused: false, i: 0, w: 0, text: '', wait: null, line: false };
 let readMode = 'reader'; // what a click on a line starts: whichever of the two readers was used last
 const readerWpm = () => K.clampWpm(wpm());
 const readerActive = () => !!(reader.token || reader.paused || reader.i || reader.w);
@@ -776,14 +781,14 @@ function readerMark(it, range) {
 function readerStatus() {
   const b = $('[data-action="reader-play"]');
   b.innerHTML = ic(reader.token ? 'pause' : 'play') + '<span>' + (reader.token ? 'Pause' : readerActive() ? 'Resume' : 'Start reader') + '</span>';
-  $('#reader-left').textContent = readerActive() ? K.fmtTime(K.timeLeft(state.readSeq, readerWpm(), reader.i, reader.w)) + ' left' : '';
+  $('#reader-left').textContent = readerActive() ? K.fmtTime(K.timeLeft(state.readSeq, readerWpm(), reader.i, reader.w, it => (clipFor(it) || { seconds: 0 }).seconds)) + ' left' : '';
 }
 function readerHalt() { // stop the clock but keep the place
   if (!reader.token) return;
-  reader.token = reader.wait = null;
+  reader.token = reader.wait = null; reader.line = false;
   api.setReading(false);
 }
-function readerPause() { if (reader.token) reader.paused = true; if (reader.wait != null) deck.done.delete(reader.wait); /* cut off: Resume plays it again */ readerHalt(); Sound.stopAll(true); readerStatus(); }
+function readerPause() { if (reader.token) reader.paused = true; if (reader.wait != null) deck.done.delete(reader.wait); /* cut off: Resume plays it again */ if (reader.line) reader.w = 0; /* so does a spoken line */ readerHalt(); Sound.stopAll(true); readerStatus(); }
 function readerStop(keepSounds) {
   if (!readerActive()) return;
   readerHalt();
@@ -820,17 +825,22 @@ async function readerStart(from) {
     }
   };
   try {
+    if (aiVoiceOn()) { await voicesReady(fresh); if (!live()) return; t = performance.now(); }
     for (; reader.i < state.readSeq.length; reader.i++, reader.w = 0) {
       const it = state.readSeq[reader.i];
       state.readingNow = it.type === 'speech' ? it.speaker + ': ' + it.text : it.type === 'pause' ? 'Pause ' + it.seconds + 's' : (it.type === 'music' ? 'MUSIC: ' : 'SFX: ') + it.label;
       if (it.type === 'speech') {
         let el = null, words = [];
+        const line = clipFor(it);
+        if (line) { reader.w = 0; reader.line = true; t = performance.now(); playLine(line); }
         for (;; reader.w++) {
           if (!el || !el.isConnected) { el = document.getElementById(it.seg); words = el ? wordRanges(el) : []; } // the view re-renders when the pace changes
           if (reader.w >= words.length) break;
           readerMark(it, words[reader.w]); readerStatus();
-          if (!(await hold(() => 60000 / readerWpm()))) return;
+          if (!(await hold(line ? () => lineWord(line, words, reader.w) : () => 60000 / readerWpm()))) return;
         }
+        if (line && !words.length && !(await hold(() => line.seconds * 1000))) return;
+        reader.line = false;
       } else if (it.type === 'pause') {
         readerMark(it); readerStatus();
         if (!(await hold(() => it.seconds * 1000))) return;
@@ -863,7 +873,11 @@ function readerFull(on) {
 function voicesModal() {
   loadVoices();
   const speakers = [...new Set([...Object.keys(state.analysis.speakers), 'NARRATOR'])];
-  if (!state.voices.length) return toast('No text-to-speech voices are installed on this PC.', 'err');
+  if (!state.voices.length && !voiceUsable()) return toast('No text-to-speech voices are installed on this PC.', 'err');
+  const keep = () => {
+    for (const s of speakers) if ($('[data-voice="' + CSS.escape(s) + '"]').value) state.project.voices[s] = { voice: $('[data-voice="' + CSS.escape(s) + '"]').value, pitch: Number($('[data-pitch="' + CSS.escape(s) + '"]').value) };
+    takeAiVoices(speakers); markDirty();
+  };
   openModal({
     title: 'Voices for the table read',
     body: '<div class="hint">Pick a voice and pitch for each speaker. Lines without a speaker use NARRATOR.</div>' + speakers.map(s => {
@@ -871,13 +885,12 @@ function voicesModal() {
       return '<div class="member" style="grid-template-columns:110px 1fr 90px auto"><b>' + esc(s) + '</b><select class="input" data-voice="' + esc(s) + '">' +
         state.voices.map(v => '<option' + (cur.voice && cur.voice.name === v.name ? ' selected' : '') + '>' + esc(v.name) + '</option>').join('') + '</select>' +
         '<input type="range" min="0.5" max="1.6" step="0.05" value="' + cur.pitch + '" data-pitch="' + esc(s) + '" title="Pitch">' +
-        '<button class="icon-btn" data-test-voice="' + esc(s) + '" title="Preview">' + ic('play') + '</button></div>';
-    }).join(''),
-    actions: [{ label: 'Cancel' }, { label: 'Save voices', primary: true, onClick: () => {
-      for (const s of speakers) state.project.voices[s] = { voice: $('[data-voice="' + CSS.escape(s) + '"]').value, pitch: Number($('[data-pitch="' + CSS.escape(s) + '"]').value) };
-      markDirty(); toast('Voices saved', 'ok');
-    } }],
+        '<button class="icon-btn" data-test-voice="' + esc(s) + '" title="Preview">' + ic('play') + '</button>' + aiVoiceRow(s) + '</div>';
+    }).join('') + aiVoiceNote(),
+    actions: [{ label: 'Cancel' }, { label: 'Save voices', primary: true, onClick: () => { keep(); toast('Voices saved', 'ok'); } },
+      ...(voiceUsable() ? [{ label: 'Save and make AI lines…', onClick: () => { keep(); makeModal().catch(e => toast(cleanErr(e), 'err')); return false; } }] : [])],
   });
+  $$('[data-try-voice]').forEach(b => { b.onclick = () => tryVoice(b.dataset.tryVoice).catch(e => toast(cleanErr(e), 'err')); });
   $$('[data-test-voice]').forEach(b => { b.onclick = () => {
     const s = b.dataset.testVoice; speechSynthesis.cancel();
     const u = new SpeechSynthesisUtterance('Hi, I am ' + s.toLowerCase() + '. This is how I sound.');
@@ -1308,6 +1321,7 @@ function renderProviders() {
       '<div class="row gap"><button class="btn sm" data-action="test-provider" data-id="' + p.id + '">' + ic('zap') + 'Test</button>' +
         (p.keyUrl ? '<button class="btn sm ghost" data-action="open-url" data-url="' + esc(p.keyUrl) + '">' + ic('external') + (p.local ? 'Download' : 'Get a key') + '</button>' : '') + '<span class="pv-test muted" id="pvt-' + p.id + '"></span></div></div>';
   }).join('');
+  renderVoiceCard();
 }
 function renderDatalists() {
   $('#datalists').innerHTML = Object.values(state.providers).map(p => '<datalist id="dl-' + p.id + '">' + [...new Set([p.model, ...(p.models || [])].filter(Boolean))].map(m => '<option value="' + esc(m) + '">').join('') + '</datalist>').join('');
@@ -1812,7 +1826,7 @@ function runHotkey(a) {
     if (a === 'stop') deckStop(); // what is heard here falls silent in any case
     return void api.rxCommand(to, there).catch(e => toast(cleanErr(e), 'err'));
   }
-  if (a === 'next') deckNext(); else if (a === 'source') nextSource(); else if (a === 'replay') deckReplay(); else if (a === 'stop') deckStop();
+  if (a === 'next') deckNext(); else if (a === 'source') nextSource(); else if (a === 'replay') deckReplay(); else if (a === 'stop') deckStop(); else if (a === 'aivoice') setAiVoice(!aiVoiceOn()).catch(e => toast(cleanErr(e), 'err'));
 }
 // Next audio source: the same cue with a different sound each press; in the clip finder, the next tested clip. Listening changes nothing until you keep one.
 let lastCue = '', sources = { label: '', i: 0, list: [] };
@@ -1842,7 +1856,8 @@ function nextClip() {
   const c = ready[(ready.findIndex(x => x.id === finder.playing) + 1) % ready.length];
   ACTIONS['clip-play']($('[data-action="clip-play"][data-id="' + CSS.escape(c.id) + '"]'));
 }
-const HK_ACTIONS = { next: ['Play the next cue', ''], source: ['Play the next audio source', 'Tries another sound for the current cue. While finding clips, plays the next one.'], replay: ['Replay the last cue', ''], stop: ['Stop all sounds', ''] };
+const HK_ACTIONS = { next: ['Play the next cue', ''], source: ['Play the next audio source', 'Tries another sound for the current cue. While finding clips, plays the next one.'], replay: ['Replay the last cue', ''], stop: ['Stop all sounds', ''],
+  aivoice: ['AI voices on or off', 'Takes effect at the next line.'] };
 const hkLabel = a => esc((state.settings.hotkeys || {})[a] || '—');
 function deckHTML() {
   const cues = deckCues(), next = cues[deck.i], timing = state.project.cueTiming || [];
@@ -2483,6 +2498,7 @@ async function init() {
   renderAll();
   await saveNow();
   api.onHotkey(runHotkey);
+  startVoices().catch(() => {});
   startRouting().catch(e => toast('Sound routing: ' + cleanErr(e), 'err'));
   applyHotkeys().catch(() => {});
   api.onRemoteCommand(cmd => { try { handleRemote(cmd); } catch (e) { toast(cleanErr(e), 'err'); } });
@@ -2568,6 +2584,7 @@ window.__scripty = {
     const routeErr = await routeCheck(); ok(!routeErr, 'routing: ' + routeErr);
     const readerErr = await this.readerCheck();
     ok(!readerErr, 'reader: ' + readerErr);
+    const voiceErr = await voiceCheck(); ok(!voiceErr, 'AI voices: ' + voiceErr);
     const clipErr = await this.clipCheck();
     ok(!clipErr, 'clips: ' + clipErr);
     // the sound engine itself, rendered for real: nothing clips, textures are stereo, and stop fades instead of clicking
@@ -2599,7 +2616,7 @@ window.__scripty = {
     ok(cueMatch('door knock').id === 'k2' && state.project.sfxOverrides['door knock'] === 'k2', 'Keep assigns the one being heard');
     heard.length = 0; playCueLabel('zzqx'); lastCue = 'zzqx'; press('F7'); ok(!heard.length && $('#toasts').textContent.includes('Find more'), 'no other source: offers to find one');
     await setView('settings');
-    ok($$('[data-action="hk-capture"]').map(b => b.dataset.a).join() === 'next,source,replay,stop', 'the key can be changed in Settings');
+    ok($$('[data-action="hk-capture"]').map(b => b.dataset.a).join() === 'next,source,replay,stop,aivoice', 'the key can be changed in Settings');
     $('[data-action="hk-capture"][data-a="source"]').click(); press('F9');
     ok(state.settings.hotkeys.source === 'F9' && state.settings.hotkeys.next === '', 'a key belongs to one action only');
     await setView('studio');

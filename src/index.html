@@ -97,6 +97,7 @@
             <label class="mini">Speed <input type="range" id="read-rate" min="0.6" max="1.6" step="0.1"></label>
             <label class="mini"><input type="checkbox" id="read-sfx"> Play SFX</label>
             <button class="btn sm ghost" data-action="voices"><i data-icon="users"></i>Voices</button>
+            <button class="btn sm ghost hidden" id="ai-voice-btn" data-action="ai-voice" aria-pressed="false" title="Characters you gave an AI voice are spoken by it. Everyone else is read as before.">AI voices: off</button>
             <span class="muted hint">Reader: you read, sounds play by themselves · Space pauses · ↑↓ pace · click a line to jump there</span>
           </div>
           <div class="editor-wrap">
@@ -173,6 +174,7 @@
           <div><h1>AI Providers</h1><p class="muted">Connect as many AIs as you like. Use one for quick work, or several together in the Writers' Room. Keys are encrypted with your Windows account and never leave this computer except to call that provider.</p></div>
         </div>
         <div id="provider-grid" class="provider-grid"></div>
+        <div id="voice-card"></div>
       </section>
 
       <!-- MODEL LAB -->
@@ -235,5 +237,6 @@
   <script src="route/player.js"></script>
   <script src="route/live.js"></script>
   <script src="routing-ui.js"></script>
+  <script src="voice-ui.js"></script>
 </body>
 </html>

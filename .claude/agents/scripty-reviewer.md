@@ -27,6 +27,9 @@ the same tree: ask for that run, or do it yourself in a copy. Without it, report
 - **Routing** (`src/core/routing.js`, `routelink.js`, `handshake.js`, `src/route/`): private addresses only; a key only as a hash on the sender, encrypted on
   the receiver, never in the window; an OBS link hears and reports, a Scripty link also presses Next / Replay / Stop if allowed; received sounds: `Wav.check`,
   memory only, never sent on; trying a sound never leaves this PC; the reading never waits for a destination; a lost sender means silence.
+- **AI voices** (`src/core/voice.js`, `src/voice-ui.js`): off by default; off means no request and no change to a reading; made only from a button that showed the
+  cost, each line once; key encrypted, only to `api.elevenlabs.io`, redirects refused, in no error; a setting the model does not take is not sent and the user is
+  told; a missing or damaged line is read as before; a reading never waits for the service.
 - **Sound library**: every write passes `Wav.check`; file names pass `isSfxFile`, ids `SAFE_ID`; originals are kept; `library.json` is untrusted.
 - **IPC**: the window passes tokens and ids, never paths or addresses; arguments are validated in main.
 - **HTML**: every string from AI, network, library or project goes through `esc()`.

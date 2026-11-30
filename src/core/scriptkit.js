@@ -370,10 +370,15 @@
   const WPM_MIN = 40, WPM_MAX = 320;
   function clampWpm(v) { const n = Number(v); return n > 0 ? Math.max(WPM_MIN, Math.min(WPM_MAX, n)) : 150; }
   /** Seconds still to read from word w of item i. ponytail: every word gets the same time; weight by syllables if that feels uneven. */
-  function timeLeft(seq, wpm, i, w) {
+  function timeLeft(seq, wpm, i, w, spoken) { // spoken(it): the seconds an AI voice takes for it, 0 when the user reads it
     let words = 0, pauses = 0;
-    for (const it of seq.slice(i)) {
-      if (it.type === 'speech') words += it.words != null ? it.words : (it.words = spokenWords(it.text).length);
+    for (const [k, it] of seq.slice(i).entries()) {
+      if (it.type === 'speech') {
+        const n = it.words != null ? it.words : (it.words = spokenWords(it.text).length), secs = spoken ? spoken(it) : 0;
+        if (!secs) words += n;
+        else if (k || !n) pauses += secs;
+        else { pauses += secs * (1 - Math.min(w || 0, n) / n); w = 0; }
+      }
       else if (it.type === 'pause') pauses += it.seconds || 0;
     }
     return Math.max(0, words - (w || 0)) * 60 / clampWpm(wpm) + pauses;

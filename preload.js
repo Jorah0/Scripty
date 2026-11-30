@@ -59,6 +59,8 @@ contextBridge.exposeInMainWorld('scripty', {
   onRouteAnswer: (cb) => { const h = (e, id, sdp, k) => cb(id, sdp, k); ipcRenderer.on('route:answer', h); return () => ipcRenderer.removeListener('route:answer', h); },
   routeOffer: (ids) => ipcRenderer.send('route:offer', ids), routeEvent: (m) => ipcRenderer.send('route:event', m),
   onRouteStatus: (cb) => { const h = (e, d) => cb(d); ipcRenderer.on('route:status', h); return () => ipcRenderer.removeListener('route:status', h); },
+  voiceStatus: inv('voice:status'), voiceSetKey: inv('voice:setKey'), voiceRefresh: inv('voice:refresh'), voiceFind: inv('voice:find'), voiceCost: inv('voice:cost'),
+  voiceMake: inv('voice:make'), voiceSave: inv('voice:save'), voiceClear: inv('voice:clear'), voiceSpoken: inv('smoke:spoken'),
   remoteStatus: inv('remote:status'),
   remoteEnable: inv('remote:enable'),
   remotePort: inv('remote:port'),

@@ -17,7 +17,7 @@ function routeSettings() {
 const soundName = id => (state.sfxLib.find(s => s.id === id) || K.BUILTIN_SOUNDS.find(s => s.id === id) || { name: 'a sound' }).name;
 /** The open script's own sounds, from Next onwards first, so receivers hold them before they are needed. */
 function offerSounds() {
-  const cues = deckCues(), ids = [...new Set([...cues.slice(deck.i), ...cues.slice(0, deck.i)].map(c => cueMatch(c.label)).filter(m => m && m.path).map(m => m.id))];
+  const cues = deckCues(), ids = [...new Set([...cues.slice(deck.i), ...cues.slice(0, deck.i)].map(c => cueMatch(c.label)).filter(m => m && m.path).map(m => m.id)), ...linesAhead()];
   const s = ids.slice().sort().join(); // a new order alone is not worth a message
   if (s === routeOffered) return;
   routeOffered = s; api.routeOffer(ids);

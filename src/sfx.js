@@ -277,7 +277,8 @@
     /** Every play is a fresh random variant (pitch, level, start), never the same as the previous play of that sound. */
     play(target, maxSeconds, routed) {
       const id = typeof target === 'object' && target ? target.id : target;
-      const v = lastVar[id] = root.ScriptKit.soundVariation(vary, lastVar[id]);
+      const plain = !!(target && target.plain), v = plain ? { pitch: 1, gain: 1, offset: 0 } : root.ScriptKit.soundVariation(vary, lastVar[id]); // a spoken line is played exactly as it is
+      if (!plain) lastVar[id] = v;
       const file = !!(target && typeof target === 'object' && (target.path || target.url)), made = !file && target && typeof target === 'object' && target.recipe;
       if (routed && onRouted && (file || made || RECIPES[id])) {
         onRouted({ type: 'play', n: ++routeN, id, ...(file ? { file: true, level: lv(target) } : made ? { layers: made.layers } : {}),
