@@ -1,5 +1,5 @@
 # 0005: A test that something is refused needs a twin that is accepted
-Status: proposed
+Status: adopted
 Date: 2026-11-30
 Area: test/
 
@@ -9,4 +9,4 @@ Evidence: A review ran 44 deliberate breakages; 28 survived, among them the WAV,
 Correction: Each refusal runs where the good version is accepted (an open connection, a control assertion). The breakages were repeated and caught.
 Lesson: Beside every "is refused", assert that the same thing with only the fault removed is accepted.
 Promoted to: test (test/routelink.test.js, test/routing.test.js)
-Approved by: (the owner, when adopted)
+Approved by: Jorah (2026-11-30)
