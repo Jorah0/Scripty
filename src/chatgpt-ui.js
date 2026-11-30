@@ -61,7 +61,7 @@ async function planCheck() {
     await setView('studio'); Object.assign(state.settings.engine, { mode: 'single', single: { provider: 'chatgpt', model: '' } }); renderBrief();
     ok($('#brief-body').textContent.includes('Using ChatGPT plan'), 'said where it is picked');
     $('#toasts').innerHTML = ''; state.settings.topP = 0.5; state.lab.autoLearn = true; editor().value = 'hello'; planTold = false; const before = (await api.labExamples()).length;
-    const text = await callAI({ provider: 'chatgpt', model: '' }, 'S', 'U'); ok(text === 'Plan says hi.', 'it writes: ' + text);
+    const text = await callAI({ provider: 'chatgpt', model: '' }, 'S', 'U'); ok(text === 'Plan says hi.', 'it writes: ' + text); { const how = {}; await callAI({ provider: 'chatgpt', model: '' }, 'S', 'U', null, null, how); ok('ended' in how, 'how it ended is told'); }
     ok(/Top P/.test($('#toasts').textContent), 'changed settings are named: ' + $('#toasts').textContent); $('#toasts').innerHTML = ''; await callAI({ provider: 'chatgpt', model: '' }, 'S', 'U'); ok(!$('#toasts').textContent, 'once'); state.settings.topP = keep.topP;
     state.project.runs = []; state.settings.autoApply = true; await assist('x', 'Plan edit', true); ok(editor().value === 'Plan says hi.', 'used like any writer: ' + editor().value);
     await sleep(100); ok((await api.labExamples()).length === before && !$('[data-action="lane-teach"]'), 'never learned from, never offered for Teach');

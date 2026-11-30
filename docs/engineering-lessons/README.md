@@ -48,3 +48,4 @@ Approved by: <name, when adopted>
 | [0005](0005-a-refusal-needs-an-accepted-control.md) | A test that something is refused needs a twin that is accepted | test (test/routelink.test.js, test/routing.test.js) | adopted |
 | [0006](0006-write-only-what-you-own.md) | Work that ends late writes only its own part | test (app self-check, test/aiapps.test.js) | proposed |
 | [0007](0007-cancel-covers-every-step.md) | Cancel covers every step, not only the wait | test (test/chatgpt.test.js, app self-check) | proposed |
+| [0008](0008-write-to-the-element-not-the-focus.md) | Text goes to the element, never to whatever has the focus | test (app self-check) | proposed |

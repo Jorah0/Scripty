@@ -195,3 +195,19 @@ test('AI voices: the key is encrypted or refused, never shown; nothing is made w
     assert.equal((await call('voice:clear')).files, 0);
   } finally { Object.assign(st, keep); delete st.encryptString; delete st.decryptString; }
 });
+
+test('phrases are kept, one removal takes one, and a file that cannot be read is never overwritten', async () => {
+  const f = path.join(data, 'phrases.json'), set = (n, at) => ({ id: 'phrase-' + n, at, kind: 'degrade', level: 5, lines: ['Line ' + n] });
+  assert.deepEqual(await call('phrases:list'), []);
+  await call('phrases:add', [set('one', 1)]); await call('phrases:add', [set('two', 2), { id: 'x' }, set('one', 9)]);
+  assert.deepEqual((await call('phrases:list')).map(s => s.id), ['phrase-two', 'phrase-one']);
+  { const l = JSON.parse(fs.readFileSync(f, 'utf8')), odd = [{ id: 'from-a-newer-version', kind: 'newkind', lines: 'other' }, null]; fs.writeFileSync(f, JSON.stringify([...l, ...odd])); await call('phrases:add', [set('three', 3)]); await call('phrases:remove', 'phrase-three');
+    assert.deepEqual(JSON.parse(fs.readFileSync(f, 'utf8')).slice(-2), odd, 'what this version does not know is kept as it is'); assert.equal((await call('phrases:list')).length, 2); fs.writeFileSync(f, JSON.stringify(l)); }
+  await assert.rejects(call('phrases:add', 'x')); await call('phrases:remove', 'phrase-one'); assert.deepEqual((await call('phrases:list')).map(s => s.id), ['phrase-two']);
+  for (const broken of ['[{"id":', '{}', 'null']) {
+    fs.writeFileSync(f, broken);
+    for (const a of [['phrases:list'], ['phrases:add', [set('new', 3)]], ['phrases:remove', 'phrase-two']]) await assert.rejects(call(...a), /Could not read your phrases/);
+    assert.equal(fs.readFileSync(f, 'utf8'), broken); assert.equal(JSON.parse(fs.readFileSync(f + '.bak', 'utf8')).length, 2);
+  }
+  fs.rmSync(f); await call('phrases:add', [set('new', 3)]); assert.equal((await call('phrases:list')).length, 1, 'control');
+});

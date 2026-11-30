@@ -386,6 +386,12 @@
 
   // ---------- AI runs ----------
   const MAX_RUNS = 25, MAX_DRAFTS = 10;
+  /** At most 40 versions. The ones a phrase made go first, then the automatic ones; the newest is never the one to go. */
+  function keepSnapshots(list) {
+    const l = [...list], drop = f => { let i = l.length - 1; while (i > 0 && !f(l[i])) i--; return i; };
+    while (l.length > 40) l.splice(drop(s => s.label === 'Before phrase') || drop(s => s.auto) || l.length - 1, 1);
+    return l;
+  }
   /** The user's own runs and the drafts AI apps sent have separate limits: neither pushes the other out. */
   function keepRuns(runs) { let n = 0; return runs.filter(r => r.app || ++n <= MAX_RUNS); }
   /** A run that finished elsewhere: it replaces the unfinished copy, or is added. */
@@ -658,7 +664,7 @@
 
   const ScriptKit = {
     soundVariation, sanitizeRecipe, recipeDuration, parseSoundRecipe, soundRecipePrompt, accelFromEvent,
-    keepRuns, addDraft, mergeRun,
+    keepRuns, keepSnapshots, addDraft, mergeRun,
     spokenWords, timeLeft, clampWpm, WPM_MIN, WPM_MAX, SCENE_LOCATIONS,
     SCRIPT_TYPES, TONES, MODES, UNITS, BUILTIN_SOUNDS, ASSIST_ACTIONS, TOOL_ACTIONS, RELAY_STAGES,
     typeOf, lengthPlan, adviseLength, fmtTime, parseCues, matchSound, soundsFor, analyzeScript, readingLevel, countWords,

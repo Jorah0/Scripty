@@ -9,6 +9,7 @@ const P = require('./src/core/providers.js');
 const C = require('./src/core/clips.js');
 const W = require('./src/core/wav.js');
 const ML = require('./src/core/modellab.js');
+const Ph = require('./src/core/phrases.js');
 const { execFile } = require('child_process');
 const { createRouting, cleanEvent } = require('./src/core/routing.js');
 const { createRouteLink } = require('./src/core/routelink.js');
@@ -182,14 +183,19 @@ async function fetchJSON(url, headers, ms) {
 const LAB = () => dataPath('lab.json');
 const EXAMPLES = () => dataPath('lab-examples.json');
 // Unlike readJSON, a locked or corrupt file is an error: falling back to [] would let the next write wipe every example.
-function readExamples() {
-  try { return JSON.parse(fs.readFileSync(EXAMPLES(), 'utf8')); }
-  catch (e) { if (e.code === 'ENOENT') return []; throw new Error('Could not read your training examples (' + (e.code || 'invalid JSON') + '). Nothing was changed. A backup is in lab-examples.json.bak.'); }
+function readList(p, what) {
+  try { const l = JSON.parse(fs.readFileSync(p, 'utf8')); if (!Array.isArray(l)) throw new Error('not a list'); return l; }
+  catch (e) { if (e.code === 'ENOENT') return []; throw new Error('Could not read your ' + what + ' (' + (e.code || 'invalid JSON') + '). Nothing was changed. A backup is in ' + path.basename(p) + '.bak.'); }
 }
-function writeExamples(list) {
-  if (fs.existsSync(EXAMPLES())) fs.copyFileSync(EXAMPLES(), EXAMPLES() + '.bak');
-  writeJSON(EXAMPLES(), list);
+function writeList(p, list) {
+  if (fs.existsSync(p)) fs.copyFileSync(p, p + '.bak');
+  writeJSON(p, list);
 }
+const readExamples = () => readList(EXAMPLES(), 'training examples');
+const writeExamples = list => writeList(EXAMPLES(), list);
+// ponytail: one file, rewritten for each generation; a line per generation if thousands of them ever feel slow
+const PHRASES = () => dataPath('phrases.json');
+const readPhrases = () => readList(PHRASES(), 'phrases');
 const LAB_KEYS = ['profile', 'workload', 'route', 'design', 'base', 'loraRank', 'tokenizer', 'name', 'epochs', 'teacher', 'autoLearn', 'filters'];
 const str = (v, n) => String(v == null ? '' : v).slice(0, n);
 
@@ -1004,6 +1010,9 @@ function registerIPC() {
   handle('data:open', () => shell.openPath(app.getPath('userData')));
 
   // ---------- Model Lab ----------
+  handle('phrases:list', () => readPhrases().map(Ph.cleanSet).filter(Boolean));
+  handle('phrases:add', (e, sets) => { if (!Array.isArray(sets)) throw new Error('Bad phrases'); const l = readPhrases(), add = Ph.newSets(l, sets); if (add.length) writeList(PHRASES(), [...add, ...l]); return true; }); // what is there stays as it is, even what this version does not know
+  handle('phrases:remove', (e, id) => { writeList(PHRASES(), readPhrases().filter(s => !s || s.id !== id)); return true; });
   handle('lab:get', () => readJSON(LAB(), {}));
   handle('lab:set', (e, patch) => {
     const lab = readJSON(LAB(), {});

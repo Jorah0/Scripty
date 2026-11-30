@@ -1,7 +1,7 @@
 # Scripty
 
 Electron desktop app (plain JavaScript, no framework or bundler) plus an Android companion. Main process: `main.js`; window: `src/app.js`,
-`src/sfx.js`, `src/routing-ui.js`, `src/voice-ui.js`, `src/aiapps-ui.js`, `src/chatgpt-ui.js`; pure modules shared by both and by tests: `src/core/`; phone page: `src/remote/`. Features are listed in README.md.
+`src/sfx.js`, `src/routing-ui.js`, `src/voice-ui.js`, `src/aiapps-ui.js`, `src/chatgpt-ui.js`, `src/phrases-ui.js`; pure modules shared by both and by tests: `src/core/`; phone page: `src/remote/`. Features are listed in README.md.
 
 ## Project contract
 

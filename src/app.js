@@ -519,8 +519,9 @@ function replaceRange(s, e, text, snapLabel) {
   if (state.editorMode === 'edit') {
     ed.focus();
     ed.setSelectionRange(s, e);
-    if (!document.execCommand('insertText', false, text)) ed.setRangeText(text, s, e, 'end'); // keeps native undo when possible
-  } else ed.value = ed.value.slice(0, s) + text + ed.value.slice(e);
+    // on another page the editor cannot take the focus, and the text would go into whatever field has it
+    if (document.activeElement !== ed || !document.execCommand('insertText', false, text)) ed.setRangeText(text, s, e, 'end'); // keeps native undo when possible
+  } else ed.setRangeText(text, s, e, 'end'); // the cursor stays where the text went
   markDirty(); refreshAnalysis();
   return snapId;
 }
@@ -585,7 +586,7 @@ function snapshot(label, auto) {
   if (last && last.content === c) return last.id;
   const id = uid();
   state.project.snapshots.unshift({ id, t: Date.now(), label: label || 'Snapshot', content: c, words: K.countWords(c), auto: !!auto });
-  state.project.snapshots = state.project.snapshots.slice(0, 40);
+  state.project.snapshots = K.keepSnapshots(state.project.snapshots);
   markDirty();
   if (state.tool === 'history') renderTool();
   return id;
@@ -937,6 +938,7 @@ async function callAI(member, system, user, onChunk, reqId, o) {
     const r = await api.stream({ reqId, provider: member.provider, model: member.model || undefined, system, messages: [{ role: 'user', content: user }],
       params: aiParams(o) });
     if (r.dropped && r.dropped.length) toast(pname(member.provider) + ' does not accept ' + r.dropped.join(', ') + ' with this model, so it ran without.');
+    o.ended = r.stop; // 'length' or 'refusal': what came back is not complete
     if (r.stop === 'length' && !r.cancelled) toast(pname(member.provider) + ' hit the output limit, so the text is cut off. Raise "Max output length" in Settings' + (state.providers[member.provider].params.includes('numCtx') ? ', and the context window if the script is long.' : '.'), 'err');
     return r.text || '';
   } catch (e) {
@@ -1293,6 +1295,7 @@ async function setView(v) {
   if (v === 'settings') renderSettings();
   if (v === 'routing') await renderRouting();
   if (v === 'aiapps') renderAiApps();
+  if (v === 'phrases') openPhrases();
   if (v === 'remote') { renderRemote(); refreshRemoteStatus(); }
   if (v === 'lab') openLab();
   if (v !== 'studio') { stopRead(); readerFull(false); }
@@ -1759,9 +1762,9 @@ function bindEvents() {
     if (e.key === 'Escape') { if ($('#modal-root').innerHTML) { closeModal(); return; } closeMenu(); stopRead(); readerFull(false); Sound.stopAll(true); $('#findbar').classList.add('hidden'); return; }
     if (!(e.ctrlKey || e.metaKey)) return;
     const k = e.key.toLowerCase();
-    const map = { enter: () => generate(), s: () => ACTIONS.snapshot(), f: () => ACTIONS.find(), p: () => setEditorMode(state.editorMode === 'edit' ? 'perform' : 'edit'),
+    const map = { enter: () => (state.view === 'phrases' ? makePhrases() : generate()), s: () => ACTIONS.snapshot(), f: () => ACTIONS.find(), p: () => setEditorMode(state.editorMode === 'edit' ? 'perform' : 'edit'),
       t: () => openPrompter(), n: () => newScript(), o: () => setView('projects'), e: () => ACTIONS['export-menu']($('[data-action="export-menu"]')) };
-    if (map[k]) { e.preventDefault(); if (state.view !== 'studio' && ['enter', 'f', 'p'].includes(k)) setView('studio'); map[k](); }
+    if (map[k]) { e.preventDefault(); if (e.repeat && k === 'enter') return; if (state.view !== 'studio' && ['enter', 'f', 'p'].includes(k) && !(k === 'enter' && state.view === 'phrases')) setView('studio'); map[k](); }
   });
   window.addEventListener('beforeunload', () => { if (state.dirty) saveNow(); });
   document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement) document.body.classList.remove('focus-read'); });
@@ -2625,6 +2628,7 @@ window.__scripty = {
     const routeErr = await routeCheck(); ok(!routeErr, 'routing: ' + routeErr);
     const readerErr = await this.readerCheck();
     ok(!readerErr, 'reader: ' + readerErr);
+    const phErr = await phrasesCheck(); ok(!phErr, 'Phrases: ' + phErr);
     const planErr = await planCheck(); ok(!planErr, 'ChatGPT plan: ' + planErr);
     const voiceErr = await voiceCheck(); ok(!voiceErr, 'AI voices: ' + voiceErr);
     const clipErr = await this.clipCheck();

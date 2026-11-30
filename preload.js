@@ -37,6 +37,7 @@ contextBridge.exposeInMainWorld('scripty', {
   clipAdd: inv('clips:add'),
   setReading: inv('win:reading'),
   openData: inv('data:open'),
+  phraseList: inv('phrases:list'), phraseAdd: inv('phrases:add'), phraseRemove: inv('phrases:remove'),
   labGet: inv('lab:get'),
   labSet: inv('lab:set'),
   labHardware: inv('lab:hardware'),

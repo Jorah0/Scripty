@@ -119,3 +119,14 @@ test('hotkeys: keyboard events become Electron accelerators', () => {
   assert.equal(K.accelFromEvent({ key: 'Control', ctrlKey: true }), null, 'a bare modifier is not a hotkey');
   assert.equal(K.accelFromEvent({ key: 'n' }), null, 'a plain letter would break typing');
 });
+
+test('versions: a phrase never pushes out a saved one, and the newest always stays', () => {
+  const v = (id, label, auto) => ({ id, label, auto }), mine = Array.from({ length: 10 }, (_, i) => v('m' + i, 'Mine', false)), ai = Array.from({ length: 10 }, (_, i) => v('a' + i, 'Before draft', true));
+  let l = [...mine, ...ai]; for (let i = 0; i < 100; i++) l = K.keepSnapshots([v('p' + i, 'Before phrase', true), ...l]);
+  assert.equal(l.length, 40); assert.equal(l[0].id, 'p99'); for (const x of [...mine, ...ai]) assert.ok(l.includes(x), x.id);
+  for (let i = 0; i < 100; i++) l = K.keepSnapshots([v('b' + i, 'Before draft', true), ...l]);
+  assert.equal(l.length, 40); assert.equal(l[0].id, 'b99'); for (const x of mine) assert.ok(l.includes(x), x.id);
+  for (let i = 0; i < 100; i++) l = K.keepSnapshots([v('s' + i, 'Mine', false), ...l]);
+  assert.equal(l.length, 40); assert.equal(l[0].id, 's99'); assert.equal(K.keepSnapshots(l.slice(0, 40)).length, 40);
+  assert.equal(K.keepSnapshots([v('new', 'Before phrase', true), ...l])[0].id, 'new', 'even when everything else was saved by hand');
+});
