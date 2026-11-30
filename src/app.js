@@ -610,19 +610,22 @@ function fmtInline(s) { return esc(s).replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>').r
 /** Turn script text into rendered blocks and an ordered read sequence (speech, cues, pauses). */
 function buildPerform(text, interactive) {
   const seq = [], html = [], colors = {};
-  let ci = 0, current = null, bid = 0, cid = 0;
+  const cueAt = K.parseCues(text).filter(c => c.kind !== 'pause').map((c, i) => [c.start, i]); // the order the cue deck uses
+  let ci = 0, current = null, bid = 0, cid = 0, pos = 0, here = [];
   const color = n => colors[n] || (colors[n] = SPK_COLORS[ci++ % SPK_COLORS.length]);
   const chip = c => {
     const id = 'cue' + (cid++);
     if (c.kind === 'pause') { seq.push({ type: 'pause', seconds: c.seconds, el: id }); return '<span class="cue pause" id="' + id + '">⏸ ' + c.seconds + 's pause</span>'; }
     const m = cueMatch(c.label);
-    seq.push({ type: c.kind, label: c.label, el: id });
+    seq.push({ type: c.kind, label: c.label, el: id, cue: here.shift() });
     return '<span class="cue ' + c.kind + (m ? '' : ' nomatch') + '" id="' + id + '"' + (interactive ? ' data-action="play-cue" data-label="' + esc(c.label) + '"' : '') +
       ' title="' + (m ? 'Plays: ' + esc(m.name) : 'No matching sound — assign one in the Sounds tab') + '"><span class="pi">' + ic('play') + '</span>' +
       (c.kind === 'music' ? 'MUSIC' : 'SFX') + ': ' + esc(c.label) + (m ? ' <small>· ' + esc(m.name) + '</small>' : '') + '</span>';
   };
   for (const raw of text.split(/\r?\n/)) {
-    const line = raw.trim();
+    const line = raw.trim(), at = text.indexOf(raw, pos);
+    pos = at + raw.length;
+    here = cueAt.filter(([start]) => start >= at && start < pos).map(([, i]) => i);
     if (!line) { current = null; continue; }
     if (/^#{1,6}\s/.test(line)) { html.push('<div class="blk blk-heading md">' + fmtInline(line.replace(/^#+\s*/, '')) + '</div>'); current = null; continue; }
     if (/^(INT[./ ]|EXT[./ ]|I\/E[. ]|SCENE\s+\d|ACT\s+[IVX\d])/i.test(line)) { html.push('<div class="blk blk-heading">' + esc(line) + '</div>'); current = null; continue; }
@@ -706,18 +709,20 @@ async function tableRead(from) {
   readerStop();
   if (!state.readSeq.length) return toast('Nothing to read yet.');
   state.reading = true; readMode = 'table';
-  const token = state.readToken = {};
+  const token = state.readToken = {}, text = state.readText = editor().value;
   updateReadBtn();
+  deckFrom(from || 0);
   for (let i = from || 0; i < state.readSeq.length; i++) {
     if (state.readToken !== token) return;
-    const it = state.readSeq[i];
+    if (text !== editor().value) { stopRead(); toast('The script changed, so the reading stopped.'); return; }
+    const it = state.readSeq[state.readAt = i];
     state.readingNow = it.type === 'speech' ? it.speaker + ': ' + it.text : it.type === 'pause' ? 'Pause ' + it.seconds + 's' : (it.type === 'music' ? 'MUSIC: ' : 'SFX: ') + it.label;
     $$('#perform .reading').forEach(x => x.classList.remove('reading'));
     const el = document.getElementById(it.el);
     if (el) { (el.closest('.blk') || el).classList.add('reading'); el.scrollIntoView({ block: 'center', behavior: 'smooth' }); }
     if (it.type === 'speech') await speak(it.text, it.speaker, token);
     else if (it.type === 'pause') await sleep(it.seconds * 1000 / (Number(state.settings.readRate) || 1));
-    else if (state.settings.readSfx) { const p = playCueLabel(it.label, it.el, it.type === 'music' ? 4 : 6); if (p) await p; }
+    else if (state.settings.readSfx && !deckPass(it)) { const p = playCueLabel(it.label, it.el, it.type === 'music' ? 4 : 6); if (p) await p; }
   }
   if (state.readToken === token) stopRead();
 }
@@ -733,7 +738,7 @@ function updateReadBtn() { const b = $('[data-action="read-play"]'); b.innerHTML
 
 // ================= paced reader =================
 // The user reads aloud; this keeps their place at their words per minute: marks each word, holds the pauses, fires the sounds.
-const reader = { token: null, paused: false, i: 0, w: 0, text: '' };
+const reader = { token: null, paused: false, i: 0, w: 0, text: '', wait: null };
 let readMode = 'reader'; // what a click on a line starts: whichever of the two readers was used last
 const readerWpm = () => K.clampWpm(wpm());
 const readerActive = () => !!(reader.token || reader.paused || reader.i || reader.w);
@@ -765,10 +770,10 @@ function readerStatus() {
 }
 function readerHalt() { // stop the clock but keep the place
   if (!reader.token) return;
-  reader.token = null;
+  reader.token = reader.wait = null;
   api.setReading(false);
 }
-function readerPause() { if (reader.token) reader.paused = true; readerHalt(); Sound.stopAll(); readerStatus(); }
+function readerPause() { if (reader.token) reader.paused = true; if (reader.wait != null) deck.done.delete(reader.wait); /* cut off: Resume plays it again */ readerHalt(); Sound.stopAll(); readerStatus(); }
 function readerStop(keepSounds) {
   if (!readerActive()) return;
   readerHalt();
@@ -782,8 +787,10 @@ async function readerStart(from) {
   if (reader.token) return;
   if (state.reading) stopRead();
   if (!state.readSeq.length) return toast('Nothing to read yet.');
+  const fresh = from != null || !readerActive() || reader.text !== editor().value;
   if (reader.text !== editor().value) { reader.text = editor().value; reader.i = reader.w = 0; } // never resume into a different script
   if (from != null) { reader.i = from; reader.w = 0; }
+  if (fresh) deckFrom(reader.i);
   if (!reader.i && !reader.w && state.settings.readSfx) {
     const lost = new Set(state.readSeq.filter(x => x.label && !cueMatch(x.label)).map(x => x.label.toLowerCase())).size;
     if (lost) toast(lost + (lost === 1 ? ' cue has' : ' cues have') + ' no matching sound and will be silent.', '', { label: 'Open Sounds', fn: () => setTool('cues') });
@@ -819,10 +826,10 @@ async function readerStart(from) {
         if (!(await hold(() => it.seconds * 1000))) return;
       } else {
         readerMark(it);
-        const done = state.settings.readSfx && cueMatch(it.label) && playCueLabel(it.label, it.el);
+        const done = state.settings.readSfx && !deckPass(it) && cueMatch(it.label) && playCueLabel(it.label, it.el);
         const next = state.readSeq[reader.i + 1];
         // Sounds play under the reading. Only cues with nothing to read between them take turns (6 s at most each).
-        if (done && next && next.label) { await Promise.race([done, sleep(6000)]); if (!live()) return; t = performance.now(); }
+        if (done && next && next.label) { reader.wait = it.cue; await Promise.race([done, sleep(6000)]); if (!live()) return; reader.wait = null; t = performance.now(); }
       }
     }
     readerStop(true); // let the last sound ring out
@@ -833,6 +840,7 @@ function readerJump(i) {
   const playing = !!reader.token;
   readerHalt();
   reader.i = i; reader.w = 0;
+  deckFrom(i);
   if (playing) return readerStart();
   if (state.readSeq[i]) readerMark(state.readSeq[i]);
   readerStatus();
@@ -1306,6 +1314,8 @@ function renderSettings() {
       Object.entries(HK_ACTIONS).map(([a, [l, h]]) => '<div class="switch-row"><div><div>' + l + '</div>' + (h ? '<div class="hint">' + h + '</div>' : '') + '</div>' +
         '<button class="btn sm hk-btn" data-action="hk-capture" data-a="' + a + '">' + hkLabel(a) + '</button></div>').join('') +
       '<div class="switch-row"><div><div>Work in other apps</div><div class="hint">The keys fire even while OBS, a game or your browser has focus.</div></div><label class="switch"><input type="checkbox" id="hk-global"' + (s.hotkeys.global ? ' checked' : '') + '><span></span></label></div>' +
+      '<div class="hint" id="hk-deck"><b>Stream Deck:</b> add a System, Hotkey button' + (s.hotkeys.next ? ', set to ' + hkLabel('next') + '. It plays the next cue.' : ' and give “Play the next cue” a key above first.') +
+        (s.hotkeys.global ? '' : ' Then turn on “Work in other apps”, or it only works while Scripty has focus.') + ' F13 to F24 are good choices: no keyboard or game uses them. During a reading, Next follows your place.</div>' +
       '<div class="field"><label>Variation per play <span class="aside">' + Math.round(s.sfxVary * 100) + '%</span></label><input type="range" min="0" max="1" step="0.05" data-bind="S:sfxVary" data-type="number" data-apply value="' + s.sfxVary + '">' +
         '<div class="hint">Pitch, level and timing shift a little on every play, so repeats never sound identical. 0% plays the exact same sound each time.</div></div></div>' +
     '<div class="card"><h3>' + ic('sparkles') + 'AI generation</h3>' +
@@ -1336,12 +1346,19 @@ async function openProjectObj(p) {
   stopRead();
   closeFinder();
   lastCue = '';
+  if (deck.rec) { // a recording belongs to the script it was made in; a saved one is only replaced by pressing Stop recording
+    const p0 = state.project;
+    if (p0 && deck.rec.length && !(p0.cueTiming || []).length) p0.cueTiming = deck.rec;
+    else if (p0 && deck.rec.length) toast('The timing being recorded was not saved. The saved timing is unchanged.');
+    deck.rec = null;
+  }
   if (state.project) await saveNow();
   state.project = p;
   state.settings.lastProjectId = p.id;
   saveSettings();
   editor().value = p.content || '';
   $('#project-title').value = p.title;
+  deck.last = -1; deckFrom(0);
   renderAll();
   await saveNow();
   await setView('studio');
@@ -1654,7 +1671,7 @@ function bindEvents() {
     if (el.dataset.override != null) { if (el.value) state.project.sfxOverrides[el.dataset.override] = el.value; else delete state.project.sfxOverrides[el.dataset.override]; markDirty(); renderTool(); if (state.editorMode === 'perform') renderPerform(); }
     else if (el.dataset.lib) saveLibField(el);
     else if (el.dataset.lab && (el.tagName === 'SELECT' || el.type === 'checkbox')) labInput(el, true);
-    else if (el.id === 'hk-global') { state.settings.hotkeys.global = el.checked; saveSettings(); applyHotkeys(); }
+    else if (el.id === 'hk-global') { state.settings.hotkeys.global = el.checked; saveSettings(); applyHotkeys(); renderSettings(); }
     else if (el.id === 'clip-nocredit') ACTIONS['clip-search']();
     else if (el.id === 'read-sfx') { state.settings.readSfx = el.checked; saveSettings(); }
     else if (el.id === 'remote-on') {
@@ -1723,23 +1740,48 @@ async function saveLibField(el) {
 }
 
 // ================= live cue deck: next-cue hotkey, replay, recorded timing =================
-const deck = { i: 0, last: -1, rec: null, t0: 0, timers: [] };
+const deck = { i: 0, last: -1, rec: null, t0: 0, timers: [], done: new Set() };
 let hkCapture = null, hkFailed = [];
 const deckCues = () => state.analysis.cues.filter(c => c.kind !== 'pause');
+const deckRec = label => { if (deck.rec) deck.rec.push({ label, t: Math.round(performance.now() - deck.t0) / 1000 }); };
+const readingOn = () => state.reading || readerActive();
+/** Next starts from this place in the reading; nothing counts as played yet. */
+function deckFrom(i) {
+  const it = state.readSeq.slice(i).find(x => x.cue != null);
+  deck.i = !i ? 0 : it ? it.cue : deckCues().length; // from the top, cues before the first spoken line count too
+  deck.done.clear();
+  renderDeck();
+}
+/** The reading has reached a cue. True: the key already played it. */
+function deckPass(it) {
+  if (it.cue == null) return false;
+  const had = deck.done.has(it.cue);
+  deck.done.add(it.cue);
+  deck.i = Math.max(deck.i, it.cue + 1);
+  if (!had && cueMatch(it.label)) { deck.last = it.cue; deckRec(it.label); }
+  renderDeck();
+  return had;
+}
 function deckPlay(idx) {
   const c = deckCues()[idx];
   if (!c) return;
   deck.last = idx;
-  if (deck.rec) deck.rec.push({ label: c.label, t: Math.round(performance.now() - deck.t0) / 1000 });
+  deckRec(c.label);
   playCueLabel(c.label); // Sound.play makes every hit a fresh variation
   renderDeck();
 }
 function deckNext() {
+  if (readingOn() && editor().value !== (state.reading ? state.readText : reader.text)) stopRead(); // its place belongs to the old text
   const n = deckCues().length;
   if (!n) return toast('No [SFX: …] cues in this script yet.');
-  if (deck.i >= n) { deck.i = 0; toast('Back to the first cue.'); }
+  if (readingOn()) {
+    while (deck.done.has(deck.i)) deck.i++;
+    if (deck.i >= n) return toast('That was the last cue.');
+    deck.done.add(deck.i);
+  } else if (deck.i >= n) { deck.i = 0; toast('Back to the first cue.'); }
   deckPlay(deck.i++);
 }
+function deckRestart() { deck.last = -1; deckFrom(!readingOn() ? 0 : state.reading ? state.readAt : reader.i); }
 function deckReplay() { if (deck.last >= 0 && deck.last < deckCues().length) deckPlay(deck.last); else deckNext(); }
 function deckStop() { deck.timers.forEach(clearTimeout); deck.timers = []; Sound.stopAll(); renderDeck(); }
 function runHotkey(a) { if (a === 'next') deckNext(); else if (a === 'source') nextSource(); else if (a === 'replay') deckReplay(); else if (a === 'stop') deckStop(); }
@@ -1776,7 +1818,7 @@ const hkLabel = a => esc((state.settings.hotkeys || {})[a] || '—');
 function deckHTML() {
   const cues = deckCues(), next = cues[deck.i], timing = state.project.cueTiming || [];
   return '<div class="tool-section deck" id="deck-box"><h4>' + ic('zap') + 'Live cue deck</h4>' +
-    '<div class="deck-next">' + (cues.length ? 'Next: <b>' + esc(next ? next.label : 'back to the first cue') + '</b> <span class="hint">' + Math.min(deck.i + 1, cues.length) + ' / ' + cues.length + '</span>' : '<span class="hint">No cues yet.</span>') + '</div>' +
+    '<div class="deck-next">' + (cues.length ? 'Next: <b>' + esc(next ? next.label : readingOn() ? 'that was the last cue' : 'back to the first cue') + '</b> <span class="hint">' + Math.min(deck.i + 1, cues.length) + ' / ' + cues.length + '</span>' : '<span class="hint">No cues yet.</span>') + '</div>' +
     '<div class="row gap wrap"><button class="btn sm primary" data-action="deck-next">' + ic('play') + 'Next <kbd>' + hkLabel('next') + '</kbd></button>' +
       '<button class="btn sm" data-action="deck-source" title="Try another sound for this cue">' + ic('wave') + 'Next source <kbd>' + hkLabel('source') + '</kbd></button>' +
       '<button class="btn sm" data-action="deck-replay">' + ic('refresh') + 'Replay <kbd>' + hkLabel('replay') + '</kbd></button>' +
@@ -1996,12 +2038,12 @@ async function generateSound(desc, btn) {
 }
 Object.assign(ACTIONS, {
   'deck-next': () => deckNext(), 'deck-source': () => nextSource(), 'deck-replay': () => deckReplay(), 'deck-stop': () => deckStop(),
-  'deck-reset': () => { deck.i = 0; deck.last = -1; renderDeck(); },
+  'deck-reset': () => deckRestart(),
   'deck-rec': () => {
     if (deck.rec) {
       if (deck.rec.length) { state.project.cueTiming = deck.rec; markDirty(); toast('Saved timing for ' + deck.rec.length + ' cues', 'ok'); }
       deck.rec = null;
-    } else { deckStop(); deck.i = 0; deck.last = -1; deck.rec = []; deck.t0 = performance.now(); toast('Recording — press Next (' + (state.settings.hotkeys.next || 'button') + ') on each beat.'); }
+    } else { deckStop(); deckRestart(); deck.rec = []; deck.t0 = performance.now(); toast('Recording — press Next (' + (state.settings.hotkeys.next || 'button') + ') on each beat.'); }
     renderDeck();
   },
   'deck-play-timed': () => {
@@ -2729,6 +2771,54 @@ window.__scripty = {
       load(''); await readerStart(); ok(!reader.token, 'an empty script does nothing');
       load('[SFX: page turn]'); await readerStart(); ok(played.length === 1 && !readerActive(), 'a script of only sounds');
       const full = load('ALEX: one') || exportHTML(); ok(!/id="pb0s/.test(full), 'exports carry no reader markup');
+      // the next-cue key keeps step with the reading
+      const ids = () => played.map(p => p.id).join(), S3 = 'ALEX: one two\n[SFX: page turn]\nSAM: three four\n[SFX: door knock]\nALEX: five six\n[SFX: rain]\nSAM: seven';
+      brief().wpm = 300; load(S3); run = readerStart(); await sleep(550);
+      ok(ids() === 'paper' && deck.i === 1, 'Next follows the reader: ' + ids() + ' ' + deck.i);
+      deckReplay(); ok(ids() === 'paper,paper', 'Replay repeats the cue the reader played: ' + ids()); played.length = 0;
+      deckNext(); ok(ids() === 'knock', 'Next plays the cue after it: ' + ids()); await run;
+      ok(ids() === 'knock,rain', 'and the reader does not repeat it: ' + ids());
+      load(S3); run = readerStart(); await sleep(50); deckNext(); deckNext(); await run; ok(ids() === 'paper,knock,rain', 'two ahead: each plays once: ' + ids());
+      load(S3); run = readerStart(); await sleep(50); deckNext(); deckNext(); deckNext(); $('#toasts').innerHTML = ''; deckNext();
+      ok(ids() === 'paper,knock,rain' && $('#toasts').textContent.includes('last cue'), 'no wrapping to the first cue while reading: ' + ids()); readerStop(); await run;
+      deckNext(); ok(ids() === 'paper,knock,rain,paper', 'outside a reading it starts over as before: ' + ids());
+      load(S3); run = readerStart(); await sleep(550); readerPause(); await run; deckNext(); ok(ids() === 'paper,knock' && deck.i === 2, 'Next while paused: ' + ids());
+      run = readerStart(); await sleep(30); ok(deck.i === 2, 'resuming keeps its place: ' + deck.i); await run; ok(ids() === 'paper,knock,rain', 'and nothing repeats: ' + ids());
+      load(S3); run = readerStart(); await sleep(550); $$('#perform .blk.speech')[0].click(); await run; await sleep(30); ok(deck.i === 0 && !deck.done.size, 'jumping back starts again from there: ' + deck.i);
+      $$('#perform .blk.speech')[2].click(); await sleep(30); ok(deck.i === 2, 'jumping ahead too: ' + deck.i); readerStop(); await sleep(60);
+      load(S3); run = readerStart(); await sleep(550); ACTIONS['deck-reset'](); ok(deck.i === 1, 'Restart during a reading is from its place: ' + deck.i); readerStop(); await run;
+      load(S3); ACTIONS['deck-rec'](); run = readerStart(); await sleep(50); deckNext(); await run;
+      ok((deck.rec || []).map(r => r.label).join() === 'page turn,door knock,rain', 'recorded timing has the reader’s cues too: ' + JSON.stringify(deck.rec)); deck.rec = null;
+      state.settings.readSfx = false; load(S3); run = readerStart(); await sleep(550); deckNext(); ok(ids() === 'paper', 'sounds off: the key keeps its own order: ' + ids());
+      await run; ok(ids() === 'paper' && deck.i === 1, 'and the reader moves nothing: ' + deck.i); state.settings.readSfx = true;
+      const HID = '# Title [SFX: rain]\nVISUAL: sky [SFX: thunder]\nALEX: one two [PAUSE 0s]\n[SFX: page turn]\nALEX: three';
+      load(HID); run = readerStart(); await sleep(50); deckNext(); deckNext(); deckNext(); await run; ok(ids() === 'rain,thunder,paper', 'cues the reader never reaches stay reachable: ' + ids());
+      load(HID); await readerStart(); ok(ids() === 'paper' && deck.i === 3, 'without the key the reader is as before: ' + ids() + ' ' + deck.i);
+      load('VISUAL: sky [SFX: thunder]\nALEX: one'); run = readerStart(); await sleep(30); deckNext(); await run; ok(ids() === 'thunder', 'only cues the reader never reaches: ' + ids());
+      load('ALEX: one\n[SFX: zzqx unmatched]\nALEX: two\n[SFX: rain]'); run = readerStart(); await sleep(50); deckNext(); await run; ok(ids() === 'rain', 'an unmatched cue does not hold things up: ' + ids());
+      load('ALEX: one'); run = readerStart(); deckNext(); await run; ok(!ids(), 'a script with no cues');
+      load('[SFX: page turn]\n[SFX: door knock]\nALEX: one'); run = readerStart(); await sleep(50); readerPause(); await run; await readerStart(); ok(ids() === 'paper,paper,knock', 'a cue cut off by Pause plays again on Resume, as before: ' + ids());
+      load(S3); run = readerStart(); await sleep(50); readerPause(); await run; editor().value = '[SFX: thunder]'; refreshAnalysis(); deckNext();
+      ok(ids() === 'thunder' && !readerActive(), 'a place is never carried into a changed script: ' + ids());
+      // and with the table read
+      const rate0 = state.settings.readRate; state.settings.readRate = 1;
+      const T3 = '[SFX: page turn]\n[PAUSE 0.3s]\n[SFX: door knock]\n[PAUSE 0.3s]\n[SFX: rain]';
+      load(T3); run = tableRead(0); await sleep(250); ok(deck.i === 1, 'table read: Next follows: ' + deck.i); deckNext(); await run; ok(ids() === 'paper,knock,rain', 'table read: once each: ' + ids());
+      load(T3); run = tableRead(0); await sleep(200); editor().value += '\nSAM: more'; refreshAnalysis(); await run; ok(ids() === 'paper' && !state.reading, 'an edit stops the table read: ' + ids()); readMode = 'reader';
+      load(T3); deck.i = 2; deck.last = 1; deck.rec = [{ label: 'x', t: 1 }]; state.project.cueTiming = [{ label: 'kept', t: 1 }]; deck.done.add(1);
+      await openProjectObj(state.project); setEditorMode('perform');
+      ok(deck.i === 0 && deck.last === -1 && !deck.done.size && !deck.rec && state.project.cueTiming[0].label === 'kept', 'opening a script resets the deck and keeps its saved timing: ' + JSON.stringify(deck));
+      state.project.cueTiming = []; deck.rec = [{ label: 'fresh', t: 1 }]; await openProjectObj(state.project);
+      ok((await api.loadProject(state.project.id)).cueTiming.map(x => x.label).join() === 'fresh', 'a recording is kept, on disk, with the script it was made in');
+      const was = state.project; deck.rec = [{ label: 'x', t: 1 }]; state.project = null; await openProjectObj(was); ok(state.project === was && !deck.rec, 'and a deleted script does not block opening another');
+      setEditorMode('perform'); load(S3); run = readerStart(); await sleep(30); deckNext(); deckNext(); deckNext(); ok(/last cue/.test(deckHTML()), 'the deck says when there are no more'); readerStop(); await run;
+      await setView('settings'); state.settings.hotkeys.global = false; renderSettings();
+      ok(/Stream Deck/.test($('#settings-body').textContent) && /turn on .Work in other apps/i.test($('#settings-body').textContent), 'Settings explains the Stream Deck button');
+      const hk = { ...state.settings.hotkeys }; $('[data-action="hk-capture"][data-a="next"]').click(); document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'F13', bubbles: true }));
+      ok(state.settings.hotkeys.next === 'F13' && $('#settings-body').textContent.includes('set to F13'), 'F13 can be captured, and the steps name it');
+      const tried = await Promise.all(['F13', 'F18', 'F24'].map(k => api.setHotkeys({ global: true, next: k }).then(r => !r.failed.length)));
+      ok(tried.some(Boolean), 'the extended keys can be registered'); Object.assign(state.settings.hotkeys, hk); await applyHotkeys(); await setView('studio');
+      state.project.cueTiming = []; state.settings.readRate = rate0;
     } catch (e) { errs.push(e.message); } finally {
       readerStop(); Sound.play = play0; state.settings.readSfx = sfx0; brief().wpm = wpm0;
       editor().value = text; refreshAnalysis(); syncWpm(); setEditorMode('edit'); $('#toasts').innerHTML = toast0;
