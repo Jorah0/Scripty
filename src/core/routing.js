@@ -47,7 +47,7 @@ function cleanEvent(m) {
   return e;
 }
 
-function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus = () => {}, port: forced, addressOf = req => req.socket.remoteAddress, nets = lanNets, idleMs = 30000, beatMs = 1500, maxPending = 1024 * 1024 }) {
+function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus = () => {}, port: forced, addressOf = req => req.socket.remoteAddress, nets = lanNets, idleMs = 30000, replaceMs = 1000, beatMs = 1500, maxPending = 1024 * 1024 }) {
   const raw = load() || {};
   const cfg = {
     port: Number.isInteger(raw.port) && raw.port >= 1024 && raw.port <= 65535 ? raw.port : PORT,
@@ -57,7 +57,7 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
   };
   let server = null, host = '', port = 0, error = '', offered = new Map(), tooBig = [], unavailable = [], queue = Promise.resolve();
   const sent = new Set(); // ids announced lately: the only other ones a receiver may name
-  const sockets = new Set(), conns = new Map(), reports = new Map(), rates = new Map(), loads = new Map(); // by row id
+  const sockets = new Set(), conns = new Map(), reports = new Map(), rates = new Map(), loads = new Map(), retired = new Map(); // by row id
   const store = () => save({ port: cfg.port, rows: cfg.rows });
   const row = id => { const r = cfg.rows.find(x => x.id === id); if (!r) throw new Error('That link no longer exists.'); return r; };
   const clock = () => performance.now(); // never set back or forward, unlike the time of day
@@ -68,11 +68,11 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
     const given = sha(h.slice(7));
     return cfg.rows.find(r => r.hash && crypto.timingSafeEqual(Buffer.from(r.hash, 'hex'), given)) || null;
   }
-  function allow(id) {
-    const t = Date.now(), r = rates.get(id) || { t, n: 0 };
+  function allow(id, kind, max) {
+    const k = kind + id, t = Date.now(), r = rates.get(k) || { t, n: 0 };
     if (t - r.t >= 1000) { r.t = t; r.n = 0; }
-    rates.set(id, r);
-    return ++r.n <= 100;
+    rates.set(k, r);
+    return ++r.n <= max;
   }
   function send(res, code, body, type, extra) {
     res.writeHead(code, { ...(code === 204 ? {} : { 'Content-Type': type || 'application/json' }), 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY', ...extra });
@@ -101,7 +101,15 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
     onStatus();
   }
 
-  function cut(id) { drop(id); for (const res of loads.get(id) || []) res.destroy(); }
+  /** The older page is told. One that has stopped reading would never take the message, so it gets a second, and it goes with its link. */
+  function retire(id, res) {
+    const all = retired.get(id) || new Set(), t = setTimeout(() => res.destroy(), replaceMs);
+    retired.set(id, all.add(res));
+    res.on('close', () => { clearTimeout(t); all.delete(res); });
+    res.end(JSON.stringify({ type: 'replaced' }) + '\n');
+  }
+  const bury = id => { for (const res of retired.get(id) || []) res.destroy(); };
+  function cut(id) { drop(id); bury(id); for (const res of loads.get(id) || []) res.destroy(); }
 
   async function handle(req, res) {
     if (!res.socket) return req.socket.destroy(); // queued behind an answer nobody has read: its limits and clean-up could not be relied on
@@ -120,11 +128,12 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
     if (!r) return send(res, 401, { error: 'Not linked' });
     if (r.where !== 'lan' && !isLoopback(from)) return send(res, 403, { error: 'This link is for the other PC only' });
     const m = /^\/api\/route\/sound\/([^/]+)$/.exec(p);
-    if (!m && !allow(r.id)) return send(res, 429, { error: 'Slow down' }); // sounds are limited by how many at once, not by their number
+    const fetching = req.method === 'GET' && m; // a list of 500 sounds must get through, a flood must not
+    if (!allow(r.id, fetching ? 'sound:' : 'other:', fetching ? 600 : 100)) return send(res, 429, { error: 'Slow down' });
     if (req.method === 'GET' && p === '/api/route/time') return send(res, 200, { t: clock(), open: conns.has(r.id) });
     if (req.method === 'GET' && p === '/api/route/events') {
       const old = conns.get(r.id); // one connection per link: the newest. The older page is told, so the two do not take turns cutting each other off.
-      if (old) { conns.delete(r.id); clearInterval(old.beat); old.res.end(JSON.stringify({ type: 'replaced' }) + '\n'); }
+      if (old) { conns.delete(r.id); clearInterval(old.beat); retire(r.id, old.res); }
       res.writeHead(200, { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
       req.socket.setNoDelay(true);
       const c = { res, beat: setInterval(() => write(r.id, '\n'), beatMs) };
@@ -134,10 +143,11 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
       res.write(JSON.stringify(configOf(r)) + '\n');
       return onStatus();
     }
-    if (req.method === 'GET' && m) {
+    if (fetching) {
       if (!r.on) return send(res, 403, { error: 'Off' });
-      const s = offered.get(m[1]), now = s && soundInfo(m[1]), mine = loads.get(r.id) || new Set();
+      const mine = loads.get(r.id) || new Set();
       if (mine.size >= 2) return send(res, 429, { error: 'Slow down' });
+      const s = offered.get(m[1]), now = s && soundInfo(m[1]);
       if (!s || !now || now.ver !== s.ver) return send(res, 404, { error: 'Not found' });
       let fd = -1;
       try { // streamed in pieces: Windows would take a whole file into memory at once and never push back
@@ -197,7 +207,7 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
   return {
     sync,
     /** The window is gone or reloading: nobody could stop what is playing, so every receiver is cut off and falls silent. */
-    silence() { for (const id of [...conns.keys()]) drop(id); },
+    silence() { for (const r of cfg.rows) { drop(r.id); bury(r.id); } },
     stop() { queue = queue.then(close); return queue; },
     add(kind, where) {
       if (kind !== 'obs') throw new Error('Unknown kind of link.');
@@ -216,7 +226,7 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
       write(id, JSON.stringify(configOf(r)) + '\n');
       await sync();
     },
-    async remove(id) { row(id); cfg.rows = cfg.rows.filter(r => r.id !== id); store(); cut(id); rates.delete(id); loads.delete(id); await sync(); },
+    async remove(id) { row(id); cfg.rows = cfg.rows.filter(r => r.id !== id); store(); cut(id); rates.delete('sound:' + id); rates.delete('other:' + id); loads.delete(id); retired.delete(id); await sync(); },
     /** A fresh address for one row. The old one stops working. Goes to the clipboard, never to the window. */
     link(id) {
       const r = row(id), key = crypto.randomBytes(32).toString('base64url');
@@ -257,7 +267,7 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
       for (const r of cfg.rows) if (r.on && r.method === 'there') write(r.id, text);
     },
     status() {
-      return { running: !!server, host, port: port || cfg.port, configuredPort: cfg.port, error, tooBig: [...tooBig], unavailable: [...unavailable],
+      return { running: !!server, connections: sockets.size, host, port: port || cfg.port, configuredPort: cfg.port, error, tooBig: [...tooBig], unavailable: [...unavailable],
         rows: cfg.rows.map(({ hash, ...r }) => ({ ...r, linked: !!hash, online: conns.has(r.id), total: offered.size, ready: 0, missed: [], ...reports.get(r.id) })) };
     },
   };
