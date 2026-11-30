@@ -23,7 +23,7 @@ def steps(full: bool) -> list[tuple[str, list[str] | None, dict, str]]:
     """(name, command or None when skipped, extra env, why skipped)."""
     node, npm = shutil.which("node"), shutil.which("npm")
     electron = (ROOT / "node_modules" / "electron" / "dist").is_dir()
-    check = ("const fs=require('fs'),cp=require('child_process');for(const f of ['main.js','preload.js',...['src','src/core','src/remote','build','test']"
+    check = ("const fs=require('fs'),cp=require('child_process');for(const f of ['main.js','preload.js',...['src','src/core','src/remote','src/route','build','test']"
              ".flatMap(d=>fs.readdirSync(d).filter(x=>x.endsWith('.js')).map(x=>d+'/'+x))])cp.execFileSync(process.execPath,['--check',f])")
     out = [
         ("secret scan", [PY, "scripts/secret_scan.py"], {}, ""),

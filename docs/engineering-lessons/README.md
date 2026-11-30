@@ -44,3 +44,5 @@ Approved by: <name, when adopted>
 | [0001](0001-check-the-built-app.md) | Check the app the user runs, not only the source | rule (CLAUDE.md, scripty-reviewer) | adopted |
 | [0002](0002-measure-audio-at-the-output.md) | Measure audio where it is heard | test (app self-check, test/wav.test.js) | adopted |
 | [0003](0003-a-mutation-run-needs-a-green-baseline.md) | A test that fails anyway proves nothing | rule (scripty-reviewer) | adopted |
+| [0004](0004-never-send-the-secret-to-prove-it.md) | A proof before the secret does not protect the secret | test (test/routelink.test.js) | adopted |
+| [0005](0005-a-refusal-needs-an-accepted-control.md) | A test that something is refused needs a twin that is accepted | test (test/routelink.test.js, test/routing.test.js) | adopted |

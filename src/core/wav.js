@@ -191,17 +191,17 @@
     return b;
   }
   /** Main's gate before anything is written to the library: exactly the format encode() makes, nothing else. */
-  function check(b) {
+  function check(b, size = b && b.length) { // size: of the whole file, when b is only its first 44 bytes
     const bad = why => { throw new Error('Not a valid Scripty WAV (' + why + ').'); };
     if (!(b instanceof Uint8Array)) bad('no data');
-    if (b.length <= 44) bad('empty');
-    if (b.length > MAX_BYTES) bad('too large');
+    if (b.length < 44 || size <= 44) bad('empty');
+    if (size > MAX_BYTES) bad('too large');
     const d = new DataView(b.buffer, b.byteOffset, b.byteLength), s = (o, n) => String.fromCharCode(...b.subarray(o, o + n));
     const k = d.getUint16(22, true), rate = d.getUint32(24, true);
     if (s(0, 4) !== 'RIFF' || s(8, 8) !== 'WAVEfmt ' || s(36, 4) !== 'data' || d.getUint32(16, true) !== 16 || d.getUint16(20, true) !== 1) bad('format');
     if (k < 1 || k > 2 || d.getUint16(34, true) !== 24 || d.getUint16(32, true) !== k * 3 || d.getUint32(28, true) !== rate * k * 3 || rate !== RATE) bad('layout');
-    if (d.getUint32(4, true) !== b.length - 8 || d.getUint32(40, true) !== b.length - 44 || (b.length - 44) % (k * 3)) bad('size');
-    return { rate, channels: k, seconds: (b.length - 44) / (rate * k * 3) };
+    if (d.getUint32(4, true) !== size - 8 || d.getUint32(40, true) !== size - 44 || (size - 44) % (k * 3)) bad('size');
+    return { rate, channels: k, seconds: (size - 44) / (rate * k * 3) };
   }
 
   const Wav = { RATE, MAX_BYTES, fold, trim, loudness, level, bandwidth, resample, sourceRate, encode, check };

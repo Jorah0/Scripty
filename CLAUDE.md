@@ -20,7 +20,8 @@ Electron desktop app (plain JavaScript, no framework or bundler) plus an Android
 
 - Send an API key to anything but its vendor's own URL, or to the window, a log or a file in clear.
 - Send a generation parameter a model rejects, or drop one silently: `src/core/providers.js` decides, the user is told.
-- Download audio from any host but `cdn.freesound.org`, or store anything that is not a WAV `Wav.check` accepts.
+- Download audio from any host but `cdn.freesound.org`, or store anything that is not a WAV `Wav.check` accepts. One exception: from a Scripty the user
+  linked (`src/core/routelink.js`), for playing only: private addresses, proved before the key is sent, `Wav.check` first, in memory, never stored.
 - Let the window name a path or an address: files by dialog token or library id, clips by id from our own search.
 - Put text from the AI, the network or a project file into HTML without `esc()`.
 - Lose user work: no delete without the user asking; a snapshot before every AI change; originals are kept.

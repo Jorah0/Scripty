@@ -24,6 +24,9 @@ the same tree: ask for that run, or do it yourself in a copy. Without it, report
 - **Generation settings**: every AI call goes through `callAI` -> `aiParams`; `modelParams` sends only what that model accepts; `dropRejected`
   removes optional parameters only, and the user is told.
 - **Downloads** (`src/core/clips.js`): host `cdn.freesound.org` only, checked on every redirect; size, idle and total limits; licenses CC0 / PDM / BY.
+- **Routing** (`src/core/routing.js`, `routelink.js`, `handshake.js`, `src/route/`): private addresses only; a key only as a hash on the sender, encrypted on
+  the receiver, never in the window; an OBS link hears and reports, a Scripty link also presses Next / Replay / Stop if allowed; received sounds: `Wav.check`,
+  memory only, never sent on; trying a sound never leaves this PC; the reading never waits for a destination; a lost sender means silence.
 - **Sound library**: every write passes `Wav.check`; file names pass `isSfxFile`, ids `SAFE_ID`; originals are kept; `library.json` is untrusted.
 - **IPC**: the window passes tokens and ids, never paths or addresses; arguments are validated in main.
 - **HTML**: every string from AI, network, library or project goes through `esc()`.
