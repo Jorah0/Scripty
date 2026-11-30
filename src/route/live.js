@@ -16,9 +16,10 @@
     constructor({ RTC, stream, send, onState = () => {}, connectMs = 10000, retryMs = 30000 }) { Object.assign(this, { RTC, stream, send, onState, connectMs, retryMs, pc: null, timer: null, over: false }); }
     async start() {
       if (this.over) return;
-      const pc = this.pc = new this.RTC({ iceServers: [] });
+      let pc = null;
       this.onState('connecting');
       const fail = () => { if (this.pc !== pc) return; this.end(); if (this.over) return; this.onState('failed'); this.timer = setTimeout(() => this.start(), this.retryMs); };
+      try { pc = this.pc = new this.RTC({ iceServers: [] }); } catch { return fail(); }
       this.timer = setTimeout(fail, this.connectMs);
       pc.onconnectionstatechange = () => { if (this.pc !== pc) return; if (pc.connectionState === 'connected') { clearTimeout(this.timer); this.onState('on'); } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') fail(); };
       try {
@@ -44,7 +45,8 @@
     constructor({ RTC, answer, play }) { Object.assign(this, { RTC, answer, play, pc: null, out: null }); }
     async offer(sdp, volume) {
       this.stop();
-      const pc = this.pc = new this.RTC({ iceServers: [] });
+      let pc;
+      try { pc = this.pc = new this.RTC({ iceServers: [] }); } catch { return; }
       pc.ontrack = e => { if (this.pc !== pc || this.out) return; this.out = this.play(e.streams[0]); this.out.volume(volume); };
       try {
         await pc.setRemoteDescription({ type: 'offer', sdp });

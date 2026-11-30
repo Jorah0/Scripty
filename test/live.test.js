@@ -37,6 +37,10 @@ class FakeRTC {
 const fresh = () => { FakeRTC.all = []; FakeRTC.refuse = false; };
 function sender(o) { fresh(); const sent = [], states = []; const s = new LiveSender({ RTC: FakeRTC, stream: { getAudioTracks: () => ['t'] }, send: x => sent.push(x), onState: x => states.push(x), connectMs: 60, retryMs: 120, ...o }); return { s, sent, states }; }
 
+test('a browser that refuses to make a connection breaks nothing', async () => {
+  fresh(); class No { constructor() { throw new Error('too many'); } } const states = [], s = new LiveSender({ RTC: No, stream: { getAudioTracks: () => ['t'] }, send() {}, onState: x => states.push(x), connectMs: 60, retryMs: 30 }); await s.start(); assert.equal(states.at(-1), 'failed'); assert.ok(await until(() => states.filter(x => x === 'connecting').length >= 2), 'and it is tried again later'); s.stop();
+  const r = new LiveReceiver({ RTC: No, answer() { throw new Error('answered'); }, play() {} }); await r.offer(SDP(), 1); assert.equal(r.pc, null); r.stop();
+});
 test('sender: no servers, one offer, connected', async () => {
   const x = sender(); await x.s.start(); assert.deepEqual(FakeRTC.all[0].o, { iceServers: [] }); assert.equal(x.sent.length, 1); assert.match(x.sent[0], /maxaveragebitrate=256000/); await x.s.answer(SDP()); FakeRTC.all[0].go('connected'); assert.deepEqual(x.states, ['connecting', 'on']); await sleep(150); assert.equal(FakeRTC.all.length, 1, 'and left alone'); assert.ok(!FakeRTC.all[0].closed); x.s.stop(); assert.ok(FakeRTC.all[0].closed);
 });

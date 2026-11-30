@@ -208,7 +208,7 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
     if (req.method === 'POST' && p === '/api/route/signal') {
       if (!allow(r.id, 'signal:', 10)) return send(res, 429, { error: 'Slow down' });
       let b; try { b = await readJSON(req); } catch { return send(res, 400, { error: 'Bad request' }); }
-      if (!cfg.rows.includes(r) || !r.on || r.method !== 'live') return send(res, 403, { error: 'Off' });
+      if (find(req) !== r || !r.on || r.method !== 'live') return send(res, 403, { error: 'Off' });
       const sdp = rewriteSdp(b.sdp, peerAddresses(from));
       if (!sdp) return send(res, 400, { error: 'Bad request' });
       onSignal(r.id, sdp);
@@ -218,7 +218,7 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
       if (r.kind !== 'scripty' || !r.keys) return send(res, 403, { error: 'Off' });
       if (!allow(r.id, 'press:', 20)) return send(res, 429, { error: 'Slow down' });
       let b; try { b = await readJSON(req); } catch { return send(res, 400, { error: 'Bad request' }); }
-      if (!cfg.rows.includes(r) || !r.keys) return send(res, 403, { error: 'Off' }); // it may have been taken away while this was arriving
+      if (find(req) !== r || !r.keys) return send(res, 403, { error: 'Off' }); // it may have been taken away while this was arriving
       if (!COMMANDS.has(b.type)) return send(res, 400, { error: 'Unknown command' });
       onCommand(b.type, r.id);
       return send(res, 204);
@@ -226,6 +226,7 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
     if (req.method === 'POST' && p === '/api/route/status') {
       if (!String(req.headers['content-type'] || '').startsWith('application/json')) return send(res, 415, { error: 'JSON only' });
       let b; try { b = await readJSON(req); } catch { return send(res, 400, { error: 'Bad request' }); }
+      if (find(req) !== r) return send(res, 401, { error: 'Not linked' });
       const known = id => typeof id === 'string' && (offered.has(id) || sent.has(id) || K.BUILTIN_SOUNDS.some(x => x.id === id));
       if (conns.has(r.id)) reports.set(r.id, { ready: Math.round(num(b.ready, 0, offered.size, 0)), missed: (Array.isArray(b.missed) ? b.missed : []).filter(known).slice(0, 20) });
       onStatus();

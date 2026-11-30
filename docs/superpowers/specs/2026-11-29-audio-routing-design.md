@@ -94,7 +94,7 @@ other Scripty instead of the local one. The next-source key stays local. If that
 - The receiver's own limiter applies, so overlapping sounds cannot crackle.
 
 **Live.** One `RTCPeerConnection` per receiver, made in the window; messages pass through main over the same authenticated connection.
-- Opus stereo at 256 kbps, no STUN or TURN servers. Main rewrites every address in every message to that of the authenticated connection it came over, so
+- Opus stereo at 256 kbps, no STUN or TURN servers. Main lets only the address of the authenticated connection through (on this PC, its own addresses), so
   the window never names an address and a holder of a key cannot point Scripty at another machine (call).
 - No connection within 10 s: "Live could not connect" on the row, retried every 30 s. Never a silent change of method.
 
@@ -129,10 +129,11 @@ list as a full phone). Its links are kept in `config.remote.routing`, which olde
   searching is blocked, Paste link makes main read an address from the clipboard, accept only a private one (10/8, 172.16/12, 192.168/16, 169.254/16 and
   Tailscale's 100.64/10), and ask with a native dialog.
 - The code itself is never sent. Both sides prove it with HMAC over fresh random values, and the key travels encrypted (AES-256-GCM) under a scrypt key made from
-  the code, so a machine pretending to be the sender learns neither (call).
-- Before a linked Scripty sends its key it asks the other side to prove it knows that link (HMAC over a fresh value, with the key's hash). When the sender's
-  address has changed, it searches with the link's id; a sender answers such a search only for a link it knows, and the proof is required again (call).
-- The receiver's key is stored encrypted, or for the session only without OS encryption.
+  the code, so a machine pretending to be the sender learns neither (call). Linking has a server of its own, open only while a code is shown.
+- After linking, everything goes over TLS with that key (ECDHE-PSK, its own port), which proves both sides and never sends the key. The first version asked for a
+  proof and then sent the key; a review showed that a relay could obtain it, so it was replaced (call). When the sender's address has changed, the
+  receiver searches with the link's id; only a PC with the key can complete the connection there.
+- Both sides store the key encrypted, or for the session only without OS encryption.
 - Two PCs can each link to the other. A sound received from another Scripty is never routed on, so there is no loop.
 - Main makes every connection to another Scripty: private addresses only, no redirects, bounded sizes and times, JSON checked field by field.
 
@@ -140,10 +141,10 @@ list as a full phone). Its links are kept in `config.remote.routing`, which olde
 
 1. **A rule exception.** "Download audio from any host but `cdn.freesound.org`" gets: "or from a linked Scripty, for playing only: `Wav.check` first, in
    memory, never written to disk or added to the library". CLAUDE.md and the reviewer's copy say so.
-2. **Readable keys.** The OBS key is readable in OBS's settings. After linking, messages are plain HTTP on the network, like Remote Link today,
-   so someone on the same network who can watch traffic could copy a key: an obs key to hear the sounds, a scripty key also to press Next, Replay and Stop.
-   Neither can read scripts, settings or API keys, or use AI. Live audio is encrypted, but someone able to alter network traffic could still intercept it.
-   Cue labels are not sent, only library ids, built-in names and recipe layers.
+2. **Readable keys.** The OBS key is readable in OBS's settings. Messages to OBS on another PC are plain HTTP, like Remote Link today, so someone on the same
+   network who can watch traffic could copy an OBS key and hear the sounds. Links between two Scriptys are encrypted. No key of either kind can read
+   scripts, settings or API keys, or use AI. Cue labels are not sent, only library ids, built-in names and recipe layers.
+   Live audio is encrypted; to OBS on another PC, someone able to alter network traffic could still intercept it.
 
 ## Testing
 

@@ -192,13 +192,13 @@ test('what arrives is checked: sounds', async () => {
   const x = await linked(), { s, c } = x, id = c.l.status().links[0].id; s.r.offer(['sound-aaa']); await until(() => c.events.some(m => m.type === 'config' && m.sounds.length));
   try { for (const bad of ['../x', '', null, 'a b', 'unknown-1', '__proto__']) await assert.rejects(c.l.sound(id, bad)); await assert.rejects(c.l.sound('nope', 'sound-aaa')); await assert.rejects(c.l.sound(id, 'sound-aaa', 'old-version')); assert.equal((await c.l.sound(id, 'sound-aaa', '1')).length, wav(0.1).length); } finally { await x.done(); }
   const good = wav(0.1), fake = Buffer.from(good); fake.write('XXXX', 8); const list = (size, n = 1) => JSON.stringify({ type: 'config', on: true, volume: 1, method: 'there', sounds: Array.from({ length: n }, (_, i) => ({ id: 'sound-aa' + i, ver: '1', size })) }) + '\n';
-  for (const [what, buf, size] of [['not a WAV', fake, good.length], ['longer than announced', Buffer.concat([good, good]), good.length], ['shorter', good.subarray(0, 100), good.length]]) {
+  for (const [what, buf, size] of [['not a WAV', fake, good.length], ['longer than announced', Buffer.concat([good, good]), good.length], ['shorter', good.subarray(0, 100), good.length], ['a WAV, but not the length announced', wav(0.05), good.length]]) {
     const f = await evil((u, r) => (u.includes('events') ? r.write(list(size)) : r.end(buf))), r = receiver(1, { saved: evilLink(f.port) }); r.l.start();
     assert.ok(await until(() => r.events.some(m => m.type === 'config')), 'control'); await assert.rejects(r.l.sound('row-x', 'sound-aa0'), undefined, what); r.l.stop(); f.close();
   }
   let now = 0, most = 0; const f = await evil((u, r) => { if (u.includes('events')) return r.write(list(good.length, 12)); now++; most = Math.max(most, now); setTimeout(() => { now--; r.end(good); }, 20); }), r = receiver(1, { saved: evilLink(f.port) }); r.l.start();
   assert.ok(await until(() => r.events.some(m => m.type === 'config'))); assert.equal((await Promise.all(Array.from({ length: 12 }, (_, i) => r.l.sound('row-x', 'sound-aa' + i)))).length, 12); assert.equal(most, 1, 'one at a time, whatever the other PC asks for'); r.l.stop(); f.close();
-  let n = 0; const g = await evil((u, r) => { n++; const t = setInterval(() => { for (let i = 0; i < 20; i++) r.write(list(good.length)); }, 5); r.on('close', () => clearInterval(t)); }), q = receiver(1, { saved: evilLink(g.port), over: { retryMs: 5000 } }); q.l.start(); assert.ok(await until(() => q.events.some(m => m.type === 'lost')), 'a flood of lists ends the connection'); q.l.stop(); g.close();
+  let n = 0; const g = await evil((u, r) => { n++; const t = setInterval(() => { for (let i = 0; i < 3; i++) r.write(list(good.length)); }, 50); r.on('close', () => clearInterval(t)); }), q = receiver(1, { saved: evilLink(g.port), over: { retryMs: 5000 } }); q.l.start(); assert.ok(await until(() => q.events.some(m => m.type === 'lost')), 'a flood of lists ends the connection'); q.l.stop(); g.close();
 });
 
 test('taking the keys away counts at once, even for a press under way', async () => {
@@ -260,7 +260,7 @@ test('no address reaches the window, not even in an error', async () => {
   const s = await sender({ over: { nets: () => [{ url: 'http://203.0.113.9:1/' }, { url: 'http://192.168.7.7:1/' }] } }); try { await s.r.pairOpen(); assert.equal(s.r.pairLink(), 'scripty-link:192.168.7.7:' + s.r.status().pairPort); assert.ok(parseLink(s.r.pairLink()), 'what one side copies the other accepts'); } finally { await s.r.stop(); }
 });
 test('searching: one address cannot fill the list, strangers are ignored, and a PC does not find itself', async () => {
-  const findPort = await freePort(), f = dgram.createSocket('udp4'); let seen = ''; f.on('message', (b, from) => { seen = JSON.parse(b).find; for (let i = 0; i < 50; i++) f.send(JSON.stringify({ scripty: 1, find: seen, name: 'x' + i, port: 2000 + i, link: 1 }), from.port, from.address); f.send(JSON.stringify({ scripty: 1, find: H.nonce(), name: 'wrong', port: 5 }), from.port, from.address); }); await new Promise(r => f.bind(findPort, '127.0.0.1', r));
+  const findPort = await freePort(), f = dgram.createSocket('udp4'); let seen = ''; f.on('message', (b, from) => { seen = JSON.parse(b).find; f.send(JSON.stringify({ scripty: 1, find: H.nonce(), name: 'wrong', port: 6, link: 6 }), from.port, from.address); for (let i = 0; i < 50; i++) f.send(JSON.stringify({ scripty: 1, find: seen, name: 'x' + i, port: 2000 + i, link: 1 }), from.port, from.address); f.send(JSON.stringify({ scripty: 1, find: H.nonce(), name: 'wrong', port: 5 }), from.port, from.address); }); await new Promise(r => f.bind(findPort, '127.0.0.1', r));
   const c = receiver(findPort), got = await c.l.find(); assert.ok(got.length >= 1 && got.length <= 3, String(got.length)); assert.ok(!got.some(x => x.name === 'wrong')); f.close(); c.l.stop();
   const p2 = await freePort(), s = await sender({ findPort: p2 }); const own = receiver(p2, { over: { onSearch: n => s.r.ignore(n) } }); try { await s.r.pairOpen(); assert.deepEqual(await own.l.find(), []); assert.equal((await receiver(p2).l.find()).length, 1, 'control'); } finally { own.l.stop(); await s.r.stop(); }
 });
@@ -284,6 +284,32 @@ test('Live between two Scriptys: through the link, with only the other PC’s ad
     const id = x.c.l.status().links[0].id; await x.c.l.signal(id, body(me)); assert.ok(await until(() => answers.length)); assert.ok(!/8\.8\.8\.8/.test(answers[0])); await assert.rejects(x.c.l.signal(id, 5)); await assert.rejects(x.c.l.signal(id, 'x'.repeat(40000))); await assert.rejects(x.c.l.signal('nope', body(me)));
   } finally { await x.done(); }
   const f = await evil((u, r) => r.end([{ type: 'signal', sdp: body('8.8.8.8').replace('m=audio', 'm=video') }, { type: 'signal', sdp: 5 }, { type: 'signal' }, { type: 'stop', n: 1 }].map(l => JSON.stringify(l)).join('\n') + '\n')), r = receiver(1, { saved: evilLink(f.port), over: { retryMs: 5000 } }); r.l.start(); assert.ok(await until(() => r.events.some(m => m.type === 'stop'))); assert.ok(!r.events.some(m => m.type === 'signal'), 'nonsense never reaches the window'); r.l.stop(); f.close();
+});
+test('a flood of Live offers ends the connection', async () => {
+  const sdp = ['v=0', 'o=- 1 2 IN IP4 1.2.3.4', 's=-', 't=0 0', 'm=audio 9 UDP/TLS/RTP/SAVPF 111', 'a=mid:0'].join('\r\n') + '\r\n', f = await evil((u, r) => { const t = setInterval(() => { for (let i = 0; i < 4; i++) r.write(JSON.stringify({ type: 'signal', sdp }) + '\n'); }, 50); r.on('close', () => clearInterval(t)); });
+  const c = receiver(1, { saved: evilLink(f.port), over: { retryMs: 5000 } }); c.l.start(); assert.ok(await until(() => c.events.some(m => m.type === 'lost'))); const n = c.events.filter(m => m.type === 'signal').length; assert.ok(n >= 1 && n <= 6, 'got through: ' + n); c.l.stop(); f.close();
+});
+test('handshake: everything that should matter does', async () => {
+  const c = H.nonce(), s = H.nonce(), k = await H.keys('ABCDE12345', c, s), hex = x => x.mac.toString('hex') + x.enc.toString('hex');
+  for (const [code, a, b] of [['ABCDE12346', c, s], ['ABCDE12345', H.nonce(), s], ['ABCDE12345', c, H.nonce()]]) assert.notEqual(hex(await H.keys(code, a, b)), hex(k)); assert.notEqual(k.mac.toString('hex'), k.enc.toString('hex'));
+  assert.notEqual(H.proof(k.mac, 'client'), H.proof(k.mac, 'server'), 'one side’s proof is not the other’s'); const box = H.seal(k.enc, { a: 1 }); assert.deepEqual(H.open(k.enc, box), { a: 1 }); assert.notEqual(box, H.seal(k.enc, { a: 1 }));
+  const b = Buffer.from(box, 'base64url'); for (let i = 0; i < b.length; i++) { const x = Buffer.from(b); x[i] ^= 1; assert.throws(() => H.open(k.enc, x.toString('base64url')), 'byte ' + i); } for (const bad of ['', 'AAAA', null, b.subarray(0, 20).toString('base64url')]) assert.throws(() => H.open(k.enc, bad)); assert.throws(() => H.open(k.mac, box));
+});
+test('linking: an expired code, a code closed half way, and the oldest unfinished one', async () => {
+  const s = await sender(); const begin = async port => { const c = H.nonce(), a = (await raw(port, '/api/route/pair/start', { c })).body, code = s.r.status().pairing.code, k = await H.keys(code, c, a.s); return { id: a.id, proof: H.proof(k.mac, 'client'), name: 'A' }; };
+  try {
+    await s.r.pairOpen(); let port = s.r.status().pairPort, b = await begin(port); s.clock.t += 10 * 60000 + 1; assert.equal((await raw(port, '/api/route/pair/finish', b).catch(() => ({ status: 404 }))).status, 404, 'expired, though nobody looked');
+    await s.r.pairOpen(); port = s.r.status().pairPort; b = await begin(port); const p = raw(port, '/api/route/pair/finish', b).then(r => r.status, () => 0); await sleep(4); s.r.pairClose(); assert.notEqual(await p, 200, 'closed while it was being checked'); assert.equal(s.r.status().rows.length, 0);
+    await s.r.pairOpen(); port = s.r.status().pairPort; b = await begin(port); await sleep(1100); for (let i = 0; i < 12; i++) await raw(port, '/api/route/pair/start', { c: H.nonce() }); await sleep(1100); for (let i = 0; i < 12; i++) await raw(port, '/api/route/pair/start', { c: H.nonce() }); assert.equal((await raw(port, '/api/route/pair/finish', b)).status, 403, 'the oldest made room, even with the right code'); assert.equal(s.r.status().rows.length, 0);
+  } finally { await s.r.stop(); }
+});
+test('removing a link ends every connection it has open, also an idle one', async () => {
+  const x = await linked(), key = Buffer.from(x.c.saved()[0].key.enc, 'hex').toString(), tls = require('tls'), k = tls.connect({ host: '127.0.0.1', port: x.s.r.status().linkPort, ...TLS, pskCallback: () => ({ psk: pskOf(key), identity: x.row }), checkServerIdentity: () => undefined }); let closed = false; k.on('error', () => {}); k.on('close', () => { closed = true; });
+  try { await new Promise(r => k.on('secureConnect', r)); const keep = await x.s.r.pairOpen(), f2 = receiver(x.findPort), fo = await f2.l.find(); await f2.l.pair(fo[0].id, keep.code); assert.ok(!closed, 'control'); await x.s.r.remove(x.row); assert.ok(await until(() => closed, 1000)); f2.l.stop(); } finally { k.destroy(); await x.done(); }
+});
+test('a sound that does not end is not read to the end', async () => {
+  let sent = 0; const f = await evil((u, r) => { if (u.includes('events')) return r.write(JSON.stringify({ type: 'config', on: true, volume: 1, method: 'there', sounds: [{ id: 'sound-aa0', ver: '1', size: 5000 }] }) + String.fromCharCode(10)); const x = Buffer.alloc(65536), t = setInterval(() => { for (let i = 0; i < 20; i++) { r.write(x); sent += x.length; } }, 5); r.on('close', () => clearInterval(t)); }), c = receiver(1, { saved: evilLink(f.port), over: { silenceMs: 60000 } });
+  c.l.start(); assert.ok(await until(() => c.events.some(m => m.type === 'config'))); await assert.rejects(c.l.sound('row-x', 'sound-aa0')); await sleep(300); const n = sent; assert.ok(n < 40e6, 'sent ' + n); await sleep(200); assert.equal(sent, n, 'and the connection is closed'); c.l.stop(); f.close();
 });
 test('links are limited, and rows load safely', async () => {
   const s = await sender({ saved: { rows: [{ id: 'row-9', kind: 'scripty', name: '<x>', key: { enc: '41' }, on: true, where: 'here', keys: 'yes' }, { id: 'row-8', kind: 'scripty', key: { enc: '42' } }, { id: 'row-7', kind: 'scripty' }, { id: 'row-6', kind: 'scripty', key: 5 }, { id: 'row-5', kind: 'scripty', hash: 'a'.repeat(64) }] } }); await s.r.sync();

@@ -316,6 +316,16 @@ test('Live messages pass only between a live row and its own receiver, with only
   } finally { await s.routing.stop(); }
 });
 
+test('a key that was replaced while a message was arriving is worth nothing', async () => {
+  const got = []; const s = setup({ onSignal: (id, t) => got.push(t) }), a = await obsRow(s, { set: { method: 'live' } }), body = JSON.stringify({ sdp: ['v=0', 'o=- 1 2 IN IP4 1.2.3.4', 's=-', 't=0 0', 'm=audio 9 UDP/TLS/RTP/SAVPF 111', 'a=mid:0'].join('\r\n') + '\r\n' });
+  const held = (p, b, then) => new Promise(resolve => { const q = http.request({ host: '127.0.0.1', port: a.port, path: p, method: 'POST', agent: false, headers: { authorization: 'Bearer ' + a.key, 'content-type': 'application/json', 'content-length': b.length } }, r => { r.resume(); resolve(r.statusCode); }); q.on('error', () => resolve(0)); q.write(b.slice(0, 5)); setTimeout(async () => { await then(); q.end(b.slice(5)); }, 80); });
+  try {
+    assert.equal(await held('/api/route/signal', body, () => {}), 204, 'control'); assert.equal(got.length, 1); const l = listen(a.port, a.key); await l.opened;
+    assert.notEqual(await held('/api/route/signal', body, () => { s.routing.link(a.id); }), 204); assert.equal(got.length, 1); l.close();
+  } finally { await s.routing.stop(); }
+  const u = setup(), b = await obsRow(u); u.routing.offer(['sound-aaa']); try { const l = listen(b.port, b.key); await l.opened; await until(() => u.routing.status().rows[0].online); const text = JSON.stringify({ ready: 1, missed: ['sound-aaa'] }); const p = new Promise(resolve => { const q = http.request({ host: '127.0.0.1', port: b.port, path: '/api/route/status', method: 'POST', agent: false, headers: { authorization: 'Bearer ' + b.key, 'content-type': 'application/json', 'content-length': text.length } }, r => { r.resume(); resolve(r.statusCode); }); q.on('error', () => resolve(0)); q.write(text.slice(0, 5)); setTimeout(async () => { const k = keyOf(u.routing.link(b.id)), m = listen(b.port, k); await m.opened; setTimeout(() => m.close(), 400); q.end(text.slice(5)); }, 80); }); assert.notEqual(await p, 204); assert.equal(u.routing.status().rows[0].ready, 0); l.close(); } finally { await u.routing.stop(); }
+});
+
 test('settings from an older or edited file load safely', async () => {
   for (const bad of [null, 5, {}, { rows: 'x' }, { rows: [null, 5, { id: 1 }, { id: 'row-1', kind: 'phone' }, { id: 'row-2', kind: 'obs', volume: 'x', method: 'shell', where: 'internet', name: 5, on: 'yes', hash: 7 }] }]) {
     const routing = createRouting({ staticDir: '.', load: () => bad, save: () => {}, soundInfo: () => null, soundFile: () => null, port: 0 });

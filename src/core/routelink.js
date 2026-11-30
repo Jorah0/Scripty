@@ -118,7 +118,7 @@ function createRouteLink({ load, save, encrypt, decrypt, onEvent = () => {}, onS
   /** One connection, until it ends. The handshake proves both sides and encrypts everything; where: an address to try. */
   function listen(l, where) {
     return new Promise(resolve => {
-      let q, was = false, heard = Date.now(), buf = '', lists = { t: 0, n: 0 }, all = { t: 0, n: 0, bytes: 0 };
+      let q, was = false, heard = Date.now(), buf = '', lists = { t: 0, n: 0 }, all = { t: 0, n: 0, bytes: 0, signals: 0 };
       try { q = l.req = https.get({ ...secure(l), host: where.address, port: where.port, path: '/api/route/events' }); } catch { return resolve(false); }
       const watch = setInterval(() => { if (Date.now() - heard > silenceMs) q.destroy(); }, Math.min(500, silenceMs / 4));
       q.on('error', e => { if (!was && e.code === 'EPROTO') l.refused = true; });
@@ -131,7 +131,7 @@ function createRouteLink({ load, save, encrypt, decrypt, onEvent = () => {}, onS
         res.setEncoding('utf8');
         res.on('error', () => {});
         res.on('data', d => {
-          heard = Date.now(); if (heard - all.t >= 1000) all = { t: heard, n: 0, bytes: 0 };
+          heard = Date.now(); if (heard - all.t >= 1000) all = { t: heard, n: 0, bytes: 0, signals: 0 };
           if ((all.bytes += d.length) > 4 * MAX_LINE) return q.destroy();
           buf += d;
           const lines = buf.split('\n'); buf = lines.pop();
@@ -141,7 +141,7 @@ function createRouteLink({ load, save, encrypt, decrypt, onEvent = () => {}, onS
             let m = null; try { m = cleanMessage(JSON.parse(t)); } catch { continue; }
             if (!m) continue;
             if (m.type === 'config') { const now = Date.now(); if (now - lists.t >= 1000) lists = { t: now, n: 0 }; if (++lists.n > 20) return q.destroy(); l.sounds = m.sounds; }
-            if (m.type === 'signal') { m.sdp = rewriteSdp(m.sdp, peerAddresses(where.address)); if (!m.sdp) continue; }
+            if (m.type === 'signal') { if (++all.signals > 5) return q.destroy(); m.sdp = rewriteSdp(m.sdp, peerAddresses(where.address)); if (!m.sdp) continue; }
             if (m.type !== 'replaced') onEvent(l.id, m);
           }
         });
