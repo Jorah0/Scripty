@@ -93,7 +93,6 @@ const RATINGS = ['', 'Family-friendly', 'Teen', 'Mature'];
 const ACCENTS = { violet: ['#8b5cf6', '#ec4899'], blue: ['#3b82f6', '#06b6d4'], emerald: ['#10b981', '#84cc16'], amber: ['#f59e0b', '#ef4444'], rose: ['#f43f5e', '#f97316'] };
 const FONTS = { sans: ['Sans', 'var(--ui)'], serif: ['Serif', 'Georgia, Cambria, "Times New Roman", serif'], mono: ['Mono', '"Cascadia Code", Consolas, monospace'], courier: ['Courier (screenplay)', '"Courier Prime", "Courier New", Courier, monospace'] };
 const SPK_COLORS = ['#8b5cf6', '#ec4899', '#06b6d4', '#f59e0b', '#10b981', '#3b82f6', '#ef4444', '#84cc16', '#f97316', '#14b8a6'];
-const NON_SPOKEN = /^(VISUALS?|B-ROLL|BROLL|ON-SCREEN|ON SCREEN|TEXT|NOTES?|CAMERA|SHOT|OVERLAY|GRAPHICS?|CAPTION|SUPER|LOWER THIRD)\s*:/i;
 const STRATEGIES = {
   synthesize: ['Draft & Merge', 'Every AI writes a draft at the same time, then the lead AI merges the best parts into one script.'],
   relay: ['Relay', 'Outline → Draft → Critique → Polish. Each stage is handled by the AI you assign.'],
@@ -617,13 +616,13 @@ function cueMatch(label) {
   if (ov) { const s = state.sfxLib.find(x => x.id === ov) || K.BUILTIN_SOUNDS.find(x => x.id === ov); if (s) return s; }
   return K.matchSound(label, state.sfxLib, K.BUILTIN_SOUNDS);
 }
-function speechText(s) { return s.replace(K.PARENS, ' ').replace(/\[[^\]]*\]/g, ' ').replace(/[*_#>`~]/g, '').replace(/\s+/g, ' ').trim(); }
+function speechText(s) { return s.replace(K.PARENS, ' ').replace(K.BRACKETS, ' ').replace(/[*_#>`~]/g, '').replace(/\s+/g, ' ').trim(); }
 function fmtInline(s) { return esc(s).replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>').replace(K.PARENS, m => '<span class="paren">' + m + '</span>'); }
 /** Turn script text into rendered blocks and an ordered read sequence (speech, cues, pauses). */
 function buildPerform(text, interactive) {
   const seq = [], html = [], colors = {};
   const cueAt = K.parseCues(text).filter(c => c.kind !== 'pause').map((c, i) => ({ start: c.start, i, label: c.label })); // the order the cue deck uses
-  let ci = 0, current = null, bid = 0, cid = 0, pos = 0, after = 0, here = [], held = null; // a direction on its own line, for that character's next line
+  let ci = 0, at0 = 0, current = null, bid = 0, cid = 0, pos = 0, after = 0, here = [], held = null; // a direction on its own line, for that character's next line
   const next = () => (here.length ? here[0].i : after); // the first cue at or after this place in the text
   const color = n => colors[n] || (colors[n] = SPK_COLORS[ci++ % SPK_COLORS.length]);
   const chip = c => {
@@ -637,9 +636,11 @@ function buildPerform(text, interactive) {
       (c.kind === 'music' ? 'MUSIC' : 'SFX') + ': ' + esc(c.label) + (m ? ' <small>· ' + esc(m.name) + '</small>' : '') + '</span>';
   };
   for (const raw of text.split(/\r?\n/)) {
-    const line = raw.trim(), at = text.indexOf(raw, pos);
+    let line = raw.trim();
+    const at = text.indexOf(raw, pos);
     pos = at + raw.length;
-    here = cueAt.filter(c => c.start >= at && c.start < pos); after = cueAt.filter(c => c.start < pos).length;
+    here = []; for (; at0 < cueAt.length && cueAt[at0].start < pos; at0++) here.push(cueAt[at0]);
+    after = at0;
     if (!line) { current = null; held = null; continue; }
     if (/^#{1,6}\s/.test(line)) { html.push('<div class="blk blk-heading md">' + fmtInline(line.replace(/^#+\s*/, '')) + '</div>'); current = null; held = null; continue; }
     if (K.isHeading(line)) { html.push('<div class="blk blk-heading">' + esc(line) + '</div>'); current = null; held = null; continue; }
@@ -647,7 +648,10 @@ function buildPerform(text, interactive) {
     let rest = line;
     for (const c of cues.slice().reverse()) rest = rest.slice(0, c.start) + rest.slice(c.end);
     if (cues.length && !rest.replace(/[\s*_-]/g, '')) { html.push('<div class="blk blk-cue">' + cues.map(chip).join(' ') + '</div>'); continue; }
-    if (NON_SPOKEN.test(line)) { html.push('<div class="blk blk-visual">' + fmtInline(line) + '</div>'); continue; }
+    const own = list => html.push('<div class="blk blk-cue">' + list.map(chip).join(' ') + '</div>'), lead = K.leadCues(line);
+    if (cues.length && K.isHeading(K.bare(line))) { own(cues); html.push('<div class="blk blk-heading">' + esc(K.bare(line)) + '</div>'); current = null; held = null; continue; }
+    if (lead && (K.speakerOf(line.slice(lead)) || K.isNoteLine(line.slice(lead)))) { own(K.parseCues(line.slice(0, lead))); line = line.slice(lead).trim(); } // [SFX: rain] SAM: two
+    if (K.isNoteLine(K.bare(line))) { html.push('<div class="blk blk-visual">' + fmtInline(line) + '</div>'); continue; }
     if (K.isName(line)) { current = K.isName(line); held = null; continue; }
     if (K.isLabel(line)) { html.push('<div class="blk blk-visual">' + esc(line) + '</div>'); current = null; held = null; continue; }
     let speaker = current, body = line;
@@ -2636,6 +2640,17 @@ window.__scripty = {
       saver = keepSave; await openProjectObj(p1); ok(editor().value === keepText, 'and the script from before is back');
       await api.deleteProject(t1.id); await api.deleteProject(t2.id); $('#toasts').innerHTML = ''; }
     // a reply that is only reasoning replaces nothing, and is said
+    for (const [t, want] of [['SETTING: a dark room.\nTITLE: x\nvisual: y\nALEX: hi', 'ALEX:hi'], ['[SFX: rain] SAM: two three', 'sfx|SAM:two three'], ['[SFX: rain] INT. KITCHEN\nShe opens it.', 'sfx|NARRATOR:She opens it.'], ['BREATHE IN [PAUSE 4s]\nBREATHE OUT [PAUSE 4s]\nGood.', 'NARRATOR:BREATHE IN|pause|NARRATOR:BREATHE OUT|pause|NARRATOR:Good.'], ['ELENA\nNO [PAUSE 2s]\nI said no.', 'ELENA:NO|pause|ELENA:I said no.'], ['[SFX: rain] visual: a lake', 'sfx'], ['(' + 'a long direction '.repeat(99) + ') hello', 'NARRATOR:hello'], ['ELENA\nOne.\n[SFX: rain]\nTwo.', 'ELENA:One.|sfx|ELENA:Two.'], ['**ALEX:** One [SFX: door] two.', 'ALEX:One|sfx|ALEX:two.']]) {
+      const got = buildPerform(t, true).seq.map(x => x.type === 'speech' ? x.speaker + ':' + x.text : x.type).join('|'); ok(got === want, 'read aloud as the length panel counts it: ' + JSON.stringify([t, got])); }
+    { // whoever reads, and how much: the reader and the length panel agree on any script
+      const kinds = ['ALEX: Hello there.', 'Sam (softly): yes.', 'Remember: hi', 'ELENA', 'THE OLD TALL MAN', 'ELENA (V.O.)', 'ELENA [PAUSE]', 'Bye now.', 'VISUAL: a lake.', 'visual: a lake.', 'NOTES', 'SETTING: dark.', '[SFX: rain]', '**SFX:** rain', '[SFX: rain] SAM: two three', '[SFX: rain] INT. KITCHEN', '[SFX: rain] visual: a lake', '[SFX: x] NOTES', 'BREATHE IN [PAUSE 4s]', '[PAUSE] I AM HERE', 'One [SFX: door] two.', '(tired)', 'Well [PAUSE] visual: no', 'ALEX: One [SFX: door] two.', '## Part', 'SCENE 4', 'FADE OUT.', '', '小明：你好。', '**ALEX:** bold'];
+      let n = 5, wrong = 0; const rnd = k => { n = (n * 1103515245 + 12345) % 2147483648; return Math.floor(n / 65536) % k; };
+      for (let i = 0; i < 3000 && wrong < 3; i++) {
+        const t = Array.from({ length: 1 + rnd(6) }, () => kinds[rnd(kinds.length)]).join('\n'), a = K.analyzeScript(t, 150), who = {}; let all = 0;
+        for (const x of buildPerform(t, false).seq) if (x.type === 'speech') { const w = K.countWords(x.text); all += w; if (x.speaker !== 'NARRATOR' && w) who[x.speaker] = (who[x.speaker] || 0) + w; }
+        const s = o => JSON.stringify(Object.entries(o).sort()); if (all !== a.spokenWords || s(who) !== s(a.speakers)) { wrong++; ok(false, 'reader and panel differ: ' + JSON.stringify([t, who, a.speakers, all, a.spokenWords])); }
+      } }
+    { const big = ('ALEX: One line of it.\n[SFX: rain]\n').repeat(8000), t = performance.now(), n = buildPerform(big, false).seq.length; ok(n === 16000 && performance.now() - t < 4000, 'a long script is laid out in time: ' + Math.round(performance.now() - t) + ' ms'); }
     { const text0 = editor().value, ollama = { ...state.providers.ollama }, real = askAI, r = { id: uid(), lanes: [] };
       for (const [t, want] of [['<think>a</think>\nALEX: hi', 'ALEX: hi'], ['<think>a', null], ['<think>a</think>', null]]) {
         askAI = async () => ({ text: t, stop: 'stop', dropped: [] }); const l = addLane(r, { provider: 'ollama', model: 'm' }), got = await runLane(r, l, { system: '', user: '' });

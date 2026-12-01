@@ -6,6 +6,7 @@
 const assert = require('assert/strict');
 const fs = require('fs');
 const os = require('os');
+const http = require('http');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const { createRemote } = require('../src/core/remote.js');
@@ -30,7 +31,7 @@ async function until(fn, what, ms = 30000) {
 // The on-screen UI (native views and the WebView's page, via accessibility) as { label, x, y } nodes.
 function screen() {
   adb('shell', 'rm', '-f', '/sdcard/ui.xml'); // a failed dump must not leave the previous screen to match against
-  adb('shell', 'uiautomator', 'dump', '/sdcard/ui.xml');
+  try { adb('shell', 'uiautomator', 'dump', '/sdcard/ui.xml'); } catch { return []; } // Android could not look just now (an animation, a restart of its own): ask again
   const xml = adb('exec-out', 'cat', '/sdcard/ui.xml');
   return [...xml.matchAll(/<node [^>]*>/g)].map(([n]) => {
     const get = k => ((n.match(new RegExp(' ' + k + '="([^"]*)"')) || [])[1] || '').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>');
@@ -80,6 +81,20 @@ async function main() {
       await find(new RegExp(host.replace(/\./g, '\\.')));
     });
     await step('Connect reopens the remote, still linked', async () => { await tap(/^Connect \|/); await find(/Emulator e2e|Projects/); });
+    // After a recreation uiautomator's view of the page stays behind what is drawn in about 4 of 10 cases, so these steps go by what reaches the PC.
+    await step('recreated by Android, it stays linked and works, with one connection and the same code', async () => {
+      await tap(/Control/);
+      const code = remote.status().code, save = await find(/Save snapshot/);
+      for (const night of ['yes', 'no']) { // a change the app does not handle itself
+        adb('shell', 'cmd', 'uimode', 'night', night);
+        await wait(4000);
+        await until(() => remote.status().clients === 1, 'one open connection, not ' + remote.status().clients);
+        commands.length = 0;
+        await until(async () => { adb('shell', 'input', 'tap', save.x, save.y); await wait(500); return commands.includes('snapshot'); }, 'a tap after being recreated');
+      }
+      assert.equal(devices.length, 1);
+      assert.equal(remote.status().code, code, 'opening the old link again counted as guessing');
+    });
     await step('relaunch remembers the PC and stays linked', async () => {
       adb('shell', 'am', 'force-stop', 'app.scripty.remote');
       await until(() => !remote.status().online.length, 'connection closed by force-stop');
@@ -94,11 +109,35 @@ async function main() {
       await until(() => devices.length === 1, 'device linked by code');
       await find(/Emulator e2e|Save snapshot/);
     });
+    await step('recreated after changing to another PC, it stays with that PC', async () => {
+      let asked = 0;
+      const other = http.createServer((q, r) => { if (q.url === '/') asked++; r.end('<!doctype html><h1>Other PC</h1>'); });
+      await new Promise(r => other.listen(0, '0.0.0.0', r));
+      try {
+        adb('shell', 'am', 'start', '-W', '-a', 'android.intent.action.VIEW', '-d', "'http://" + host + '/?pair=' + remote.status().pairToken + "'", '-n', 'app.scripty.remote/.MainActivity');
+        await until(() => remote.status().online.length, 'the scanned link opened');
+        await wait(2000);
+        await until(async () => { adb('shell', 'input', 'keyevent', 4); await wait(1500); return screen().some(n => /PC address/.test(n.label)); }, 'the connect screen');
+        await tap(/10\.0\.2\.2:\d+/);
+        adb('shell', 'input', 'keyevent', 123);
+        for (let i = 0; i < 24; i++) adb('shell', 'input', 'keyevent', 67);
+        adb('shell', 'input', 'text', '10.0.2.2:' + other.address().port);
+        adb('shell', 'input', 'keyevent', 66);
+        await until(() => asked && !remote.status().online.length, 'the other PC is asked for its page');
+        const before = asked;
+        adb('shell', 'cmd', 'uimode', 'night', 'yes');
+        await until(() => asked > before || remote.status().online.length, 'the recreated app asks for a page');
+        await wait(2000);
+        assert.equal(remote.status().online.length, 0, 'it went back to the first PC');
+        assert.ok(asked > before);
+      } finally { other.closeAllConnections(); other.close(); }
+    });
     console.log('\nAndroid e2e passed: ' + steps.length + ' checks on the real APK.');
   } catch (e) {
     if (serial) {
       const shot = path.join(os.tmpdir(), 'scripty-android-e2e-failure.png');
-      try { fs.writeFileSync(shot, execFileSync(ADB, ['-s', serial, 'exec-out', 'screencap', '-p'])); console.error('\nScreenshot of the failure: ' + shot); } catch { /* no screenshot */ }
+      try { fs.writeFileSync(shot, execFileSync(ADB, ['-s', serial, 'exec-out', 'screencap', '-p'])); console.error('\nScreenshot of the failure: ' + shot); } catch (err) { console.error('No screenshot: ' + err.message); }
+      try { console.error('On screen: ' + screen().map(n => n.label).filter(l => /[^ |]/.test(l)).join('; ').slice(0, 600)); } catch (err) { console.error('No view of the screen: ' + err.message); }
     }
     console.error('\nFAILED: ' + e.message);
     process.exitCode = 1;

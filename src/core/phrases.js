@@ -56,7 +56,7 @@
 
   /** The phrases in a reply, however the model dressed it up. unfinished: the reply was cut, so its last line may be half a phrase. */
   function parse(reply, max, unfinished) {
-    let t = String(reply || '').replace(/<think>[\s\S]*?(<\/think>|$)/gi, '').replace(/^[\s\S]*<\/think>/i, '');
+    let t = String(reply || '').replace(/<think>[\s\S]*?(<\/think>|$)/gi, '').replace(/^[\s\S]*<\/think>/i, ''); // wider than for a script: no phrase holds these marks
     if (unfinished) t = t.slice(0, t.lastIndexOf('\n') + 1);
     const out = [], seen = new Set();
     for (let l of t.split(/\r?\n/)) {

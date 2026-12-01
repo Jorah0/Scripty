@@ -42,7 +42,7 @@ VISUAL: B-roll of the city at night     ← visual note (not counted as spoken)
 
 ## Install and run
 
-- **Use the app:** run `dist\Scripty Setup 1.1.0.exe` (installer with Start-menu and desktop shortcuts) or `dist\Scripty-Portable-1.1.0.exe` (no install).
+- **Use the app:** run `dist\Scripty Setup 1.1.1.exe` (installer with Start-menu and desktop shortcuts) or `dist\Scripty-Portable-1.1.1.exe` (no install).
 - **Connect an AI:** open the **AI** page (left rail), paste an API key, then press **Models** and **Test**. Keys are encrypted with Windows DPAPI. Keys in environment variables such as `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY` are picked up automatically.
 - **Free and local:** install [Ollama](https://ollama.com), run `ollama pull llama3.2`, and choose Ollama.
 
@@ -58,12 +58,12 @@ VISUAL: B-roll of the city at night     ← visual note (not counted as spoken)
 
 ## Android app (Scripty Remote)
 
-- **Install:** on the PC open **Remote**, switch it on, and scan the **Android app** QR code with the phone. You can also copy `dist\Scripty-Remote-1.1.0.apk` to the phone. Allow "install unknown apps" when Android asks.
+- **Install:** on the PC open **Remote**, switch it on, and scan the **Android app** QR code with the phone. You can also copy `dist\Scripty-Remote-1.1.1.apk` to the phone. Allow "install unknown apps" when Android asks.
 - **Link:** open Scripty Remote and type the PC address, or scan the pairing QR with the camera and choose *Open with Scripty Remote*.
 - **Update over the link:** only when the phone's version differs from the one bundled with Scripty, the device shows **Update app** on the Remote page. That pushes the update to that phone only. The phone downloads it from the PC, checks its SHA-256, package name and signature, installs it and reopens itself. The first update asks for one confirmation tap. On Android 12+ later updates need no tap. If Android blocks the automatic reopen, a "tap to open" notification appears.
 - **Windows app:** it changes only when you launch the Setup `.exe`. While working on the source, the automatic rebuild runs only when the version in `package.json` differs from the mobile app's; `npm run dist` builds by hand.
 - **Try it without a phone:** `npm run emulator` boots an Android 14 phone emulator (installed once, about 1.5 GB), installs the APK and opens it. In the emulator this PC is `10.0.2.2`, so link it with `10.0.2.2:47830` and the 6-digit code.
-- **Test it:** `npm run test:android` runs the real APK in a headless emulator against a real Remote Link server: QR deep link, app version, live state, tapping a control, the app bridge, Back to the connect screen, relaunch, unlink, and re-linking by code. Add `-- --show` to watch.
+- **Test it:** `npm run test:android` runs the real APK in a headless emulator against a real Remote Link server: QR deep link, app version, live state, tapping a control, the app bridge, Back to the connect screen, relaunch, unlink, re-linking by code, and being recreated by Android (still linked, and still with the PC you changed to). Add `-- --show` to watch.
 - **Build:** `npm run android` (output `android\dist\`), then `npm run dist` to bundle it. The signing key lives in `android\keystore\`, which is git-ignored. **Back it up.** Every future update must be signed with the same key.
 
 ## Develop
@@ -72,9 +72,20 @@ VISUAL: B-roll of the city at night     ← visual note (not counted as spoken)
 npm install
 npm start          # run the app
 npm run verify     # unit tests + launch self-check (must pass)
-npm run icon       # re-render the logo (Python + Pillow)
+npm run icon       # re-render every icon from one drawing (Python + Pillow)
+npm run cert       # make this PC's code-signing certificate (once)
 npm run dist       # build the installer and portable exe into dist/
 ```
+
+### Signing the Windows app
+
+- **This PC's own certificate:** `npm run cert` makes it once (self-signed, 5 years) and writes its public part to `dist\Scripty-certificate.cer`. The private key stays in your Windows account and cannot be exported. Every `npm run dist` then signs the app, the uninstaller, the Setup and the Portable `.exe`. Without a certificate the build still works and says **NOT SIGNED**.
+- **What that proves:** that a file is unchanged since it was signed here, but only if the signature's thumbprint is the one `npm run cert` printed. The name proves nothing: anyone can make a certificate called Scripty. Windows does not know the publisher, so other PCs still warn. Nothing is added to a trusted list. Adding the `.cer` to your own *Trusted Root Certification Authorities* makes your PC trust everything signed with this key, and any program running as you can sign with it, so do it only on a PC that is yours, if at all, and never ask other people to.
+- **A public certificate** names you as the publisher. A certificate authority has to check your identity, and it costs money.
+  - *Certificate in the Windows store* (a USB token or a vendor's cloud key): set `SCRIPTY_SIGN_SHA1` to its thumbprint and run `npm run dist`. Files are timestamped, and the build stops if that certificate is missing or the result is not valid. A `.pfx` goes into the store first: `CSC_LINK` and electron-builder's own certificate options are refused, so a build is never signed with another certificate than the one you named.
+  - *Microsoft Artifact Signing* (Azure): open to individual developers in the United States and Canada, and to organizations in more countries. It needs a paid Azure subscription. Register `Microsoft.CodeSigning`, create a signing account, get the role *Artifact Signing Identity Verifier*, complete the identity check in the portal (1 to 30 business days), create a *Public Trust* certificate profile, and give the app that signs the role *Artifact Signing Certificate Profile Signer*. Then in `package.json` replace `signtoolOptions` with `"azureSignOptions": { "publisherName", "endpoint", "codeSigningAccountName", "certificateProfileName" }`, and set `AZURE_TENANT_ID`, `AZURE_CLIENT_ID` and `AZURE_CLIENT_SECRET` in the environment, never in a file here.
+  - Either way SmartScreen can still warn at first. Its reputation builds up with downloads.
+- **Android** has its own key (above). It stays as it is: a phone updates only to an app signed with the same key.
 
 `node --test` covers the core logic (length math, prompts, cue parsing, sound matching, provider requests and stream parsing). `electron . --smoke` launches the real app, runs an in-app self-test across every view, and fails on any console error. Add `--shot=<dir>` to save screenshots.
 

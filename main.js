@@ -600,6 +600,35 @@ async function smokeRemote(errors) {
       }
     }
     await win.webContents.executeJavaScript('setEditorMode("edit")');
+    // Android recreates the app while a scanned link is being answered, and opens the same link again.
+    const on = async () => { for (let i = 0; i < 30; i++) { if (await page('!!token && !document.getElementById("app").classList.contains("hidden")')) return true; await wait(100); } return false; };
+    const page = s => phone.webContents.executeJavaScript(s), used = st.pairToken, n = () => remote.status().devices.length, code = remote.status().code;
+    for (let i = 0; i < 6; i++) { await phone.loadURL(base + '?pair=' + encodeURIComponent(used)); if (!(await on())) errors.push('remote: a linked phone that opens its old link again is not linked any more'); }
+    if (remote.status().code !== code || n() !== 1) errors.push('remote: opening an old link again counted as guessing codes, or linked the phone twice');
+    await page('window.__sent = null; window.fetch = (u, o) => { if (u !== "/api/pair") return Promise.resolve({ ok: false, status: 401 }); window.__sent = [JSON.parse(o.body).token, store.get("scripty.pending")]; return new Promise(() => {}); }; token = null; store.del("scripty.token"); pair({ code: "000000" }); true');
+    const [sent, kept] = (await page('window.__sent')) || []; if (!/^[\w-]{43}$/.test(sent || '') || kept !== sent) errors.push('remote: the phone does not keep its key before it sends it');
+    const again = remote.status().pairToken; await fetch(base + 'api/pair', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ pairToken: again, name: 'Phone', token: sent }) });
+    const code2 = remote.status().code; await phone.loadURL(base + '?pair=' + encodeURIComponent(again)); // the answer never came
+    if (!(await on()) || await page('token') !== sent || await page('store.get("scripty.pending")') !== null || remote.status().code !== code2) errors.push('remote: a phone that missed the answer to its link is not linked');
+    // what a phone does with each answer to its link
+    await page(`window.answers = async (pairing, state) => { const real = window.fetch; let body = null; window.fetch = (u, o) => { const a = u === "/api/pair" ? (body = JSON.parse(o.body), pairing) : state.length > 1 ? state.shift() : state[0];
+      return a ? Promise.resolve({ ok: a[0] === 200, status: a[0], json: async () => a[1] || {} }) : Promise.reject(new TypeError("Failed to fetch")); };
+      store.set("scripty.pending", "p".repeat(43)); token = null; store.del("scripty.token"); store.del("scripty.link"); let err = ""; try { await pair({ pairToken: "L" }); } catch (e) { err = e.message; } window.fetch = real; return [token, store.get("scripty.pending"), store.get("scripty.link"), err]; }; true`);
+    const P = 'p'.repeat(43), answer = async (what, a, s, want) => { const r = await page('answers(' + JSON.stringify(a) + ',' + JSON.stringify(s) + ')'); want.forEach((w, i) => { if (w instanceof RegExp ? !w.test(r[i]) : r[i] !== w) errors.push('remote: ' + what + ': ' + JSON.stringify(r)); }); };
+    await answer('a lost answer, the desktop has linked it', null, [null, [200]], [P, null, null, '']);
+    await answer('the desktop out of reach', null, [null], [null, P, null, /reach/]);
+    await answer('a refused code', [403, { error: 'No.' }], [[401]], [null, null, 'L', 'No.']);
+    await answer('a used code of a linked phone', [403], [[200]], [P, null, 'L', '']);
+    await answer('pairing locked', [429, { error: 'Locked.' }], [[401]], [null, null, null, 'Locked.']);
+    await answer('a desktop that made its own key', [200, { token: 'own' }], [[401]], ['own', null, 'L', '']);
+    // unlinked on the desktop, its used link does not count as guessing; unlinked on the phone, it stays unlinked
+    await phone.loadURL(base + '?pair=' + encodeURIComponent(remote.status().pairToken)); if (!(await on())) errors.push('remote: a fresh link does not link');
+    const spent = await page('store.get("scripty.link")'); remote.revoke(remote.status().devices.pop().id); await page('store.del("scripty.token")'); const code3 = remote.status().code, off = () => page('!token && document.getElementById("app").classList.contains("hidden")');
+    for (let i = 0; i < 6; i++) { await phone.loadURL(base + '?pair=' + encodeURIComponent(spent)); await wait(150); }
+    if (!spent || remote.status().code !== code3 || !(await off())) errors.push('remote: the used link of an unlinked phone counts as guessing codes');
+    await page('store.set("scripty.pending", "p".repeat(43)); document.getElementById("unlink") ? 0 : (tab = "projects", showTab("projects")); document.getElementById("unlink").click(); true');
+    if (await page('store.get("scripty.pending")') !== null) errors.push('remote: Unlink on the phone can undo itself');
+    if (await page('/class="hd"/.test(renderScript("SCENE 4")) && /class="hd"/.test(renderScript("FADE OUT.")) && !/class="hd"/.test(renderScript("ALEX: hi"))') !== true) errors.push('remote: headings on the phone');
   } catch (e) { errors.push('remote e2e: ' + e.message); }
   finally { if (phone && !phone.isDestroyed()) phone.destroy(); }
 }

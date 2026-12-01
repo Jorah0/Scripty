@@ -43,7 +43,7 @@ import java.util.regex.Pattern;
  * stays in step with the desktop version automatically.
  */
 public class MainActivity extends Activity {
-    private static final String PREFS = "scripty", KEY_SERVER = "server";
+    private static final String PREFS = "scripty", KEY_SERVER = "server", KEY_LEFT = "left";
     private static final int DEFAULT_PORT = 47830;
     private static final Pattern HOST = Pattern.compile("^[A-Za-z0-9.-]{1,253}(:\\d{1,5})?$");
 
@@ -112,7 +112,7 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         current = new WeakReference<>(this);
-        justUpdated = getIntent() != null && getIntent().getBooleanExtra(EXTRA_UPDATED, false);
+        justUpdated = state == null && getIntent() != null && getIntent().getBooleanExtra(EXTRA_UPDATED, false);
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         if (nm != null) nm.cancel(UpdatedReceiver.NOTIFICATION_ID);
         FrameLayout root = new FrameLayout(this);
@@ -124,9 +124,21 @@ public class MainActivity extends Activity {
         setContentView(root);
 
         server = prefs().getString(KEY_SERVER, null);
-        if (!openFromIntent(getIntent())) {
+        // Android starts a recreated app with the link it was opened with. Not if the user has gone to another PC since.
+        boolean again = state != null || (getIntent() != null && (getIntent().getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0);
+        boolean left = again && getIntent() != null && getIntent().getDataString() != null && getIntent().getDataString().equals(prefs().getString(KEY_LEFT, null));
+        if (left || !openFromIntent(getIntent())) {
             if (server != null) load(server); else showConnect("");
         }
+    }
+
+    /** Android recreates the app for changes it does not handle (dark mode, text size, a resource update right after the first
+        start). The old page would stay connected, unseen, and play sounds. */
+    @Override
+    protected void onDestroy() {
+        ((FrameLayout) web.getParent()).removeView(web);
+        web.destroy();
+        super.onDestroy();
     }
 
     @Override
@@ -134,6 +146,7 @@ public class MainActivity extends Activity {
         super.onNewIntent(intent);
         setIntent(intent);
         if (intent.getBooleanExtra(EXTRA_UPDATED, false)) { justUpdated = true; if (server != null) load(server); return; }
+        if (intent.getData() != null) prefs().edit().remove(KEY_LEFT).apply(); // scanned again; tapping the app's icon is not that
         openFromIntent(intent);
     }
 
@@ -293,6 +306,7 @@ public class MainActivity extends Activity {
         String base = normalize(address.getText().toString());
         if (base == null) { message.setText("Enter the address shown on the PC, like 192.168.1.20:47830"); return; }
         message.setText("");
+        if (getIntent() != null && getIntent().getData() != null) prefs().edit().putString(KEY_LEFT, getIntent().getDataString()).apply();
         saveServer(base);
         load(base);
     }

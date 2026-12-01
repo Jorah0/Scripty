@@ -28,11 +28,23 @@ function showPair(msg) {
   $('#pair-msg').textContent = msg || '';
   if (!$('#pair-name').value) $('#pair-name').value = deviceName();
 }
+/** true, false, or null when the desktop did not answer. */
+const isLinked = key => fetch('/api/state', { headers: { authorization: 'Bearer ' + key } }).then(r => r.ok ? true : r.status === 401 ? false : null, () => null);
+function keep(key) { token = key; store.set('scripty.token', key); store.del('scripty.pending'); }
+/** The key is kept before it is sent: Android can recreate the app before the answer arrives, and the desktop has linked it by then. */
 async function pair(body) {
-  const r = await fetch('/api/pair', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...body, name: $('#pair-name').value || deviceName() }) });
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error || 'Linking failed');
-  token = j.token; store.set('scripty.token', token);
+  const key = store.get('scripty.pending') || btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '');
+  store.set('scripty.pending', key);
+  const r = await fetch('/api/pair', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...body, name: $('#pair-name').value || deviceName(), token: key }) }).catch(() => null);
+  const j = r ? await r.json().catch(() => ({})) : {};
+  if (body.pairToken && r && (r.ok || r.status === 403)) store.set('scripty.link', body.pairToken); // used up
+  if (!r || !r.ok) {
+    let linked = await isLinked(key); // the answer may be all that got lost
+    for (let i = 0; linked === null && i < 3; i++) { await new Promise(f => setTimeout(f, 700)); linked = await isLinked(key); }
+    if (linked === false && r) store.del('scripty.pending'); // refused: nobody is ever to have this key
+    if (!linked) throw new Error(j.error || (r ? 'Linking failed.' : 'Could not reach Scripty on the PC.'));
+  }
+  keep(r && r.ok && j.token || key);
 }
 function unlinked(msg) {
   store.del('scripty.token'); token = null;
@@ -185,7 +197,7 @@ function renderScript(text) {
   return text.split(/\r?\n/).map(raw => {
     const line = raw.trim();
     if (!line) return '';
-    if (/^#{1,6}\s/.test(line) || /^(INT[./ ]|EXT[./ ])/i.test(line)) return '<div class="hd">' + esc(line.replace(/^#+\s*/, '')) + '</div>';
+    if (K.isHeading(line)) return '<div class="hd">' + esc(line.replace(/^#+\s*/, '')) + '</div>';
     let out = '', last = 0;
     for (const c of K.parseCues(line)) {
       out += fmtText(line.slice(last, c.start));
@@ -262,7 +274,7 @@ document.addEventListener('click', e => {
     case 'p-new': return cmd('new-project', { k: $('#p-type').value });
     case 'check-update': return checkAppUpdate();
     case 'upd-close': return $('#upd').classList.add('hidden');
-    case 'unlink': return unlinked('Unlinked. Enter a new code from the desktop to link again.');
+    case 'unlink': store.del('scripty.pending'); return unlinked('Unlinked. Enter a new code from the desktop to link again.');
     case 'b-local-pr': return openLocalPrompter();
     case 'pr-play': return toggleLocalPrompter();
     case 'pr-slow': lp.speed = Math.max(5, lp.speed - 5); $('#pr-speed').textContent = lp.speed; return;
@@ -279,10 +291,12 @@ if (/Android/i.test(navigator.userAgent) && !/ScriptyRemoteApp/.test(navigator.u
 }
 (async function boot() {
   const qrToken = new URLSearchParams(location.search).get('pair');
-  if (qrToken) {
-    history.replaceState(null, '', '/'); // keep the one-time link out of history
+  if (qrToken) history.replaceState(null, '', '/'); // keep the one-time link out of history
+  // Linked already: a link the app was opened with before is used up, and trying it again would count as guessing.
+  if (qrToken || !token) for (const key of [store.get('scripty.pending'), token]) if (key && await isLinked(key)) { keep(key); return connect(); }
+  if (qrToken && qrToken !== store.get('scripty.link')) {
     try { $('#pair-name').value = deviceName(); await pair({ pairToken: qrToken }); toast('Linked!'); }
-    catch (err) { if (!token) return showPair(err.message + ' Ask for a new code on the desktop.'); }
+    catch (err) { token = token || store.get('scripty.token'); /* another page linked meanwhile */ if (!token) return showPair(err.message + ' Ask for a new code on the desktop.'); }
   }
   if (token) connect(); else showPair();
 })();

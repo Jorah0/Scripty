@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Written by build/make_icon.py -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <group android:translateX="22" android:translateY="22">
+        <path android:pathData="M39.24 22.01A8.2 6.8 0 1 0 32 32A8.2 6.8 0 1 1 24.76 41.99" android:strokeColor="#FFFFFF" android:strokeWidth="6.2" android:strokeLineCap="round" />
+        <path android:pathData="M8.5 29.65V34.35" android:strokeColor="#FFFFFF" android:strokeWidth="3.8" android:strokeLineCap="round" />
+        <path android:pathData="M15 25.4V38.6" android:strokeColor="#FFFFFF" android:strokeWidth="3.8" android:strokeLineCap="round" />
+        <path android:pathData="M49 25.4V38.6" android:strokeColor="#FFFFFF" android:strokeWidth="3.8" android:strokeLineCap="round" />
+        <path android:pathData="M55.5 29.65V34.35" android:strokeColor="#FFFFFF" android:strokeWidth="3.8" android:strokeLineCap="round" />
+    </group>
+</vector>

@@ -27,7 +27,7 @@ test('junk options fall back, good ones stay', () => {
 test('a reply is read however it is dressed up', () => {
   for (const [r, want] of [
     ['Good girl.\nWell done.', ['Good girl.', 'Well done.']], ['Here are 2:\r\n\r\n1. "One."\r\n2) “Two.”', ['One.', 'Two.']], ['- **Bold**\n• dot\n* star\n(3) paren', ['Bold', 'dot', 'star', 'paren']],
-    ['## Gentle\n```\nA\n```\n---\nB', ['A', 'B']], ['<think>plan\nmore</think>\nReal.', ['Real.']], ['<think>still thinking\nand', []], ['reasoning first\nmore\n</think>\nReal.', ['Real.']], ['Same.\nsame.\nOther.', ['Same.', 'Other.']],
+    ['## Gentle\n```\nA\n```\n---\nB', ['A', 'B']], ['<think>plan\nmore</think>\nReal.', ['Real.']], ['<think>still thinking\nand', []], ['reasoning first\nmore\n</think>\nReal.', ['Real.']], ['They want two.</think>Good girl.\nWell done.', ['Good girl.', 'Well done.']], ['Sure!\n<think>plan it</think>\nGood girl.', ['Sure!', 'Good girl.']], ['Same.\nsame.\nOther.', ['Same.', 'Other.']],
     ['3 times I said no.', ['3 times I said no.']], ['*whispers* come here', ['*whispers* come here']], ['"Yes," they said, "now"', ['"Yes," they said, "now"']], ['2024. What a year.', ['2024. What a year.']], ['おやすみ。', ['おやすみ。']], ['…\n!!!', []], ['', []], [null, []],
   ]) assert.deepEqual(Ph.parse(r, 20), want, JSON.stringify(r));
   assert.equal(Ph.parse('a\nb\nc\nd', 3).length, 3);

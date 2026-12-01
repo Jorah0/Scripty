@@ -192,9 +192,9 @@
   // ---------- cues ----------
   const CUE_WORDS = 'SFX|SOUND|FX|MUSIC|AMBIENCE|AMBIENT|PAUSE|BEAT|BREATH';
   const CUE_RE = new RegExp(
-    '\\[\\s*(' + CUE_WORDS + ')\\b\\s*[:\\-\\u2013]?\\s*([^\\]]*)\\]' +
-    '|\\(\\s*(SFX|SOUND|FX|MUSIC|AMBIENCE)\\b\\s*[:\\-\\u2013]\\s*([^)]*)\\)' +
-    '|\\{\\s*(SFX|SOUND|FX|MUSIC|AMBIENCE)\\b\\s*[:\\-\\u2013]?\\s*([^}]*)\\}' +
+    '\\[\\s*(' + CUE_WORDS + ')\\b\\s*[:\\-\\u2013]?\\s*([^\\]]{0,4000})\\]' + // a limit: without one, a file of open cues is searched to its end for each
+    '|\\(\\s*(SFX|SOUND|FX|MUSIC|AMBIENCE)\\b\\s*[:\\-\\u2013]\\s*([^)]{0,4000})\\)' +
+    '|\\{\\s*(SFX|SOUND|FX|MUSIC|AMBIENCE)\\b\\s*[:\\-\\u2013]?\\s*([^}]{0,4000})\\}' +
     '|\\*\\*\\s*(SFX|SOUND|MUSIC)\\s*:\\s*\\*\\*\\s*([^\\n\\[({]*)', 'gi');
 
   function cueKind(word) {
@@ -293,8 +293,11 @@
   // A name starts with a capital, in any alphabet that has them, or with a letter of one that has none.
   // ’ only where a name has it (O’Brien), and the colon of a time (5:30) ends no name.
   const SPEAKER_RE = /^(?:\*\*)?([\p{Lu}\p{Lo}](?:[\p{L}\p{M}\p{N}'.\-・ ]|’(?=\p{Lu})){0,28}?)(?:\s*[(（]([^)）]*)[)）])?(?:\*\*)?\s*[:：](?!(?<=\d[:：])\d)/u;
-  const NAME_RE = /^(\p{Lu}[\p{Lu}\p{M}\p{N}'’.\- ]{1,28})(?:\s{0,8}\([^()]*\))?$/u;
-  const PARENS = /\([^)]*\)|（[^）]*）/g; // directions are never spoken
+  const NAME_RE = /^(\p{Lu}[\p{Lu}\p{M}\p{N}'’.\- ]{1,28})(?:\s{0,8}\([^()]*\)){0,2}$/u;
+  // Directions, [cues] and {notes} are never spoken. For text.replace(PARENS, ...): looks no further than the last closing bracket, or a file of
+  // open ones would be searched to its end for each.
+  const pairs = list => ({ [Symbol.replace]: (s, r) => list.reduce((t, [re, end]) => { const n = t.lastIndexOf(end) + 1; return t.slice(0, n).replace(re, r) + t.slice(n); }, String(s)) });
+  const ROUND = [[/\([^)]*\)/g, ')'], [/（[^）]*）/g, '）']], SQUARE = [[/\[[^\]]*\]/g, ']'], [/\{[^}]*\}/g, '}']], PARENS = pairs(ROUND), BRACKETS = pairs(SQUARE), UNSPOKEN = pairs([...ROUND, ...SQUARE]);
   const UNSPACED = /[\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Thai}\p{sc=Lao}\p{sc=Khmer}\p{sc=Myanmar}]/u; // written without spaces between words
   const WORDS = new Intl.Segmenter(undefined, { granularity: 'word' });
 
@@ -302,6 +305,11 @@
   const isHeading = line => HEADING_RE.test(line.trim()) || CAPS_HEADING.test(line.trim());
   /** A label on a line of its own, such as NOTES: nobody's name, and never read aloud. */
   const isLabel = line => isNote(line) && !/\p{Ll}/u.test(line);
+  /** A line for the production, such as "VISUAL: a lake", in any case: never read aloud. */
+  function isNoteLine(line) { const m = speakerOf(line); return isNote(m ? m.name : (/^\s*([a-z][a-z -]{0,20}):/i.exec(line) || ['', ''])[1]); }
+  /** A line without its cues, and how much of it the cues it starts with take up. */
+  const bare = line => line.replace(CUE_RE, ' ').trim();
+  function leadCues(line) { let n = 0; for (const c of parseCues(line)) { if (line.slice(n, c.start).trim()) break; n = c.end; } return n; }
   /** The name on a line of its own above its dialogue, or ''. */
   function isName(line) { const m = NAME_RE.exec(line.trim()); return m && m[1].trim().split(/\s+/).length <= 4 && !isNote(m[1]) ? m[1].trim() : ''; }
   /** "NAME (direction): text", or null. One rule for the length panel, the readers, the prompter, the exports and the phone. */
@@ -350,19 +358,19 @@
     const spokenParts = [];
     for (const c of cues) if (c.kind === 'pause') pauseSeconds += c.seconds || 0;
     for (const raw of text.split(/\r?\n/)) {
-      let line = raw.replace(CUE_RE, ' ').trim();
-      if (!line) { current = null; continue; }
+      let line = bare(raw);
+      if (!line) { if (!raw.trim()) current = null; continue; } // a cue on its own line does not end what is said
       if (isHeading(line)) { scenes++; current = null; continue; }
-      const caps = isName(line);
+      const caps = line === raw.trim() && isName(line); // with a cue it is something said: BREATHE IN [PAUSE 4s]
       if (caps) { current = caps; continue; }
-      if (isLabel(line)) { current = null; continue; }
+      if (line === raw.trim() && isLabel(line)) { current = null; continue; }
+      if (isNoteLine(line)) continue;
       let speaker = current;
-      const sp = speakerOf(line);
+      const sp = speakerOf(raw.trim().slice(leadCues(raw.trim()))); // a name is not read across a cue
       if (sp) {
-        if (isNote(sp.name)) continue;
-        speaker = sp.name; line = sp.text;
+        speaker = sp.name; line = bare(sp.text);
       }
-      line = line.replace(PARENS, ' ').replace(/\[[^\]]*\]/g, ' ').replace(/\{[^}]*\}/g, ' ')
+      line = line.replace(PARENS, ' ').replace(BRACKETS, ' ')
         .replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, ' ').replace(/[*_>#`~|]/g, ' ').replace(/^\s*[-•]\s+/, '');
       const n = countWords(line);
       if (!n) continue;
@@ -371,7 +379,7 @@
       if (speaker) speakers[speaker] = (speakers[speaker] || 0) + n;
     }
     const spoken = spokenParts.join(' ');
-    const sentences = Math.max(1, (spoken.match(/[.!?]+(\s|$)|[。！？؟।]+/g) || []).length);
+    const sentences = Math.max(1, (spoken.match(/[.!?](?:\s|$)|[。！？؟।]+/g) || []).length);
     const wordList = spoken.match(/[A-Za-z']+/g) || [];
     const syl = wordList.reduce((a, w) => a + syllables(w), 0);
     const flesch = wordList.length > spokenWords / 2 ? Math.round(206.835 - 1.015 * (wordList.length / sentences) - 84.6 * (syl / wordList.length)) : spokenWords ? null : 0; // the formula knows only Latin letters
@@ -402,7 +410,7 @@
   // ---------- paced reader ----------
   /** Words said aloud, as offsets into the text. (directions), [cues] and {notes} are not spoken. */
   function spokenWords(text) {
-    const s = String(text == null ? '' : text).replace(/\([^)]*\)|（[^）]*）|\[[^\]]*\]|\{[^}]*\}/g, m => ' '.repeat(m.length));
+    const s = String(text == null ? '' : text).replace(UNSPOKEN, m => ' '.repeat(m.length));
     return [...WORDS.segment(s)].filter(w => w.isWordLike).map(w => ({ start: w.index, end: w.index + w.segment.length }));
   }
   const WPM_MIN = 40, WPM_MAX = 320;
@@ -705,7 +713,7 @@
     keepRuns, keepSnapshots, addDraft, mergeRun,
     spokenWords, timeLeft, clampWpm, WPM_MIN, WPM_MAX, SCENE_LOCATIONS,
     SCRIPT_TYPES, TONES, MODES, UNITS, BUILTIN_SOUNDS, ASSIST_ACTIONS, TOOL_ACTIONS, RELAY_STAGES,
-    typeOf, lengthPlan, adviseLength, fmtTime, parseCues, matchSound, soundsFor, analyzeScript, readingLevel, countWords, isNote, isLabel, isHeading, isName, withoutReasoning, speakerOf, pieces, PARENS,
+    typeOf, lengthPlan, adviseLength, fmtTime, parseCues, matchSound, soundsFor, analyzeScript, readingLevel, countWords, isNoteLine, isLabel, bare, leadCues, isHeading, isName, withoutReasoning, speakerOf, pieces, PARENS, BRACKETS,
     buildPrompt, buildAssistPrompt, buildToolPrompt, synthesisPrompt, judgePrompt, parseWinner,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = ScriptKit;

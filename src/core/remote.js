@@ -18,6 +18,7 @@ const STATIC = {
   '/remote.css': ['remote/remote.css', 'text/css; charset=utf-8'],
   '/manifest.webmanifest': ['remote/manifest.webmanifest', 'application/manifest+json'],
   '/icon.png': ['remote/icon.png', 'image/png'],
+  '/icon-maskable.png': ['remote/icon-maskable.png', 'image/png'],
   '/scriptkit.js': ['core/scriptkit.js', 'text/javascript; charset=utf-8'],
   '/sfx.js': ['sfx.js', 'text/javascript; charset=utf-8'],
 };
@@ -167,9 +168,11 @@ function createRemote({ staticDir, onCommand, loadDevices, saveDevices, now = Da
         else if (pair.fails >= MAX_FAILS_PER_CODE) rotate(false);
         return send(res, 403, { error: 'That code is not valid or has expired.' });
       }
-      const token = crypto.randomBytes(32).toString('base64url');
-      const d = { id: crypto.randomUUID(), name: String(body.name || 'Device').replace(/[^\w .'-]/g, '').slice(0, 40) || 'Device', hash: sha(token).toString('hex'), createdAt: now(), lastSeen: now() };
-      saveDevices([...devices(), d]);
+      // The phone makes its own key, so one that misses this answer still has it. Anything that is not a whole key is replaced.
+      const token = typeof body.token === 'string' && /^[A-Za-z0-9_-]{43}$/.test(body.token) ? body.token : crypto.randomBytes(32).toString('base64url');
+      const hash = sha(token).toString('hex'), old = devices().find(x => x.hash === hash); // the same phone again: its open connections go by its id
+      const d = { id: old ? old.id : crypto.randomUUID(), name: String(body.name || 'Device').replace(/[^\w .'-]/g, '').slice(0, 40) || 'Device', hash, createdAt: now(), lastSeen: now() };
+      saveDevices([...devices().filter(x => x.hash !== hash), d]);
       rotate(true); // codes and QR links are single-use
       return send(res, 200, { token, name: d.name });
     }

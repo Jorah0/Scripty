@@ -50,6 +50,42 @@ test('pairing: wrong code rejected, right code issues a working token, commands 
   } finally { await remote.stop(); }
 });
 
+test('a phone that missed the answer to its link has the key already, and nothing but a right code makes one work', async () => {
+  const { remote, devices } = setup();
+  const { port } = await remote.start(0), key = c => c.repeat(43);
+  try {
+    assert.equal((await post(port, '/api/pair', { code: 'wrong', token: key('a') })).status, 403);
+    assert.equal((await req(port, '/api/state', { headers: { authorization: 'Bearer ' + key('a') } })).status, 401, 'a key without a code is worth nothing');
+    const link = remote.status().pairToken, body = { pairToken: link, name: 'Phone', token: key('a') };
+    assert.equal((await post(port, '/api/pair', body)).status, 200); // the answer gets lost
+    assert.equal((await post(port, '/api/command', { type: 'snapshot' }, key('a'))).status, 204);
+    assert.equal((await post(port, '/api/pair', body)).status, 403, 'the link stays single-use, also for that phone');
+    assert.equal((await post(port, '/api/pair', { code: remote.status().code, name: 'Phone', token: key('a') })).status, 200);
+    assert.equal(devices().length, 1, 'linking again with the same key is the same phone');
+    for (const bad of ['short', key('a') + 'a', 'ü'.repeat(43), 7, null, [key('b')], '']) {
+      const r = await post(port, '/api/pair', { code: remote.status().code, token: bad });
+      assert.equal(r.status, 200); assert.match(r.body.token, /^[\w-]{43}$/); assert.notEqual(r.body.token, bad, 'a key that is not one is replaced');
+    }
+    assert.ok(!JSON.stringify(devices()).includes(key('a')), 'only its hash is kept');
+  } finally { await remote.stop(); }
+});
+
+test('linking again with a key that is linked keeps the phone, so unlinking it still ends its connection', async () => {
+  const { remote, devices } = setup();
+  const { port } = await remote.start(0), token = 'k'.repeat(43);
+  try {
+    await post(port, '/api/pair', { code: remote.status().code, token }); const id = devices()[0].id;
+    let got = '', ended = false;
+    const r = http.get({ host: '127.0.0.1', port, path: '/api/events?token=' + token }, res => { res.on('data', d => { got += d; }); res.on('close', () => { ended = true; }); }); r.on('error', () => { ended = true; });
+    for (let i = 0; i < 50 && !got; i++) await new Promise(x => setTimeout(x, 20));
+    assert.equal((await post(port, '/api/pair', { code: remote.status().code, token })).status, 200);
+    assert.deepEqual(devices().map(d => d.id), [id]); assert.deepEqual(remote.status().online, [id]);
+    remote.revoke(id); remote.setState({ content: 'SECRET' });
+    for (let i = 0; i < 50 && !ended; i++) await new Promise(x => setTimeout(x, 20));
+    assert.ok(ended, 'the connection ends'); assert.ok(!got.includes('SECRET'), 'and gets nothing more');
+  } finally { await remote.stop(); }
+});
+
 test('QR pair token is single-use; code rotates after 5 failures', async () => {
   const { remote } = setup();
   const { port } = await remote.start(0);

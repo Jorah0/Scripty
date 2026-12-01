@@ -1,7 +1,7 @@
 {
   "name": "scripty",
   "productName": "Scripty",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Scripty — AI Script Studio. Write, revise and perform scripts with Claude, ChatGPT, Gemini, Ollama and more.",
   "main": "main.js",
   "author": "Scripty",
@@ -16,6 +16,7 @@
     "smoke": "set ELECTRON_RUN_AS_NODE=&& electron . --smoke",
     "verify": "python scripts/verify.py",
     "icon": "python build/make_icon.py",
+    "cert": "set PSModulePath=&& powershell -NoProfile -ExecutionPolicy Bypass -File build/make-cert.ps1",
     "android": "powershell -ExecutionPolicy Bypass -File android/build-apk.ps1",
     "emulator": "powershell -ExecutionPolicy Bypass -File android/emulator.ps1",
     "test:android": "node test/android.e2e.js",
@@ -52,6 +53,12 @@
     ],
     "win": {
       "icon": "build/icon.ico",
+      "signtoolOptions": {
+        "sign": "./build/sign.js",
+        "signingHashAlgorithms": [
+          "sha256"
+        ]
+      },
       "target": [
         "nsis",
         "portable"

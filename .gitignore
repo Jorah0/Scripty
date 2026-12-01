@@ -20,6 +20,7 @@ android/keystore/
 *.keystore
 *.pem
 *.p12
+*.pfx
 *.key
 
 # Engineering loop: local results
