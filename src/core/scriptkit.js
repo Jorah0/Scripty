@@ -288,11 +288,49 @@
   // ---------- analysis ----------
   const NON_SPOKEN_LABELS = new Set(['VISUAL', 'VISUALS', 'B-ROLL', 'BROLL', 'ON-SCREEN', 'ON SCREEN', 'TEXT', 'NOTE', 'NOTES', 'CAMERA',
     'SHOT', 'OVERLAY', 'GRAPHIC', 'GRAPHICS', 'TITLE', 'LOWER THIRD', 'CUT', 'TRANSITION', 'SCENE', 'SETTING', 'CAPTION', 'SUPER', 'TIMESTAMP', 'CHOICE A', 'CHOICE B']);
-  const HEADING_RE = /^\s*(#{1,6}\s|INT[\.\/ ]|EXT[\.\/ ]|I\/E[\. ]|EST[\. ]|SCENE\s+\d|ACT\s+[IVX\d]|(FADE|CUT|SMASH CUT|DISSOLVE)\b.*(TO|IN|OUT)[:.]?\s*$)/i;
-  const SPEAKER_RE = /^\s*(?:\*\*)?([A-Z][A-Za-z0-9'\.\- ]{0,28}?)(?:\s*\([^)]*\))?(?:\*\*)?\s*:\s*(?:\*\*)?\s*(.*)$/;
-  const CAPS_NAME_RE = /^\s*([A-Z][A-Z0-9'\.\- ]{1,28})(\s*\((V\.O\.|O\.S\.|CONT'D|O\.C\.)\))?\s*$/;
+  const HEADING_RE = /^\s*(#{1,6}\s|INT[\.\/ ]|EXT[\.\/ ]|I\/E[\. ]|SCENE\s+\d|ACT\s+[IVX\d]|(?:(?:SMASH )?CUT TO|DISSOLVE TO|FADE (?:IN|OUT|TO BLACK)) ?[:.]?$)/i;
+  const CAPS_HEADING = /^\s*(EST[. ]|(FADE|CUT|SMASH CUT|DISSOLVE)\b[^a-z]*\b(TO|IN|OUT)[:.]?$)/; // in small letters these are things people say
+  // A name starts with a capital, in any alphabet that has them, or with a letter of one that has none.
+  // ’ only where a name has it (O’Brien), and the colon of a time (5:30) ends no name.
+  const SPEAKER_RE = /^(?:\*\*)?([\p{Lu}\p{Lo}](?:[\p{L}\p{M}\p{N}'.\-・ ]|’(?=\p{Lu})){0,28}?)(?:\s*[(（]([^)）]*)[)）])?(?:\*\*)?\s*[:：](?!(?<=\d[:：])\d)/u;
+  const NAME_RE = /^(\p{Lu}[\p{Lu}\p{M}\p{N}'’.\- ]{1,28})(?:\s{0,8}\([^()]*\))?$/u;
+  const PARENS = /\([^)]*\)|（[^）]*）/g; // directions are never spoken
+  const UNSPACED = /[\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Thai}\p{sc=Lao}\p{sc=Khmer}\p{sc=Myanmar}]/u; // written without spaces between words
+  const WORDS = new Intl.Segmenter(undefined, { granularity: 'word' });
 
-  function countWords(s) { const m = String(s || '').match(/[A-Za-z0-9À-ɏЀ-ӿ']+/g); return m ? m.length : 0; }
+  const isNote = name => NON_SPOKEN_LABELS.has(String(name).trim().toUpperCase());
+  const isHeading = line => HEADING_RE.test(line.trim()) || CAPS_HEADING.test(line.trim());
+  /** A label on a line of its own, such as NOTES: nobody's name, and never read aloud. */
+  const isLabel = line => isNote(line) && !/\p{Ll}/u.test(line);
+  /** The name on a line of its own above its dialogue, or ''. */
+  function isName(line) { const m = NAME_RE.exec(line.trim()); return m && m[1].trim().split(/\s+/).length <= 4 && !isNote(m[1]) ? m[1].trim() : ''; }
+  /** "NAME (direction): text", or null. One rule for the length panel, the readers, the prompter, the exports and the phone. */
+  function speakerOf(line) {
+    line = line.trim();
+    const m = SPEAKER_RE.exec(line);
+    if (!m || m[1].trim().split(/\s+/).length > 3 || (UNSPACED.test(m[1]) && m[1].length > 14)) return null; // longer is a sentence with a colon
+    return { name: m[1].trim().toUpperCase(), par: m[2] || '', text: line.slice(m[0].length).trim().replace(/^\*\*\s*/, '') };
+  }
+
+  function countWords(s) {
+    s = String(s || '');
+    if (!UNSPACED.test(s)) { const m = s.match(/[\p{L}\p{N}][\p{L}\p{M}\p{N}'’]*/gu); return m ? m.length : 0; }
+    let n = 0; for (const w of WORDS.segment(s)) if (w.isWordLike) n++;
+    return n;
+  }
+  /** What a model says after thinking aloud: some local ones send their reasoning as text. One that never got past it said nothing. */
+  function withoutReasoning(t) {
+    t = String(t || '');
+    const s = t.trimStart(), end = /<\/think>/i.exec(s);
+    if (/^<think>/i.test(s)) return end ? s.slice(end.index + end[0].length).trimStart() : '';
+    const alone = /^[ \t]*<\/think>[ \t]*\r?$/im.exec(t); // some send only the closing mark, on a line of its own
+    return alone && !/<\/?think>/i.test(t.slice(0, alone.index)) ? t.slice(alone.index + alone[0].length).trimStart() : t;
+  }
+  /** A line in pieces of one word each, nothing lost between them. */
+  function pieces(s) {
+    if (!UNSPACED.test(s)) return s.match(/\s*\S+\s*/g) || [];
+    const w = spokenWords(s); return w.map((x, i) => s.slice(i ? x.start : 0, i + 1 < w.length ? w[i + 1].start : s.length));
+  }
 
   function syllables(word) {
     word = word.toLowerCase().replace(/[^a-z]/g, '');
@@ -314,17 +352,17 @@
     for (const raw of text.split(/\r?\n/)) {
       let line = raw.replace(CUE_RE, ' ').trim();
       if (!line) { current = null; continue; }
-      if (HEADING_RE.test(line)) { scenes++; current = null; continue; }
-      const caps = CAPS_NAME_RE.exec(line);
-      if (caps && countWords(caps[1]) <= 4 && !NON_SPOKEN_LABELS.has(caps[1].trim())) { current = caps[1].trim(); continue; }
+      if (isHeading(line)) { scenes++; current = null; continue; }
+      const caps = isName(line);
+      if (caps) { current = caps; continue; }
+      if (isLabel(line)) { current = null; continue; }
       let speaker = current;
-      const sp = SPEAKER_RE.exec(line);
-      if (sp && countWords(sp[1]) <= 3) {
-        const name = sp[1].trim().toUpperCase();
-        if (NON_SPOKEN_LABELS.has(name)) continue;
-        speaker = name; line = sp[2];
+      const sp = speakerOf(line);
+      if (sp) {
+        if (isNote(sp.name)) continue;
+        speaker = sp.name; line = sp.text;
       }
-      line = line.replace(/\([^)]*\)/g, ' ').replace(/\[[^\]]*\]/g, ' ').replace(/\{[^}]*\}/g, ' ')
+      line = line.replace(PARENS, ' ').replace(/\[[^\]]*\]/g, ' ').replace(/\{[^}]*\}/g, ' ')
         .replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, ' ').replace(/[*_>#`~|]/g, ' ').replace(/^\s*[-•]\s+/, '');
       const n = countWords(line);
       if (!n) continue;
@@ -333,10 +371,10 @@
       if (speaker) speakers[speaker] = (speakers[speaker] || 0) + n;
     }
     const spoken = spokenParts.join(' ');
-    const sentences = Math.max(1, (spoken.match(/[.!?]+(\s|$)/g) || []).length);
+    const sentences = Math.max(1, (spoken.match(/[.!?]+(\s|$)|[。！？؟।]+/g) || []).length);
     const wordList = spoken.match(/[A-Za-z']+/g) || [];
     const syl = wordList.reduce((a, w) => a + syllables(w), 0);
-    const flesch = wordList.length ? Math.round(206.835 - 1.015 * (wordList.length / sentences) - 84.6 * (syl / wordList.length)) : 0;
+    const flesch = wordList.length > spokenWords / 2 ? Math.round(206.835 - 1.015 * (wordList.length / sentences) - 84.6 * (syl / wordList.length)) : spokenWords ? null : 0; // the formula knows only Latin letters
     return {
       words: countWords(text.replace(CUE_RE, ' ')),
       spokenWords,
@@ -352,6 +390,7 @@
   }
 
   function readingLevel(flesch) {
+    if (flesch == null) return 'Readability';
     if (flesch >= 90) return 'Very easy';
     if (flesch >= 70) return 'Easy';
     if (flesch >= 60) return 'Plain English';
@@ -361,10 +400,9 @@
   }
 
   // ---------- paced reader ----------
-  const WORDS = new Intl.Segmenter(undefined, { granularity: 'word' }); // also splits languages written without spaces
   /** Words said aloud, as offsets into the text. (directions), [cues] and {notes} are not spoken. */
   function spokenWords(text) {
-    const s = String(text == null ? '' : text).replace(/\([^)]*\)|\[[^\]]*\]|\{[^}]*\}/g, m => ' '.repeat(m.length));
+    const s = String(text == null ? '' : text).replace(/\([^)]*\)|（[^）]*）|\[[^\]]*\]|\{[^}]*\}/g, m => ' '.repeat(m.length));
     return [...WORDS.segment(s)].filter(w => w.isWordLike).map(w => ({ start: w.index, end: w.index + w.segment.length }));
   }
   const WPM_MIN = 40, WPM_MAX = 320;
@@ -667,7 +705,7 @@
     keepRuns, keepSnapshots, addDraft, mergeRun,
     spokenWords, timeLeft, clampWpm, WPM_MIN, WPM_MAX, SCENE_LOCATIONS,
     SCRIPT_TYPES, TONES, MODES, UNITS, BUILTIN_SOUNDS, ASSIST_ACTIONS, TOOL_ACTIONS, RELAY_STAGES,
-    typeOf, lengthPlan, adviseLength, fmtTime, parseCues, matchSound, soundsFor, analyzeScript, readingLevel, countWords,
+    typeOf, lengthPlan, adviseLength, fmtTime, parseCues, matchSound, soundsFor, analyzeScript, readingLevel, countWords, isNote, isLabel, isHeading, isName, withoutReasoning, speakerOf, pieces, PARENS,
     buildPrompt, buildAssistPrompt, buildToolPrompt, synthesisPrompt, judgePrompt, parseWinner,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = ScriptKit;

@@ -10,6 +10,7 @@ const C = require('./src/core/clips.js');
 const W = require('./src/core/wav.js');
 const ML = require('./src/core/modellab.js');
 const Ph = require('./src/core/phrases.js');
+const F = require('./src/core/scriptfile.js');
 const { execFile } = require('child_process');
 const { createRouting, cleanEvent } = require('./src/core/routing.js');
 const { createRouteLink } = require('./src/core/routelink.js');
@@ -872,7 +873,7 @@ function registerIPC() {
     if (r.canceled || !r.filePaths[0]) return null;
     const f = r.filePaths[0];
     if (fs.statSync(f).size > 10 * 1024 * 1024) throw new Error('File is larger than 10 MB.');
-    return { name: path.basename(f), ext: path.extname(f).slice(1).toLowerCase(), content: fs.readFileSync(f, 'utf8') };
+    return { name: path.basename(f), ext: path.extname(f).slice(1).toLowerCase(), content: F.decode(fs.readFileSync(f)) };
   });
   handle('file:export', async (e, { format, name, content }) => {
     const filters = { txt: 'Plain text', md: 'Markdown', fountain: 'Fountain screenplay', html: 'Web page', pdf: 'PDF', srt: 'Subtitles (SRT)', json: 'Scripty project' };
@@ -881,10 +882,12 @@ function registerIPC() {
     if (r.canceled || !r.filePath) return null;
     if (format === 'pdf') {
       const pw = new BrowserWindow({ show: false, webPreferences: { sandbox: true, javascript: false } });
+      const page = dataPath('print-' + crypto.randomUUID() + '.html'); // a file: an address cannot hold a long script. Beside the scripts, so no copy is left anywhere else
       try {
-        await pw.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(content));
+        fs.writeFileSync(page, content, 'utf8');
+        await pw.loadFile(page);
         fs.writeFileSync(r.filePath, await pw.webContents.printToPDF({ printBackground: true, pageSize: 'Letter', margins: { marginType: 'default' } }));
-      } finally { pw.destroy(); }
+      } finally { pw.destroy(); fs.rm(page, { force: true, maxRetries: 5 }, () => {}); } // a scanner holding it must not turn a finished PDF into a failure
     } else fs.writeFileSync(r.filePath, content, 'utf8');
     return r.filePath;
   });

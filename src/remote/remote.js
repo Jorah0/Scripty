@@ -197,7 +197,7 @@ function renderScript(text) {
   }).join('');
 }
 function fmtText(s) {
-  return esc(s).replace(/^(\s*)([A-Z][A-Za-z0-9'. -]{0,28}?):/, '$1<span class="spk">$2</span>').replace(/\([^)]*\)/g, m => '<span class="par">' + m + '</span>');
+  return (K.speakerOf(s) ? esc(s).replace(/^(\s*)([^:：]+?)\s*[:：]/, '$1<span class="spk">$2</span>') : esc(s)).replace(K.PARENS, m => '<span class="par">' + m + '</span>');
 }
 function renderBoard() {
   const cats = {};

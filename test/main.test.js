@@ -196,6 +196,18 @@ test('AI voices: the key is encrypted or refused, never shown; nothing is made w
   } finally { Object.assign(st, keep); delete st.encryptString; delete st.decryptString; }
 });
 
+test('an import is read in its own encoding, and a long script becomes a PDF', async () => {
+  const f = path.join(root, 'in.txt'), to = path.join(root, 'out.pdf'), big = '<p>' + 'x'.repeat(3e6) + 'é</p>', d = electron.dialog, seen = [];
+  fs.writeFileSync(f, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('café', 'utf16le')])); pick = [f]; assert.deepEqual(await call('file:import'), { name: 'in.txt', ext: 'txt', content: 'café' }); pick = [];
+  const proto = BrowserWindow.prototype, keep = { save: d.showSaveDialog, load: proto.loadFile }, left = async () => { await new Promise(r => setTimeout(r, 60)); return fs.readdirSync(data).filter(n => /^print-/.test(n)); };
+  d.showSaveDialog = async () => ({ filePath: to }); proto.loadFile = async p => { seen.push(fs.readFileSync(p, 'utf8') === big); }; proto.destroy = () => seen.push('closed');
+  Object.defineProperty(proto, 'webContents', { configurable: true, set(v) { Object.defineProperty(this, 'webContents', { value: { ...v, printToPDF: async () => Buffer.from('%PDF') }, writable: true }); } });
+  try {
+    assert.equal(await call('file:export', { format: 'pdf', name: 'n', content: big }), to); assert.deepEqual(seen, [true, 'closed']); assert.equal(fs.readFileSync(to, 'utf8'), '%PDF'); assert.deepEqual(await left(), [], 'the page it was made from is gone');
+    proto.loadFile = async () => { throw new Error('no'); }; await assert.rejects(call('file:export', { format: 'pdf', name: 'n', content: big }), /no/); assert.deepEqual(await left(), [], 'also when it fails');
+  } finally { d.showSaveDialog = keep.save; proto.loadFile = keep.load; delete proto.destroy; delete proto.webContents; }
+});
+
 test('phrases are kept, one removal takes one, and a file that cannot be read is never overwritten', async () => {
   const f = path.join(data, 'phrases.json'), set = (n, at) => ({ id: 'phrase-' + n, at, kind: 'degrade', level: 5, lines: ['Line ' + n] });
   assert.deepEqual(await call('phrases:list'), []);

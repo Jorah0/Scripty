@@ -152,14 +152,17 @@ function normalizeProject(p) {
   const safeRun = r => r && SAFE.test(r.id) && Array.isArray(r.lanes) && r.lanes.every(l => l && SAFE.test(l.id) && SAFE.test(String(l.provider || '')))
     && [r.final, r.activeLane, r.winner, r.applied].every(x => x == null || SAFE.test(x));
   const timing = l => (Array.isArray(l) ? l : []).filter(x => x && typeof x === 'object').slice(0, 5000).map(x => ({ label: String(x.label).slice(0, 500), t: Math.max(0, Number(x.t) || 0) })), spare = p && Array.isArray(p.cueTimings) ? p.cueTimings : [];
+  const arr = v => (Array.isArray(v) ? v : []), strs = v => arr(v).filter(x => typeof x === 'string'), obj = v => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
   const fixRun = r => r.status === 'running' ? { ...r, status: 'cancelled', lanes: (r.lanes || []).map(l => ['running', 'waiting'].includes(l.status) ? { ...l, status: 'cancelled' } : l) } : r;
   return {
     ...d, ...p,
-    brief: { ...d.brief, ...b, length: { ...d.brief.length, ...(b.length || {}) }, include: { ...d.brief.include, ...(b.include || {}) },
+    title: typeof p.title === 'string' ? p.title : d.title, content: typeof p.content === 'string' ? p.content : '',
+    brief: { ...d.brief, ...b, type: d.brief.type, mode: Object.hasOwn(K.MODES, b.mode) ? b.mode : 'create', tones: strs(b.tones), tags: strs(b.tags), options: strs(b.options),
+      people: Math.max(1, Math.min(200, Math.round(Number(b.people)) || 1)), length: { ...d.brief.length, ...(b.length || {}) }, include: { ...d.brief.include, ...(b.include || {}) },
       scene: { ...d.brief.scene, ...(b.scene && typeof b.scene === 'object' ? b.scene : {}) },
-      characters: Array.isArray(b.characters) && b.characters.length ? b.characters : d.brief.characters },
-    snapshots: (p.snapshots || []).filter(s => s && SAFE.test(s.id) && typeof s.content === 'string').map(s => ({ ...s, words: Number(s.words) || K.countWords(s.content), t: Number(s.t) || Date.now(), label: String(s.label || 'Snapshot') })),
-    runs: (p.runs || []).filter(safeRun).map(fixRun), voices: p.voices || {}, aiVoices: cleanVoices(p.aiVoices), sfxOverrides: p.sfxOverrides || {},
+      characters: arr(b.characters).length ? b.characters.map(c => ({ ...obj(c), ...Object.fromEntries(['name', 'notes', 'lore'].map(k => [k, String(obj(c)[k] ?? '')])) })) : d.brief.characters },
+    snapshots: arr(p.snapshots).filter(s => s && SAFE.test(s.id) && typeof s.content === 'string').map(s => ({ ...s, words: Number(s.words) || K.countWords(s.content), t: Number(s.t) || Date.now(), label: String(s.label || 'Snapshot') })),
+    runs: arr(p.runs).filter(safeRun).map(fixRun), voices: obj(p.voices), aiVoices: cleanVoices(p.aiVoices), sfxOverrides: obj(p.sfxOverrides),
     cueTiming: timing(p.cueTiming), cueTimings: spare.map(timing).filter(t => t.length),
   };
 }
@@ -614,8 +617,8 @@ function cueMatch(label) {
   if (ov) { const s = state.sfxLib.find(x => x.id === ov) || K.BUILTIN_SOUNDS.find(x => x.id === ov); if (s) return s; }
   return K.matchSound(label, state.sfxLib, K.BUILTIN_SOUNDS);
 }
-function speechText(s) { return s.replace(/\([^)]*\)/g, ' ').replace(/\[[^\]]*\]/g, ' ').replace(/[*_#>`~]/g, '').replace(/\s+/g, ' ').trim(); }
-function fmtInline(s) { return esc(s).replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>').replace(/\([^)]*\)/g, m => '<span class="paren">' + m + '</span>'); }
+function speechText(s) { return s.replace(K.PARENS, ' ').replace(/\[[^\]]*\]/g, ' ').replace(/[*_#>`~]/g, '').replace(/\s+/g, ' ').trim(); }
+function fmtInline(s) { return esc(s).replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>').replace(K.PARENS, m => '<span class="paren">' + m + '</span>'); }
 /** Turn script text into rendered blocks and an ordered read sequence (speech, cues, pauses). */
 function buildPerform(text, interactive) {
   const seq = [], html = [], colors = {};
@@ -639,16 +642,17 @@ function buildPerform(text, interactive) {
     here = cueAt.filter(c => c.start >= at && c.start < pos); after = cueAt.filter(c => c.start < pos).length;
     if (!line) { current = null; held = null; continue; }
     if (/^#{1,6}\s/.test(line)) { html.push('<div class="blk blk-heading md">' + fmtInline(line.replace(/^#+\s*/, '')) + '</div>'); current = null; held = null; continue; }
-    if (/^(INT[./ ]|EXT[./ ]|I\/E[. ]|SCENE\s+\d|ACT\s+[IVX\d])/i.test(line)) { html.push('<div class="blk blk-heading">' + esc(line) + '</div>'); current = null; held = null; continue; }
+    if (K.isHeading(line)) { html.push('<div class="blk blk-heading">' + esc(line) + '</div>'); current = null; held = null; continue; }
     const cues = K.parseCues(line);
     let rest = line;
     for (const c of cues.slice().reverse()) rest = rest.slice(0, c.start) + rest.slice(c.end);
     if (cues.length && !rest.replace(/[\s*_-]/g, '')) { html.push('<div class="blk blk-cue">' + cues.map(chip).join(' ') + '</div>'); continue; }
     if (NON_SPOKEN.test(line)) { html.push('<div class="blk blk-visual">' + fmtInline(line) + '</div>'); continue; }
-    if (/^[A-Z][A-Z0-9'. -]{1,28}(\s*\([^)]*\))?$/.test(line) && line.split(/\s+/).length <= 4) { current = line.replace(/\s*\(.*\)$/, '').trim(); held = null; continue; }
+    if (K.isName(line)) { current = K.isName(line); held = null; continue; }
+    if (K.isLabel(line)) { html.push('<div class="blk blk-visual">' + esc(line) + '</div>'); current = null; held = null; continue; }
     let speaker = current, body = line;
-    const sp = /^\s*(?:\*\*)?([A-Z][A-Za-z0-9'. -]{0,28}?)(?:\s*\(([^)]*)\))?(?:\*\*)?\s*:\s*(?:\*\*)?\s*(.*)$/.exec(line);
-    if (sp && sp[1].trim().split(/\s+/).length <= 3) { speaker = sp[1].trim().toUpperCase(); body = (sp[2] ? '(' + sp[2] + ') ' : '') + sp[3]; }
+    const sp = K.speakerOf(line);
+    if (sp) { speaker = sp.name; body = (sp.par ? '(' + sp.par + ') ' : '') + sp.text; }
     const id = 'pb' + (bid++), start = seq.length;
     let inner = '', last = 0;
     const part = raw => {
@@ -701,7 +705,8 @@ function voiceFor(speaker) {
   const i = Math.max(0, speakers.indexOf(speaker));
   return { voice: pool.length ? pool[i % pool.length] : null, pitch: [1, 0.85, 1.15, 0.95, 1.08][i % 5] };
 }
-const LANG_CODES = { English: 'en', Spanish: 'es', French: 'fr', German: 'de', Portuguese: 'pt', Italian: 'it', Dutch: 'nl', Polish: 'pl', Russian: 'ru', Japanese: 'ja', Korean: 'ko', 'Chinese (Simplified)': 'zh', 'Chinese (Traditional)': 'zh', Hindi: 'hi', Arabic: 'ar', Turkish: 'tr' };
+const LANG_CODES = { English: 'en', Spanish: 'es', French: 'fr', German: 'de', Portuguese: 'pt', Italian: 'it', Dutch: 'nl', Polish: 'pl', Russian: 'ru', Japanese: 'ja', Korean: 'ko', 'Chinese (Simplified)': 'zh', 'Chinese (Traditional)': 'zh', Hindi: 'hi', Arabic: 'ar', Turkish: 'tr',
+  Ukrainian: 'uk', Bengali: 'bn', Indonesian: 'id', Vietnamese: 'vi', Thai: 'th', Filipino: 'fil', Swedish: 'sv', Greek: 'el', Hebrew: 'he' };
 function speak(text, speaker, token) {
   return new Promise(res => {
     const chunks = text.match(/[^.!?]+[.!?]*\s*/g) || [text];
@@ -929,18 +934,21 @@ function usedBy(k) {
   const all = Object.values(state.providers), yes = all.filter(p => (p.params || []).includes(k));
   return yes.length === all.length ? 'All providers' : yes.map(p => p.label.replace(/ \(.*/, '')).join(', ');
 }
+let askAI = api.stream; // swapped out by the self-test
 async function callAI(member, system, user, onChunk, reqId, o) {
   o = o || {};
   reqId = reqId || uid();
   if (isPlan(member.provider)) planSettings(o);
   const off = api.onAI(d => { if (d.reqId === reqId && d.type === 'chunk' && onChunk) onChunk(d.text); });
   try {
-    const r = await api.stream({ reqId, provider: member.provider, model: member.model || undefined, system, messages: [{ role: 'user', content: user }],
+    const r = await askAI({ reqId, provider: member.provider, model: member.model || undefined, system, messages: [{ role: 'user', content: user }],
       params: aiParams(o) });
     if (r.dropped && r.dropped.length) toast(pname(member.provider) + ' does not accept ' + r.dropped.join(', ') + ' with this model, so it ran without.');
     o.ended = r.stop; // 'length' or 'refusal': what came back is not complete
     if (r.stop === 'length' && !r.cancelled) toast(pname(member.provider) + ' hit the output limit, so the text is cut off. Raise "Max output length" in Settings' + (state.providers[member.provider].params.includes('numCtx') ? ', and the context window if the script is long.' : '.'), 'err');
-    return r.text || '';
+    const text = K.withoutReasoning(r.text);
+    if (!text.trim() && (r.text || '').trim() && !r.cancelled) throw Object.assign(new Error(pname(member.provider) + ' wrote only its reasoning and no result. Raise "Max output length" or lower "Reasoning effort" in Settings.'), { reasoning: true });
+    return text;
   } catch (e) {
     if (isPlan(member.provider) && /usage limit reached/.test(e.message)) toast(cleanErr(e), 'err', manageUsage);
     throw e;
@@ -1248,7 +1256,7 @@ function renderLengthTool(body) {
     '<div class="advice">' + verdict + '</div>' +
     ((over || under) ? '<div class="row gap" style="margin:10px 0"><button class="btn sm primary" data-action="fit-length">' + ic('wand') + (over ? 'Trim' : 'Expand') + ' to ~' + plan.words.toLocaleString() + ' words</button></div>' : '') +
     '<div class="stat-grid">' + stat(a.words.toLocaleString(), 'total words') + stat(a.spokenWords.toLocaleString(), 'spoken words') + stat(a.scenes, 'sections') +
-      stat(a.cues.filter(c => c.kind === 'sfx').length, 'sound cues') + stat(a.avgSentence, 'words / sentence') + stat(a.flesch, K.readingLevel(a.flesch)) + '</div>' +
+      stat(a.cues.filter(c => c.kind === 'sfx').length, 'sound cues') + stat(a.avgSentence, 'words / sentence') + stat(a.flesch == null ? '—' : a.flesch, K.readingLevel(a.flesch)) + '</div>' +
     (bars ? '<div class="tool-section"><h4>' + ic('users') + 'Speaking share</h4>' + bars + '</div>' : '') +
     '<div class="tool-section"><h4>' + ic('info') + 'Advice for ' + esc(t.label) + '</h4><div class="advice">' + K.adviseLength(brief().type, a.seconds).map(x => '<div class="' + x.level + '">' + esc(x.text) + '</div>').join('') +
       (a.avgSentence > 22 && !t.reading ? '<div class="warn">Sentences average ' + a.avgSentence + ' words. Spoken scripts read best under about 20.</div>' : '') + '</div></div>';
@@ -1433,9 +1441,11 @@ async function importFile(intoSource) {
       if (j && typeof j.content === 'string' && j.brief) { if ((await openProjectObj(normalizeProject({ ...j, id: uid(), updatedAt: Date.now() }))) === false) return; return toast('Project imported', 'ok'); }
     } catch { /* plain JSON text */ }
   }
-  if (f.ext === 'srt' || f.ext === 'vtt') text = text.replace(/^WEBVTT.*$/m, '').split(/\r?\n/).filter(l => !/^\d+$/.test(l.trim()) && !/-->/.test(l)).join('\n').replace(/\n{3,}/g, '\n\n').trim();
-  else if (f.ext === 'html' || f.ext === 'htm') text = (new DOMParser().parseFromString(text, 'text/html').body.textContent || '').trim();
-  else if (f.ext === 'rtf') text = text.replace(/\\par[d]?/g, '\n').replace(/\{\*?\\[^{}]+}|[{}]|\\\n?[A-Za-z]+\n?(?:-?\d+)?[ ]?/g, '').trim();
+  if (f.ext === 'srt' || f.ext === 'vtt') text = ScriptFile.fromSubtitles(text);
+  else if (f.ext === 'html' || f.ext === 'htm') text = ScriptFile.fromPage(new DOMParser().parseFromString(text, 'text/html'));
+  else if (f.ext === 'rtf') text = ScriptFile.fromRtf(text);
+  else if (f.ext === 'fountain') text = ScriptFile.fromFountain(text);
+  if (!text.trim()) return toast('There is no text in “' + f.name + '”, so nothing was imported.', 'err');
   if (intoSource) { brief().source = text; brief().useEditorAsSource = false; renderBrief(); markDirty(); return toast('Imported “' + f.name + '” into the source material', 'ok'); }
   const title = f.name.replace(/\.[^.]+$/, '');
   if (editor().value.trim()) {
@@ -1466,10 +1476,10 @@ function toSRT() {
   for (const it of r.seq) {
     if (it.type === 'pause') { t += it.seconds; continue; }
     if (it.type !== 'speech') continue;
-    const words = it.text.split(/\s+/);
+    const words = K.pieces(it.text);
     for (let i = 0; i < words.length; i += 10) {
       const chunk = words.slice(i, i + 10), d = chunk.length / rate * 60;
-      out.push(n++ + '\n' + ts(t) + ' --> ' + ts(t + d) + '\n' + chunk.join(' ') + '\n');
+      out.push(n++ + '\n' + ts(t) + ' --> ' + ts(t + d) + '\n' + chunk.join('').trim() + '\n');
       t += d;
     }
   }
@@ -1480,7 +1490,7 @@ async function exportAs(fmt) {
   const p = state.project, text = editor().value;
   if (!text.trim() && fmt !== 'json') return toast('Nothing to export yet.', 'err');
   const content = fmt === 'txt' ? text : fmt === 'md' ? '# ' + p.title + '\n\n' + text
-    : fmt === 'fountain' ? 'Title: ' + p.title + '\nCredit: Written with Scripty\nDraft date: ' + new Date().toLocaleDateString() + '\n\n' + text
+    : fmt === 'fountain' ? ScriptFile.toFountain(p.title, text, new Date().toLocaleDateString())
     : fmt === 'html' || fmt === 'pdf' ? exportHTML() : fmt === 'srt' ? toSRT() : JSON.stringify(p, null, 2);
   try {
     const path = await api.exportFile({ format: fmt, name: p.title, content });
@@ -1494,8 +1504,8 @@ function prompterHTML(text, showCues) {
   return text.split(/\r?\n/).map(line => {
     let h = esc(line);
     h = h.replace(/\[(SFX|SOUND|FX|MUSIC|AMBIENCE|AMBIENT|PAUSE|BEAT|BREATH)\b[^\]]*\]/gi, m => showCues ? '<span class="pc">' + m + '</span>' : '');
-    h = h.replace(/^(\s*)([A-Z][A-Za-z0-9'. -]{0,28}?)(\s*\([^)]*\))?:/, (m, s, n, par) => s + '<span class="ps">' + n + ':</span>' + (par ? '<span class="pc">' + par + '</span>' : ''));
-    h = h.replace(/\([^)]*\)/g, m => '<span class="pc">' + m + '</span>').replace(/^#+\s*/, '');
+    if (K.speakerOf(line)) h = h.replace(/^(\s*)([^:：(（]+?)(\s*[(（][^)）]*[)）])?\s*[:：]/, (m, s, n, par) => s + '<span class="ps">' + n + ':</span>' + (par ? '<span class="pc">' + par + '</span>' : ''));
+    h = h.replace(K.PARENS, m => '<span class="pc">' + m + '</span>').replace(/^#+\s*/, '');
     return h;
   }).join('\n');
 }
@@ -1531,7 +1541,7 @@ const ACTIONS = {
   'new-project': () => newScript(),
   'new-from-type': el => newScript(el.dataset.type),
   'open-project': el => openProject(el.dataset.id),
-  'dup-project': async el => { const p = await api.loadProject(el.dataset.id); if (!p) return; await api.saveProject({ ...p, id: uid(), title: p.title + ' (copy)', updatedAt: Date.now() }); renderProjects(); toast('Duplicated', 'ok'); },
+  'dup-project': async el => { if (el.dataset.id === state.project.id && !(await saveAll())) return; const p = await api.loadProject(el.dataset.id); if (!p) return; await api.saveProject({ ...p, id: uid(), title: p.title + ' (copy)', updatedAt: Date.now() }); renderProjects(); toast('Duplicated', 'ok'); },
   'del-project': async el => {
     if (!(await confirmModal('Delete this project permanently? This cannot be undone.', 'Delete'))) return;
     await api.deleteProject(el.dataset.id);
@@ -1676,7 +1686,7 @@ const ACTIONS = {
     try {
       const txt = await callAI({ provider: id, model: '' }, 'You are a connection test.', 'Reply with exactly: OK', null, null, { maxTokens: 1024, temperature: 0, effort: '', stop: '' });
       out.innerHTML = '<span style="color:var(--ok)">✓ Connected in ' + Math.round(performance.now() - t0) + ' ms</span>' + (txt ? ' · “' + esc(txt.trim().slice(0, 24)) + '”' : '');
-    } catch (e) { out.innerHTML = '<span style="color:var(--err)">' + esc(cleanErr(e)) + '</span>'; }
+    } catch (e) { out.innerHTML = e.reasoning ? '<span style="color:var(--ok)">✓ Connected</span> · it was still thinking' : '<span style="color:var(--err)">' + esc(cleanErr(e)) + '</span>'; }
   },
 };
 function findLane(el) { const r = state.project.runs.find(x => x.id === el.dataset.run); return r && r.lanes.find(l => l.id === el.dataset.lane); }
@@ -2356,7 +2366,7 @@ Object.assign(ACTIONS, {
     try {
       for (const e of todo) {
         el.innerHTML = '<span class="spinner"></span> Teacher ' + (done + 1) + ' / ' + todo.length;
-        const text = await callAI({ provider: t.provider, model: t.model || '' }, e.system, e.user, null, null, { temperature: 0.4 });
+        const text = await callAI({ provider: t.provider, model: t.model || '' }, e.system, e.user, null, null, { temperature: 0.4 }).catch(err => { if (!err.reasoning) throw err; toast(cleanErr(err), 'err'); return ''; });
         if (text.trim()) { await api.labPatchExample(e.id, { teacher: cleanOutput(text), teacherModel: pname(t.provider) + ' · ' + (t.model || defModel(t.provider)) }); done++; }
       }
       toast(done + ' examples improved by ' + pname(t.provider), 'ok');
@@ -2625,6 +2635,24 @@ window.__scripty = {
       await api.deleteProject(old.id);
       saver = keepSave; await openProjectObj(p1); ok(editor().value === keepText, 'and the script from before is back');
       await api.deleteProject(t1.id); await api.deleteProject(t2.id); $('#toasts').innerHTML = ''; }
+    // a reply that is only reasoning replaces nothing, and is said
+    { const text0 = editor().value, ollama = { ...state.providers.ollama }, real = askAI, r = { id: uid(), lanes: [] };
+      for (const [t, want] of [['<think>a</think>\nALEX: hi', 'ALEX: hi'], ['<think>a', null], ['<think>a</think>', null]]) {
+        askAI = async () => ({ text: t, stop: 'stop', dropped: [] }); const l = addLane(r, { provider: 'ollama', model: 'm' }), got = await runLane(r, l, { system: '', user: '' });
+        ok(got === want && l.status === (want ? 'done' : 'error') && (want || /only its reasoning/.test(l.error)), 'reasoning: ' + t + ' -> ' + JSON.stringify([got, l.status, l.error])); }
+      askAI = real; state.providers.ollama = ollama; ok(editor().value === text0, 'and the script is as it was'); $('#toasts').innerHTML = ''; }
+    // files: what only the window can read, a project file that holds anything, and a copy of what is on screen
+    { const keepP = state.project, page = '<title>T</title><style>p{}</style><p>ALEX:\n a &amp; <b>b</b></p><!-- no --><script>window.__ran = "<!--"</scr' + 'ipt><p>SAM: two<br>three</p><a title="x<y>z">link</a><p>Rest</p>';
+      const read = t => ScriptFile.fromPage(new DOMParser().parseFromString(t, 'text/html')), got = read(page); ok(got === 'ALEX: a & b\n\nSAM: two\nthree\nlink\nRest' && !window.__ran, 'a web page comes in as its lines: ' + JSON.stringify(got));
+      const pre = read('<body><pre><b>INT. ROOM</b>\n\n     ALEX\n  Hello.\n</pre><table><tr><td>Rain</td><td>HOST: Hi</td></tr><tr><td>b</td></tr></table></body>'); ok(pre === 'INT. ROOM\n\n     ALEX\n  Hello.\n\nRain\tHOST: Hi\n\nb', 'with the lines of a script page and the cells of a table: ' + JSON.stringify(pre));
+      ok(normalizeProject({ brief: { people: 25 } }).brief.people === 25, 'a large cast stays whole');
+      const odd = normalizeProject({ id: uid(), title: 7, content: {}, brief: { type: 'nope', mode: '__proto__', tones: null, tags: 'no', options: 5, people: 'x', characters: [null, { name: 4 }] }, snapshots: {}, runs: 'x', voices: [], sfxOverrides: 1 });
+      ok(odd.content === '' && odd.brief.people === 1 && odd.brief.characters[1].name === '4', 'an odd project file is made whole'); await openProjectObj(odd); K.buildPrompt(buildBriefForAI(true)); ok(state.project === odd && $('#brief-body').textContent.includes('Script type'), 'and opens');
+      const fine = normalizeProject({ ...newProject('asmr'), title: 'T', content: 'C', brief: { ...newProject('asmr').brief, tones: ['Funny'], tags: ['a'], people: 2, mode: 'fix' } }); ok(fine.content === 'C' && fine.brief.type === 'asmr' && fine.brief.mode === 'fix' && fine.brief.tones[0] === 'Funny' && fine.brief.tags[0] === 'a' && fine.brief.people === 2, 'a good one is kept as it is');
+      editor().value = 'TYPED JUST NOW'; markDirty(); $('#project-title').value = 'Copy me'; await ACTIONS['dup-project']({ dataset: { id: odd.id } }); const copy = (await api.listProjects()).find(p => p.title === 'Copy me (copy)'); ok(copy && copy.preview === 'TYPED JUST NOW', 'a copy has what is on screen: ' + JSON.stringify(copy));
+      editor().value = 'アレックス：' + 'こんにちは、今日はいい天気ですね。'.repeat(10); refreshAnalysis(); const srt = toSRT(); ok(state.analysis.seconds > 10 && (srt.match(/-->/g) || []).length > 3 && !srt.includes('アレックス'), 'subtitles in a language without spaces: ' + srt.slice(0, 80));
+      ok(LANGUAGES.every(l => LANG_CODES[l]), 'every language has its voices'); ok(/class="ps">アレックス:/.test(prompterHTML('アレックス：（小声）はい', true)) && !/class="ps"/.test(prompterHTML('no name here', true)), 'the prompter marks the same speakers');
+      await openProjectObj(keepP); await api.deleteProject(odd.id); if (copy) await api.deleteProject(copy.id); $('#toasts').innerHTML = ''; }
     const routeErr = await routeCheck(); ok(!routeErr, 'routing: ' + routeErr);
     const readerErr = await this.readerCheck();
     ok(!readerErr, 'reader: ' + readerErr);
