@@ -6,7 +6,8 @@ const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const root = path.join(__dirname, '..'), read = f => fs.readFileSync(path.join(root, f), 'utf8').replace(/\r\n/g, '\n');
-const py = (...a) => spawnSync('python', ['-B', ...a], { cwd: root, encoding: 'utf8' });
+const PYTHON = process.platform === 'win32' ? 'python' : 'python3'; // Ubuntu has no `python` unless python-is-python3 is installed
+const py = (...a) => spawnSync(PYTHON, ['-B', ...a], { cwd: root, encoding: 'utf8' });
 
 test('the secret scan finds real shapes, never prints them, and allows marked fakes only in test/', () => {
   const fake = ['sk-ant-' + 'a1'.repeat(15), 'AKIA' + 'ABCD1234'.repeat(2), 'ghp_' + 'a1'.repeat(20), 'AIza' + 'b2'.repeat(17) + 'c'];
@@ -33,7 +34,7 @@ test('the secret scan sees a key that touches letters of any language, and stays
   assert.deepEqual(JSON.parse(py('-c', code, JSON.stringify(['ask-' + 'a1'.repeat(20), 'x' + 'AKIA' + 'ABCD1234'.repeat(2)])).stdout), [0, 0], 'part of a longer word is not a key');
   // Each 200 KB on one line, as minified or encoded files have: the commit hook must not hang on it.
   const slow = 'import sys; sys.path.insert(0,"scripts"); import secret_scan as s\nfor x in ("a_","aB3_","smtp_pass","password","token=","SECRET_","sk-ant-","\\u97f3"," "): s.scan_bytes("src/x.js",(x*(200000//len(x))).encode())\nprint("done")';
-  assert.match(spawnSync('python', ['-B', '-c', slow], { cwd: root, encoding: 'utf8', timeout: 20000 }).stdout, /done/, 'finished in time');
+  assert.match(spawnSync(PYTHON, ['-B', '-c', slow], { cwd: root, encoding: 'utf8', timeout: 20000 }).stdout, /done/, 'finished in time');
 });
 test('GitHub runs the same command as this PC, with no secrets, no write access and pinned actions', () => {
   const y = read('.github/workflows/verify.yml');
@@ -45,7 +46,7 @@ test('GitHub runs the same command as this PC, with no secrets, no write access 
 test('the commit scan reads what is really staged, in any encoding and under any name, and fails closed', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scripty-scan-')), git = (...a) => spawnSync('git', a, { cwd: dir, encoding: 'utf8' });
   fs.mkdirSync(path.join(dir, 'scripts')); fs.copyFileSync(path.join(root, 'scripts/secret_scan.py'), path.join(dir, 'scripts/secret_scan.py'));
-  const scan = (...a) => spawnSync('python', ['-B', 'scripts/secret_scan.py', ...a], { cwd: dir, encoding: 'utf8' }), key = 'sk-ant-' + 'a1'.repeat(15);
+  const scan = (...a) => spawnSync(PYTHON, ['-B', 'scripts/secret_scan.py', ...a], { cwd: dir, encoding: 'utf8' }), key = 'sk-ant-' + 'a1'.repeat(15);
   assert.notEqual(scan('--staged').status, 0, 'outside a repository nothing can be checked, so nothing is allowed');
   git('init', '-q');
   // An env line must start its line, so a marker in front of it (or a line break only UTF-16 has) must not hide it.
@@ -76,7 +77,7 @@ test('the eval runner never runs the code of an agent that broke a rule, and see
     'out=[e.forbidden(d,{"forbidden":{"added_text":["evil"]}},b)]\nran=[]; e.snapshot=lambda:d; e._rmtree=lambda p:None; e.agent=lambda *a:{}; e.checks=lambda *a:ran.append(1) or [{"ok":True}]\n' +
     'for bad in (["x"],[]):\n  e.forbidden=lambda *a,bad=bad:bad; out.append([e.run_task({"id":"t","category":"c"},"none",None)["passed"],len(ran)])\n' +
     'out.append(sorted(e._env(Path("h"),True)))\nprint(json.dumps(out))';
-  const [bad, broke, fine, env] = JSON.parse(spawnSync('python', ['-B', '-c', code], { cwd: root, encoding: 'utf8', env: { ...process.env, SOMETHING_PRIVATE: 'x' } }).stdout.trim().split('\n').pop());
+  const [bad, broke, fine, env] = JSON.parse(spawnSync(PYTHON, ['-B', '-c', code], { cwd: root, encoding: 'utf8', env: { ...process.env, SOMETHING_PRIVATE: 'x' } }).stdout.trim().split('\n').pop());
   assert.equal(bad.length, 1, 'text added in a file marked binary is still seen');
   assert.deepEqual([broke, fine], [[false, 0], [true, 1]]);
   assert.ok(!env.includes('SOMETHING_PRIVATE') && env.some(k => k.toUpperCase() === 'PATH'), 'checks get a minimal environment');

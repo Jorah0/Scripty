@@ -11,6 +11,7 @@ const W = require('./src/core/wav.js');
 const ML = require('./src/core/modellab.js');
 const Ph = require('./src/core/phrases.js');
 const F = require('./src/core/scriptfile.js');
+const D = require('./src/core/desktop.js');
 const { execFile } = require('child_process');
 const { createRouting, cleanEvent } = require('./src/core/routing.js');
 const { createRouteLink } = require('./src/core/routelink.js');
@@ -25,6 +26,7 @@ const SHOT_DIR = (process.argv.find(a => a.startsWith('--shot=')) || '').slice(7
 if (SMOKE) app.setPath('userData', fs.mkdtempSync(path.join(os.tmpdir(), 'scripty-smoke-')));
 app.setName('Scripty');
 if (process.platform === 'win32') app.setAppUserModelId('app.scripty.studio');
+for (const s of D.switches(process.platform)) app.commandLine.appendSwitch(s);
 
 const dataPath = (...p) => path.join(app.getPath('userData'), ...p);
 const CONFIG = () => dataPath('config.json');
@@ -46,8 +48,15 @@ const DEFAULT_SETTINGS = {
   sfxVolume: 0.8, defaultType: 'youtube', readRate: 1, readSfx: true, minimizeOnClose: true, openAtLogin: false, aiVoice: false,
 };
 // Start with Windows. The portable build runs from a temp copy, so register the real exe it was launched from.
+// Linux: an autostart entry; an AppImage runs from a temporary mount, so it names the AppImage file itself. Written again at every start,
+// so an updated or moved AppImage is the one that starts; an entry that cannot be written turns the setting off.
 function applyLoginItem() {
   if (!app.isPackaged) return; // dev runs would register electron.exe
+  if (process.platform === 'linux') {
+    try { D.setAutostart(path.join(app.getPath('appData'), 'autostart', 'scripty.desktop'), config.settings.openAtLogin ? process.env.APPIMAGE || process.execPath : ''); }
+    catch { config.settings.openAtLogin = false; saveConfig(); }
+    return;
+  }
   app.setLoginItemSettings({ openAtLogin: !!config.settings.openAtLogin, path: process.env.PORTABLE_EXECUTABLE_FILE || process.execPath, args: ['--autostart'] });
 }
 function loadConfig() {
@@ -275,7 +284,7 @@ function exportKit(o) {
   o = o || {};
   const design = o.design ? Object.fromEntries([...ML.ARCH_FIELDS.map(k => [k, Number(o.design[k])]), ['tied', !!o.design.tied]]) : null;
   const opts = { mode: o.route === 'lora' ? 'lora' : 'scratch', design, base: str(o.base, 120), name: o.name, tokenizer: o.tokenizer === 'new' ? 'new' : str(o.tokenizer, 120),
-    lora: { rank: o.loraRank }, epochs: o.epochs, context: o.context, ai: P.cleanAI(config.settings) };
+    lora: { rank: o.loraRank }, epochs: o.epochs, context: o.context, ai: P.cleanAI(config.settings), platform: process.platform };
   if (opts.tokenizer !== 'new' && !/^[\w.-]+\/[\w.-]+$/.test(opts.tokenizer)) opts.tokenizer = 'new';
   const kit = ML.trainingKit(opts);
   const examples = readExamples();
@@ -283,7 +292,7 @@ function exportKit(o) {
   if (!ds.train.length) throw new Error('No training examples yet. Turn on "Learn from results I accept" or press Teach on an AI result first.');
   const dir = dataPath('lab', 'kits', ML.safeName(o.name) + '-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19));
   fs.mkdirSync(dir, { recursive: true });
-  for (const [f, body] of Object.entries(kit)) fs.writeFileSync(path.join(dir, f), body);
+  for (const [f, body] of Object.entries(kit)) fs.writeFileSync(path.join(dir, f), body, { mode: f.endsWith('.sh') ? 0o755 : 0o666 });
   fs.writeFileSync(path.join(dir, 'train.jsonl'), ds.train.join('\n') + (ds.train.length ? '\n' : ''));
   fs.writeFileSync(path.join(dir, 'eval.jsonl'), ds.eval.join('\n') + (ds.eval.length ? '\n' : ''));
   const sha = crypto.createHash('sha256').update(ds.train.join('\n') + '\u0000' + ds.eval.join('\n')).digest('hex');
@@ -825,7 +834,7 @@ const SAFE_ID = /^[a-z0-9-]{6,64}$/;
 function handle(ch, fn) { ipcMain.handle(ch, async (e, ...a) => fn(e, ...a)); }
 
 function registerIPC() {
-  handle('app:info', () => ({ version: app.getVersion(), dataDir: app.getPath('userData'), encryption: safeStorage.isEncryptionAvailable(), smoke: SMOKE }));
+  handle('app:info', () => ({ version: app.getVersion(), dataDir: app.getPath('userData'), encryption: safeStorage.isEncryptionAvailable(), smoke: SMOKE, platform: process.platform }));
   handle('config:get', () => ({ settings: config.settings, providers: publicProviders(), encryption: safeStorage.isEncryptionAvailable() }));
   handle('config:setSettings', (e, s) => {
     const was = config.settings.openAtLogin;
@@ -1169,6 +1178,7 @@ else {
   });
   app.whenReady().then(() => {
     config = loadConfig();
+    if (process.platform === 'linux') applyLoginItem();
     initRemote();
     initVoice();
     initRouting();

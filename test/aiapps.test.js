@@ -245,6 +245,7 @@ test('the Claude extension: a plain zip, a valid manifest, one script, and what 
   assert.deepEqual(Object.keys(f).sort(), ['manifest.json', 'server/config.json', 'server/index.js']);
   const m = JSON.parse(f['manifest.json']);
   assert.ok(m.manifest_version === '0.3' && m.name === 'scripty' && m.version === '1.2.3' && m.description && m.author.name && m.server.type === 'node' && m.server.mcp_config.command === 'node');
+  assert.deepEqual(m.compatibility.platforms, [process.platform], 'made for the OS it was made on (the setup names this PC)');
   assert.equal(m.server.mcp_config.args[0].replace('${__dirname}/', ''), m.server.entry_point); assert.ok(f[m.server.entry_point]);
   assert.ok(!f['manifest.json'].includes('SECRET-HERE') && JSON.parse(f['server/config.json']).secret === 'SECRET-HERE');
   fs.mkdirSync(path.join(dir, 'server'), { recursive: true }); for (const [n, d] of Object.entries(f)) fs.writeFileSync(path.join(dir, n), d);

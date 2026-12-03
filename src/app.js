@@ -6,6 +6,8 @@ const api = window.scripty;
 // ================= utilities =================
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+/** The words for this OS: the Windows ones, or Linux's own. */
+const onOS = (windows, linux) => (state.info && state.info.platform === 'linux' ? linux : windows);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const uid = () => crypto.randomUUID();
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -889,7 +891,7 @@ function readerFull(on) {
 function voicesModal() {
   loadVoices();
   const speakers = [...new Set([...Object.keys(state.analysis.speakers), 'NARRATOR'])];
-  if (!state.voices.length && !voiceUsable()) return toast('No text-to-speech voices are installed on this PC.', 'err');
+  if (!state.voices.length && !voiceUsable()) return toast('No text-to-speech voices are installed on this PC.' + onOS('', ' Install speech-dispatcher and espeak-ng, then restart Scripty.'), 'err');
   const keep = () => {
     for (const s of speakers) if ($('[data-voice="' + CSS.escape(s) + '"]').value) state.project.voices[s] = { voice: $('[data-voice="' + CSS.escape(s) + '"]').value, pitch: Number($('[data-pitch="' + CSS.escape(s) + '"]').value) };
     takeAiVoices(speakers); markDirty();
@@ -1368,7 +1370,7 @@ function renderSettings() {
     '<div class="card"><h3>' + ic('keyboard') + 'Sound hotkeys &amp; variation</h3>' +
       Object.entries(HK_ACTIONS).map(([a, [l, h]]) => '<div class="switch-row"><div><div>' + l + '</div>' + (h ? '<div class="hint">' + h + '</div>' : '') + '</div>' +
         '<button class="btn sm hk-btn" data-action="hk-capture" data-a="' + a + '">' + hkLabel(a) + '</button></div>').join('') +
-      '<div class="switch-row"><div><div>Work in other apps</div><div class="hint">The keys fire even while OBS, a game or your browser has focus.</div></div><label class="switch"><input type="checkbox" id="hk-global"' + (s.hotkeys.global ? ' checked' : '') + '><span></span></label></div>' +
+      '<div class="switch-row"><div><div>Work in other apps</div><div class="hint">The keys fire even while OBS, a game or your browser has focus.' + onOS('', ' On Linux this needs an Xorg session: under Wayland, other apps may keep the keys to themselves.') + '</div></div><label class="switch"><input type="checkbox" id="hk-global"' + (s.hotkeys.global ? ' checked' : '') + '><span></span></label></div>' +
       '<div class="hint" id="hk-deck"><b>Stream Deck:</b> add a System, Hotkey button' + (s.hotkeys.next ? ', set to ' + hkLabel('next') + '. It plays the next cue.' : ' and give “Play the next cue” a key above first.') +
         (s.hotkeys.global ? (hkFailed.includes(s.hotkeys.next) ? ' <b>' + hkLabel('next') + ' is taken by another app</b>, so choose a different key.' : '') : ' Then turn on “Work in other apps”, or it only works while Scripty has focus.') + ' F13 to F24 are good choices: few keyboards and games use them. During a reading, Next follows your place.</div>' +
       (s.hotkeys.global ? '' : '<div class="row gap"><button class="btn sm" data-action="hk-global-on">Turn on “Work in other apps”</button></div>') +
@@ -1386,12 +1388,12 @@ function renderSettings() {
       sw('readSfx', 'Play sound cues during the table read') +
       '<div class="field"><label>Sound effect volume</label><input type="range" min="0" max="1" step="0.05" data-bind="S:sfxVolume" data-type="number" value="' + s.sfxVolume + '"></div></div>' +
     '<div class="card"><h3>' + ic('monitor') + 'Window & startup</h3>' +
-      sw('minimizeOnClose', 'Minimize to the taskbar when closed', 'The X button keeps Scripty running. To quit, right-click it in the taskbar and choose Close window.') +
-      sw('openAtLogin', 'Start Scripty when Windows starts', 'Opens minimized in the taskbar.') + '</div>' +
+      sw('minimizeOnClose', onOS('Minimize to the taskbar when closed', 'Minimize when closed'), onOS('The X button keeps Scripty running. To quit, right-click it in the taskbar and choose Close window.', 'The X button keeps Scripty running. To quit, right-click it in the dock or panel and choose Quit.')) +
+      sw('openAtLogin', onOS('Start Scripty when Windows starts', 'Start Scripty when you sign in'), onOS('Opens minimized in the taskbar.', 'Opens minimized. Works in the installed AppImage.')) + '</div>' +
     '<div class="card"><h3>' + ic('file') + 'Defaults</h3><div class="field"><label>Script type for new projects</label><select class="input" data-bind="S:defaultType">' + typeOptions(s.defaultType) + '</select></div>' +
       '<div class="hint">Tip: the brief keeps a separate speaking rate (WPM) per project, so you can match your own delivery.</div></div>' +
     '<div class="card"><h3>' + ic('key') + 'Privacy & data</h3><div class="hint">Projects, settings and your sound library are stored on this computer:</div><code>' + esc(state.info.dataDir) + '</code>' +
-      '<div class="hint">API keys are ' + (state.info.encryption ? 'encrypted with Windows DPAPI (tied to your Windows account)' : 'stored obfuscated because OS encryption is unavailable') + '. Scripts are only sent to the AI providers you choose. Finding sound clips sends only that cue’s words to Openverse.</div>' +
+      '<div class="hint">API keys are ' + (state.info.encryption ? onOS('encrypted with Windows DPAPI (tied to your Windows account)', 'encrypted with your system keyring (GNOME Keyring or KWallet)') : onOS('stored obfuscated because OS encryption is unavailable', 'stored obfuscated because no system keyring (GNOME Keyring or KWallet) is unlocked')) + '. Scripts are only sent to the AI providers you choose. Finding sound clips sends only that cue’s words to Openverse.</div>' +
       '<div class="row gap"><button class="btn sm" data-action="open-data">' + ic('folder') + 'Open data folder</button></div></div>' +
     '<div class="card"><h3>' + ic('info') + 'About</h3><div class="row gap"><svg viewBox="0 0 64 64" width="44" height="44">' + $('.logo').innerHTML + '</svg><div><b>Scripty ' + esc(state.info.version) + '</b><div class="hint">AI Script Studio — write, revise and perform scripts with Claude, ChatGPT, Gemini, Ollama and more.</div></div></div>' +
       '<button class="btn sm ghost" data-action="shortcuts">' + ic('keyboard') + 'Keyboard shortcuts</button></div>';
@@ -2356,7 +2358,7 @@ Object.assign(ACTIONS, {
     el.disabled = true;
     try {
       const r = await api.labExportKit({ route: L.route, design: L.design, base: L.base, loraRank: L.loraRank, tokenizer: String(L.tokenizer || '').trim() || 'new', name: L.name, epochs: L.epochs, context: L.workload.context });
-      toast('Training kit ready: ' + r.train + ' training + ' + r.eval + ' held-out examples (dataset ' + r.hash + '). Run run.ps1 in the folder.', 'ok', { label: 'Open folder', fn: () => api.reveal(r.dir) });
+      toast('Training kit ready: ' + r.train + ' training + ' + r.eval + ' held-out examples (dataset ' + r.hash + '). Run ' + onOS('run.ps1', 'run.sh') + ' in the folder.', 'ok', { label: 'Open folder', fn: () => api.reveal(r.dir) });
     } finally { el.disabled = false; }
   },
   'lab-distill': async el => {
@@ -2436,7 +2438,7 @@ function renderRemote() {
         : '<div class="hint">The Android app isn’t bundled in this build yet. Build it with <code>npm run android</code>, then <code>npm run dist</code>. Until then, the remote works in your phone’s browser.</div>') +
     '</div>' +
     '<div class="card"><h3>' + ic('globe') + 'Use it from anywhere</h3><div class="hint remote-help">' +
-      '<p><b>Same Wi-Fi:</b> works right away. The first time, let Scripty through Windows Firewall on <i>Private</i> networks.</p>' +
+      '<p><b>Same Wi-Fi:</b> works right away. ' + onOS('The first time, let Scripty through Windows Firewall on <i>Private</i> networks.', 'If this PC runs a firewall (such as ufw), allow port ' + Number(port) + ' from your home network.') + '</p>' +
       '<p><b>Away from home:</b> install the free <b>Tailscale</b> app on this PC and on your phone and sign in to both. Then open <code>http://&lt;this PC’s Tailscale name&gt;:' + port + '/</code> on the phone and link with a code. Everything travels inside your own encrypted network.</p>' +
       '<p><b>Keep it private:</b> don’t port-forward this to the public internet. The link is built for trusted networks.</p>' +
       '<p><b>Install like an app:</b> after linking, choose “Add to Home Screen” in your phone’s browser.</p></div></div></div>';
@@ -2519,6 +2521,7 @@ async function init() {
   state.settings = withDefaults(cfg.settings);
   state.providers = cfg.providers;
   state.info = await api.info();
+  $('#keys-where').textContent = onOS('your Windows account', 'your system keyring');
   state.lab = withLabDefaults(await api.labGet());
   api.onLab(d => { if (lab.pull && d.name === lab.pull.name) { lab.pull.status = d.status; if (d.total) lab.pull.pct = Math.round(100 * (d.completed || 0) / d.total); renderLabPull(); } });
   state.sfxLib = await api.sfxList();

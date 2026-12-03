@@ -274,7 +274,7 @@ function createAiApps({ load, save, store, ask, late = () => {}, encrypt = () =>
       known(kind);
       return zip({
         'manifest.json': JSON.stringify({ manifest_version: '0.3', name: 'scripty', display_name: 'Scripty', version, description: 'Read your Scripty scripts and briefs, and send drafts you can apply with one click.', author: { name: 'Scripty' }, license: 'MIT',
-          server: { type: 'node', entry_point: 'server/index.js', mcp_config: { command: 'node', args: ['${__dirname}/server/index.js'] } }, tools: TOOLS.map(t => ({ name: t.name, description: t.description })), compatibility: { platforms: ['win32'], runtimes: { node: '>=18.0.0' } } }, null, 2),
+          server: { type: 'node', entry_point: 'server/index.js', mcp_config: { command: 'node', args: ['${__dirname}/server/index.js'] } }, tools: TOOLS.map(t => ({ name: t.name, description: t.description })), compatibility: { platforms: [process.platform], runtimes: { node: '>=18.0.0' } } }, null, 2),
         'server/config.json': JSON.stringify({ url: url(), secret, about: { version, tools: TOOLS, instructions: INSTRUCTIONS, versions: [MODERN, ...LEGACY] } }), 'server/index.js': fs.readFileSync(path.join(__dirname, '..', 'bridge', 'index.js'), 'utf8'),
       });
     },

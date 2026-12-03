@@ -12,7 +12,8 @@ fs.mkdirSync(sfx, { recursive: true });
 const handlers = {}, noop = () => {}, events = {}, log = [];
 let ready, pick = [];
 const on = name => (ev, f) => { events[name + ':' + ev] = f; };
-const app = { setPath: noop, setName: noop, setAppUserModelId: noop, getPath: () => data, getVersion: () => '0', isPackaged: false, requestSingleInstanceLock: () => true, on: noop, quit: noop, exit: noop, whenReady: () => ({ then: f => { ready = f; } }) };
+const switched = [];
+const app = { commandLine: { appendSwitch: s => switched.push(s) }, setPath: noop, setName: noop, setAppUserModelId: noop, getPath: () => data, getVersion: () => '0', isPackaged: false, requestSingleInstanceLock: () => true, on: noop, quit: noop, exit: noop, whenReady: () => ({ then: f => { ready = f; } }) };
 class BrowserWindow { constructor() { this.webContents = { on: on('wc'), once: noop, setWindowOpenHandler: noop, send: noop }; } loadFile() {} on(ev, f) { on('win')(ev, f); } isDestroyed() { return false; } minimize() {} }
 let blockers = new Set(), nextBlocker = 0;
 const electron = { app, BrowserWindow, ipcMain: { handle: (c, f) => { handlers[c] = f; }, on: noop }, dialog: { showOpenDialog: async () => ({ canceled: !pick.length, filePaths: pick }) }, shell: {}, nativeTheme: {},
@@ -34,6 +35,10 @@ const lib = () => JSON.parse(fs.readFileSync(path.join(sfx, 'library.json'), 'ut
 const setLib = l => fs.writeFileSync(path.join(sfx, 'library.json'), JSON.stringify(l));
 const wav = (n = 100) => W.encode([new Float32Array(n).fill(0.1)], W.RATE);
 test.after(() => { Module._load = load; fs.rmSync(root, { recursive: true, force: true }); });
+
+test('the switches this OS needs are set before the app starts, and no others', () => {
+  assert.deepEqual(switched, require('../src/core/desktop.js').switches(process.platform));
+});
 
 test('the stand-in phone app exists only for the self-check of a source checkout', () => {
   const { apkFor } = require('../src/core/remote.js'), real = path.join(root, 'none', 'Scripty-Remote.apk'), dir = path.join(root, 'stub');

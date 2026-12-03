@@ -274,7 +274,7 @@ test('names, ports and frames', async () => {
 
 const stalled = (port, key, list, p = '/api/route/events') => new Promise(r => { const q = http.get({ host: '127.0.0.1', port, path: p, agent: false, headers: { authorization: 'Bearer ' + key } }, res => { res.pause(); res.on('error', () => {}); list.push(q); r(res.statusCode); }); q.on('error', () => {}); });
 test('a replaced connection that stopped reading does not linger, and ends at once with its link', async () => {
-  const layers = Array(20).fill({ type: 'tone', freq: 500, dur: 0.1 }), fill = async s => { for (let b = 0; b < 4; b++) { for (let i = 1; i < 300; i++) s.routing.send(cleanEvent(play(i, { id: 'gen-1', layers }))); await sleep(15); } }; // in turns: Windows accepts any single write at once
+  const layers = Array(20).fill({ type: 'tone', freq: 500, dur: 0.1 }), fill = async s => { for (let b = 0; b < 16; b++) { for (let i = 1; i < 300; i++) s.routing.send(cleanEvent(play(i, { id: 'gen-1', layers }))); await sleep(15); } }; // in turns: Windows accepts any single write at once. About 15 MB, more than Linux's own buffers for one connection (4 MB sent + 6 MB received), or the stalled page never backs up there
   const s = setup({ replaceMs: 1500, maxPending: 1e9 }), a = await obsRow(s), open = [];
   try {
     for (let i = 0; i < 4; i++) { await stalled(a.port, a.key, open); await fill(s); }

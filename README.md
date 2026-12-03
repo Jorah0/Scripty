@@ -90,3 +90,11 @@ npm run dist       # build the installer and portable exe into dist/
 `node --test` covers the core logic (length math, prompts, cue parsing, sound matching, provider requests and stream parsing). `electron . --smoke` launches the real app, runs an in-app self-test across every view, and fails on any console error. Add `--shot=<dir>` to save screenshots.
 
 Data (projects, settings, sound library) lives in `%APPDATA%\Scripty`.
+
+## Linux (x86-64, Ubuntu 24.04)
+
+- **Run from the source:** `npm ci`, `node node_modules/electron/install.js`, then `npm start`. `npm run dist:linux` builds `dist/Scripty-<version>.AppImage`; running an AppImage needs `libfuse2t64`.
+- **System packages:** `speech-dispatcher` and `espeak-ng` for the table read's voices (Scripty turns Chromium's speech-dispatcher on), GNOME Keyring or KWallet so API keys are encrypted (without one, keys are kept as on a PC without encryption, and AI voice and Claude desktop setups refuse to keep theirs), `python3` (and `python-is-python3` for `npm run verify`).
+- **Sound routing:** the devices are your PulseAudio or PipeWire outputs, by their own names. For an output of Scripty's own: `pactl load-module module-null-sink sink_name=scripty sink_properties=device.description=Scripty`, then capture it in OBS with *Audio Output Capture (PulseAudio)*.
+- **Start at sign-in** writes `~/.config/autostart/scripty.desktop` (installed AppImage only). **Keys in other apps** need an Xorg session; under Wayland other apps may keep them. **Model Lab** kits get `run.sh` in place of `run.ps1`.
+- Data lives in `~/.config/Scripty`. Signing, `npm run cert` and the Android build are Windows only.

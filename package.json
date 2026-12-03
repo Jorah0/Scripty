@@ -11,16 +11,18 @@
     "presmoke": "node build/ensure-deps.js",
     "preverify": "node build/ensure-deps.js",
     "predist": "node build/ensure-deps.js",
-    "start": "set ELECTRON_RUN_AS_NODE=&& electron .",
+    "start": "node build/electron.js .",
     "test": "node --test test/*.test.js",
-    "smoke": "set ELECTRON_RUN_AS_NODE=&& electron . --smoke",
+    "smoke": "node build/electron.js . --smoke",
     "verify": "python scripts/verify.py",
     "icon": "python build/make_icon.py",
     "cert": "set PSModulePath=&& powershell -NoProfile -ExecutionPolicy Bypass -File build/make-cert.ps1",
     "android": "powershell -ExecutionPolicy Bypass -File android/build-apk.ps1",
     "emulator": "powershell -ExecutionPolicy Bypass -File android/emulator.ps1",
     "test:android": "node test/android.e2e.js",
-    "dist": "electron-builder --win nsis portable"
+    "dist": "electron-builder --win nsis portable",
+    "predist:linux": "node build/ensure-deps.js",
+    "dist:linux": "electron-builder --linux AppImage"
   },
   "devDependencies": {
     "electron": "^45.5.0",
@@ -62,6 +64,13 @@
       "target": [
         "nsis",
         "portable"
+      ]
+    },
+    "linux": {
+      "icon": "build/icon.png",
+      "category": "AudioVideo",
+      "target": [
+        "AppImage"
       ]
     },
     "nsis": {
