@@ -21,8 +21,45 @@ test('the details reach the prompt only when there are any', () => {
 });
 test('junk options fall back, good ones stay', () => {
   const d = Ph.options(); for (const bad of [null, 5, 'x', { kind: 'constructor', level: 9, length: '__proto__', count: 1e9, by: {}, about: 7 }, { level: '3' }]) assert.deepEqual(Ph.options(bad), d);
-  const good = { kind: 'degrade', level: 0, length: 'two', count: 20, custom: 'c', by: 'b', about: 'a' }; assert.deepEqual(Ph.options(good), good);
+  const good = { kind: 'degrade', kinds: ['degrade', 'flirt'], mode: 'emote', level: 0, length: 'two', count: 20, custom: 'c', by: 'b', about: 'a', forms: [{ name: 'Q', how: '' }] }; assert.deepEqual(Ph.options(good), good);
+  for (const bad of [{ mode: 'constructor' }, { mode: 'EMOTE' }, { mode: 1 }]) assert.equal(Ph.options(bad).mode, 'say');
+});
+test('several kinds: kept in the order picked, once each; the first is the kind; settings from before kinds still read', () => {
+  assert.deepEqual(Ph.options({ kinds: ['tease', 'x', 'constructor', 'praise', 'tease'] }).kinds, ['tease', 'praise']); assert.equal(Ph.options({ kinds: ['tease', 'praise'] }).kind, 'tease');
+  assert.deepEqual(Ph.options({ kind: 'flirt' }).kinds, ['flirt'], 'only kind: from an older version, or a stored set');
+  for (const bad of [{ kinds: [] }, { kinds: 'praise' }, { kinds: ['nope'] }]) assert.deepEqual(Ph.options(bad).kinds, ['praise']);
+  assert.deepEqual(Ph.cleanSet(set('k', 1)).kinds, ['flirt']); assert.equal(Ph.cleanSet(set('k', 1)).mode, 'say', 'a set from before modes was said aloud');
+});
+test('emotes: asked for as actions, read back bare, named on the set', () => {
+  const say = Ph.buildPrompt({ kind: 'flirt', by: 'Sam' }), emote = Ph.buildPrompt({ kind: 'flirt', by: 'Sam', mode: 'emote' });
+  assert.match(emote.user, /^Write 10 different emotes: things the speaker does, not words they say\. In each, the speaker flirts with the listener\./); assert.match(emote.user, /Done by: Sam/);
+  assert.match(emote.system, /roleplay/); assert.match(emote.system, /no numbers, bullets, asterisks/); assert.ok(!/say aloud|Spoken by/.test(emote.system + emote.user));
+  assert.match(say.user, /^Write 10 different phrases\./); assert.match(say.system, /say aloud/); assert.ok(!/emote/.test(say.system + say.user), 'control: said aloud is as before');
+  assert.deepEqual(Ph.parse('*leans in*\n(smiles)\n[sighs softly]\n- *grins* wide\n1. bites her lip\n*leans in*', 9, false, true), ['leans in', 'smiles', 'sighs softly', 'grins wide', 'bites her lip']);
+  assert.deepEqual(Ph.parse('(smiles) then (winks)', 9, false, true), ['(smiles) then (winks)'], 'only one bracket around the whole line is taken off');
+  assert.deepEqual(Ph.parse('*whispers* come here\n(laughs)', 9), ['*whispers* come here', '(laughs)'], 'control: said aloud keeps them');
+  assert.equal(Ph.label(Ph.options({ kind: 'flirt', level: 1, mode: 'emote' })), 'Flirt · Gentle · Emote');
+  assert.equal(Ph.filter([Ph.cleanSet(set('e', 1, { mode: 'emote' })), set('s', 2)], 'emote').length, 1, 'found by it');
   assert.equal(Ph.options({ about: 'a\nb'.padEnd(900, 'x') }).about.length, 400); assert.ok(!/\n/.test(Ph.options({ by: 'a\nb' }).by));
+});
+test('forms: none, one, or several mixed, each with how it goes', () => {
+  const ask = forms => Ph.buildPrompt({ kind: 'flirt', forms }).user;
+  assert.ok(!/Form|Mix these/.test(ask([])), 'none: no form is asked for');
+  assert.match(ask([Ph.FORMS[0]]), /\nForm of each: Question: a question to the listener\.$/m);
+  const two = ask([Ph.FORMS[1], { name: 'Rhyme', how: 'two lines that rhyme' }, { name: 'Haiku' }]);
+  assert.match(two, /Mix these forms, about as many of each:\n- Order: an instruction or order\n- Rhyme: two lines that rhyme\n- Haiku(\n|$)/); assert.ok(two.includes('flirts with the listener'), 'the kind stays');
+  assert.equal(Ph.label(Ph.options({ kind: 'flirt', level: 1, forms: [{ name: 'A' }, { name: 'B' }] })), 'Flirt · Gentle · A / B'); assert.equal(Ph.label(Ph.options({ kind: 'flirt', level: 1 })), 'Flirt · Gentle');
+  assert.equal(Ph.filter([Ph.cleanSet(set('f', 1, { forms: [{ name: 'Rhyme' }] })), set('g', 2)], 'rhyme').length, 1, 'found by its form');
+});
+test('forms are checked: named, once, short, and never too many', () => {
+  const junk = [null, 'x', 7, {}, { name: '' }, { name: {} }, { name: '  ' }, { name: 'A', how: 5 }, { name: 'a' }, { name: 'B\nC', how: 'x'.repeat(900) }, { name: 'n'.repeat(99) }];
+  assert.deepEqual(Ph.cleanForms(junk).map(f => [f.name.length, f.how.length]), [[1, 0], [3, 200], [40, 0]]); assert.equal(Ph.cleanForms(junk)[1].name, 'B C');
+  for (const bad of [null, 'x', { 0: { name: 'A' } }]) assert.deepEqual(Ph.cleanForms(bad), []);
+  const many = Array.from({ length: 60 }, (_, i) => ({ name: 'F' + i }));
+  assert.equal(Ph.cleanForms(many).length, Ph.MAX_OWN); assert.equal(Ph.MAX_OWN, 50);
+  assert.deepEqual(Ph.cleanForms([{ name: 'question', how: 'mine' }, { name: 'Mine' }]).map(f => f.name), ['Mine'], 'a given name is taken: theirs would never be sent'); assert.equal(Ph.options({ forms: many }).forms.length, Ph.MAX_FORMS);
+  assert.ok(Ph.FORMS.length <= Ph.MAX_FORMS && Ph.options({ forms: Ph.FORMS }).forms.length === Ph.FORMS.length, 'every given form can be picked at once');
+  assert.deepEqual(Ph.cleanSet(set('old', 1)).forms, [], 'a set from before forms reads as none');
 });
 test('a reply is read however it is dressed up', () => {
   for (const [r, want] of [

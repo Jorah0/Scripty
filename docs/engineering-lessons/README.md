@@ -52,3 +52,4 @@ Approved by: <name, when adopted>
 | [0009](0009-compare-before-merging-rules.md) | Compare old and new line by line before one rule replaces several | test (test/scriptfile.test.js) | proposed |
 | [0010](0010-keep-the-key-before-sending-it.md) | Keep the key before sending it, and expect every answer to be lost | test (test/remote.test.js, app self-check, test/android.e2e.js) | proposed |
 | [0011](0011-an-override-answers-for-what-it-replaces.md) | An override answers for everything it replaces | test (test/branding.test.js) | proposed |
+| [0012](0012-a-limit-on-reading-is-a-limit-on-adding.md) | A limit on reading is a limit on adding | test (app self-check, test/phrases.test.js) | proposed |

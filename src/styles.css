@@ -431,6 +431,9 @@ kbd { font: 600 10.5px var(--ui); padding: 1px 5px; border-radius: 4px; border: 
 .ph-form { max-height: calc(100vh - 80px); overflow: auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; position: sticky; top: 0; }
 .ph-pair { display: flex; flex-wrap: wrap; gap: 14px; }
 .ph-group { display: flex; flex-direction: column; gap: 6px; }
+.ph-add { display: grid; grid-template-columns: 1fr 1fr auto; gap: 8px; }
+.ph-mine { display: inline-flex; align-items: center; }
+.ph-mine .icon-btn { padding: 2px 4px; }
 .ph-top { position: sticky; top: -20px; z-index: 1; display: flex; gap: 8px; padding: 8px 0; margin: -8px 0; background: var(--bg); }
 #ph-go { flex: none; min-width: 150px; }
 .ph-form .chip { padding: 5px 12px; font-size: 12.5px; }
