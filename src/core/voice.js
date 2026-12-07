@@ -5,6 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const W = require('./wav.js');
+const K = require('./scriptkit.js');
 
 const HOST = 'https://api.elevenlabs.io'; // the only place the key, a line or a request ever goes
 const VOICE_ID = /^[A-Za-z0-9]{8,64}$/, MODEL_ID = /^[a-z0-9_]{3,60}$/, FILE_ID = /^voice-[0-9a-f]{40}$/;
@@ -42,7 +43,8 @@ const unused = (o, caps) => FIELDS.filter(([k, s, , , , value]) => (value(o[s]) 
 /** The text that is sent: plain words, or for a model that reads them with (directions) as [tags]. */
 function lineText(line, caps, o) {
   if (!caps.tags || o.voiceTags === false) return line.text;
-  return line.say.replace(/\(([^()]*)\)/g, (_, d) => (d.trim() && d.length <= 80 ? '[' + d.trim() + ']' : ' ')).replace(/[*_#>`~]/g, '').replace(/\s+/g, ' ').trim();
+  // what the reader skips, by the reader's own rule: a direction with a pair of its own is one tag
+  return line.say.replace(K.PARENS, m => { const d = m.slice(1, -1).replace(/[()（）]/g, '').trim(); return d && d.length <= 80 ? '[' + d + ']' : ' '; }).replace(/[*_#>`~]/g, '').replace(/\s+/g, ' ').trim();
 }
 function request(line, o, caps) {
   const body = { text: lineText(line, caps, o), model_id: caps.id };

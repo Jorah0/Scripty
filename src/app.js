@@ -108,6 +108,8 @@ const state = {
 const brief = () => state.project.brief;
 const editor = () => $('#editor');
 const wpm = () => Number(brief().wpm) || K.typeOf(brief().type).wpm;
+/** What the length counts: the spoken words, or in an emote-only script (nothing is said aloud) all of its words, as read. */
+const lengthNow = a => (brief().delivery === 'emote' ? { words: a.words, seconds: Math.round(a.words / wpm() * 60) } : { words: a.spokenWords, seconds: a.seconds });
 const targetPlan = () => K.lengthPlan({ type: brief().type, value: brief().length.value, unit: brief().length.unit, wpm: brief().wpm });
 const pname = id => (state.providers[id] && state.providers[id].label) || id;
 const pcolor = id => (state.providers[id] && state.providers[id].color) || '#888';
@@ -137,7 +139,7 @@ function newProject(type) {
   return {
     id: uid(), title: 'Untitled script', createdAt: Date.now(), updatedAt: Date.now(), content: '', snapshots: [], runs: [], voices: {}, aiVoices: {}, sfxOverrides: {},
     brief: {
-      mode: 'create', type, title: '', ideas: '', focus: '', audience: '', tones: [], tags: [], pov: '', rating: '', language: 'English',
+      mode: 'create', type, title: '', ideas: '', focus: '', audience: '', tones: [], tags: [], pov: '', rating: '', language: 'English', delivery: 'say',
       people: 1, characters: [{ name: '', notes: '', lore: '' }], scene: { location: '', describe: '', context: '' }, length: { value: t.defaultLength[0], unit: t.defaultLength[1] }, wpm: 0, options: [],
       include: { sfx: true, music: false, visuals: false, timestamps: false, pauses: ['asmr', 'meditation'].includes(type) },
       extra: '', useEditorAsSource: true, source: '',
@@ -156,7 +158,7 @@ function normalizeProject(p) {
   return {
     ...d, ...p,
     title: typeof p.title === 'string' ? p.title : d.title, content: typeof p.content === 'string' ? p.content : '',
-    brief: { ...d.brief, ...b, type: d.brief.type, mode: Object.hasOwn(K.MODES, b.mode) ? b.mode : 'create', tones: strs(b.tones), tags: strs(b.tags), options: strs(b.options),
+    brief: { ...d.brief, ...b, type: d.brief.type, mode: Object.hasOwn(K.MODES, b.mode) ? b.mode : 'create', delivery: Object.hasOwn(K.DELIVERIES, b.delivery) ? b.delivery : 'say', tones: strs(b.tones), tags: strs(b.tags), options: strs(b.options),
       people: Math.max(1, Math.min(200, Math.round(Number(b.people)) || 1)), length: { ...d.brief.length, ...(b.length || {}) }, include: { ...d.brief.include, ...(b.include || {}) },
       scene: { ...d.brief.scene, ...(b.scene && typeof b.scene === 'object' ? b.scene : {}) },
       characters: arr(b.characters).length ? b.characters.map(c => ({ ...obj(c), ...Object.fromEntries(['name', 'notes', 'lore'].map(k => [k, String(obj(c)[k] ?? '')])) })) : d.brief.characters },
@@ -442,7 +444,9 @@ function renderBrief() {
         '<input id="tag-in" placeholder="' + (b.tags.length ? '' : 'Type and press Enter') + '"></div></div>' +
       '<div class="three"><div class="field"><label>Point of view</label><select class="input" data-bind="brief.pov">' + opts(POVS, b.pov) + '</select></div>' +
         '<div class="field"><label>Rating</label><select class="input" data-bind="brief.rating">' + opts(RATINGS, b.rating) + '</select></div>' +
-        '<div class="field"><label>Language</label><select class="input" data-bind="brief.language">' + opts(LANGUAGES, b.language) + '</select></div></div></div></details>' +
+        '<div class="field"><label>Language</label><select class="input" data-bind="brief.language">' + opts(LANGUAGES, b.language) + '</select></div></div>' +
+      '<div class="field"><label>Lines</label><select class="input" data-bind="brief.delivery" title="Emotes are actions, written as NAME: (action) so the reader does not say them">' +
+        opts(Object.keys(K.DELIVERIES), Object.hasOwn(K.DELIVERIES, b.delivery) ? b.delivery : 'say', Object.values(K.DELIVERIES)) + '</select></div></div></details>' +
     '<details class="card" open><summary>' + ic('users') + 'Cast<span class="sum-meta">' + b.people + (b.people === 1 ? ' person' : ' people') + '</span></summary><div class="card-body">' +
       '<div class="row gap"><span class="lbl">Number of people</span><div class="stepper"><button data-action="people" data-d="-1" aria-label="Fewer">−</button><span>' + b.people + '</span><button data-action="people" data-d="1" aria-label="More">+</button></div>' +
       '<button class="icon-btn" data-action="detect-cast" title="Fill from the speakers in your script" style="margin-left:auto">' + ic('search') + 'Detect</button></div>' +
@@ -664,7 +668,7 @@ function buildPerform(text, interactive) {
       inner += t && interactive ? '<span id="' + seg + '">' + fmtInline(raw) + '</span>' : fmtInline(raw); // the reader finds its words inside this span
       const who = speaker || 'NARRATOR', before = held && held.who === who ? held.text : '';
       if (t) { seq.push({ type: 'speech', speaker: who, text: t, say: before + raw.trim(), el: id, seg, next: next() }); held = null; }
-      else if (/^\s*\([^()]{1,80}\)\s*$/.test(raw)) held = { who, text: before + raw.trim() + ' ' };
+      else if (/^\s*\(.{1,80}\)\s*$/.test(raw)) held ={ who, text: before + raw.trim() + ' ' };
     };
     for (const c of K.parseCues(body)) { part(body.slice(last, c.start)); inner += chip(c); last = c.end; }
     part(body.slice(last));
@@ -1053,10 +1057,12 @@ function buildBriefForAI(silent) {
   }
   return b;
 }
+const anAngle = () => K.ANGLES[Math.floor(Math.random() * K.ANGLES.length)];
 async function generate(customPrompt) {
   if (state.genRun) { cancelRun(state.genRun); return; }
   const b = buildBriefForAI();
   if (!b) return;
+  b.angle = anAngle(); // a new lean for each draft: the same brief twice must not come back alike
   const e = state.settings.engine;
   const title = K.MODES[b.mode].label + ' · ' + K.typeOf(b.type).label;
   const proj = state.project, startText = editor().value;
@@ -1087,7 +1093,7 @@ async function generate(customPrompt) {
       r = state.genRun = newRun('generate', title, STRATEGIES[e.strategy][0]);
       updateGenerateBtn();
       const lanes = e.room.map(m => addLane(r, m, 'Draft'));
-      const texts = await Promise.all(lanes.map(l => runLane(r, l, K.buildPrompt(b))));
+      const texts = await Promise.all(lanes.map(l => runLane(r, l, K.buildPrompt({ ...b, angle: anAngle() })))); // each writer leans its own way
       const drafts = lanes.map((l, i) => texts[i] ? { name: pname(l.provider), text: texts[i], lane: l } : null).filter(Boolean);
       if (drafts.length === 1) r.final = drafts[0].lane.id;
       else if (drafts.length > 1 && !r.cancelled) {
@@ -1157,19 +1163,54 @@ async function runTool(key, extra) {
   const lane = addLane(r, m);
   const prompt = K.buildToolPrompt(t.prompt, editor().value, brief());
   if (!editor().value.trim()) prompt.user += '\n\nBrief:\n' + K.buildPrompt({ ...brief(), mode: 'create' }).user;
-  await runLane(r, lane, prompt);
+  const seenKey = proj.id + ':' + key;
+  if (t.fresh) prompt.user = K.withEarlier(prompt.user, toolSeen[seenKey]);
+  const text = await runLane(r, lane, prompt);
+  if (text && t.fresh) toolSeen[seenKey] = ((toolSeen[seenKey] || '') + '\n' + text).slice(-6000);
   finishRun(r, proj);
 }
+/** Per project and tool, while the app is open: what a list tool or Brainstorm gave, so the next press asks for new ones. */
+const toolSeen = {};
 async function brainstorm() {
   const m = primaryMember();
   if (!checkReady([m])) return;
   const list = $('#idea-list');
   list.innerHTML = '<span class="muted"><span class="spinner"></span> Brainstorming with ' + esc(pname(m.provider)) + '…</span>';
   try {
-    const text = await callAI(m, 'You are Scripty, a creative script ideation partner.', K.TOOL_ACTIONS.ideas.prompt + '\n\nBrief so far:\n' + K.buildPrompt({ ...brief(), mode: 'create' }).user, null, null, { maxTokens: 4000 });
-    const ideas = text.split('\n').map(x => x.replace(/^[\s\-*•\d.)]+/, '').trim()).filter(x => x.length > 8).slice(0, 10);
-    list.innerHTML = ideas.map(i => '<button data-action="use-idea" data-v="' + esc(i) + '" title="Add to ideas">' + esc(i) + '</button>').join('') || '<span class="muted">No ideas came back.</span>';
+    const seenKey = state.project.id + ':brainstorm', seen = toolSeen[seenKey] || [], old = new Set(seen.map(x => x.toLowerCase()));
+    const text = await callAI(m, 'You are Scripty, a creative script ideation partner.', K.withEarlier(K.TOOL_ACTIONS.ideas.prompt + '\n\nBrief so far:\n' + K.buildPrompt({ ...brief(), mode: 'create' }).user, seen.join('\n')), null, null, { maxTokens: 4000 });
+    const said = text.split('\n').map(x => x.replace(/^[\s\-*•\d.)]+/, '').trim()).filter(x => x.length > 8), ideas = said.filter(x => !old.has(x.toLowerCase())).slice(0, 10); // one shown before is not shown again
+    toolSeen[seenKey] = [...seen, ...ideas].slice(-60);
+    list.innerHTML = ideas.map(i => '<button data-action="use-idea" data-v="' + esc(i) + '" title="Add to ideas">' + esc(i) + '</button>').join('') || '<span class="muted">' + (said.length ? 'Every idea that came back was one shown before. Press again.' : 'No ideas came back.') + '</span>';
   } catch (err) { list.innerHTML = ''; toast(cleanErr(err), 'err'); }
+}
+/** Self-check: the Studio's Lines choice is offered, reaches the request and is checked when read; Brainstorm asks for new ideas and never shows one twice. */
+async function freshCheck() {
+  const errs = [], ok = (c, m) => { if (!c) errs.push(m); }, seenKey = state.project.id + ':brainstorm', titlesKey = state.project.id + ':titles';
+  const keep = { call: callAI, delivery: brief().delivery, mode: brief().mode, runs: state.project.runs.slice(), ideas: toolSeen[seenKey], titles: toolSeen[titlesKey], engine: JSON.parse(JSON.stringify(state.settings.engine)), ready: state.providers.ollama.ready, toasts: $('#toasts').innerHTML };
+  try {
+    Object.assign(state.settings.engine, { mode: 'single', single: { provider: 'ollama', model: 'm' } }); state.providers.ollama.ready = true; delete toolSeen[seenKey];
+    await setView('studio'); renderBrief();
+    const sel = $('[data-bind="brief.delivery"]'); ok(sel && [...sel.options].map(o => o.value).join() === 'say,emote,mix' && sel.value === (Object.hasOwn(K.DELIVERIES, keep.delivery) ? keep.delivery : 'say'), 'the Lines choice is offered');
+    sel.value = 'emote'; sel.dispatchEvent(new Event('input', { bubbles: true })); ok(brief().delivery === 'emote' && /Write emotes only/.test(K.buildPrompt(brief()).system), 'Emotes only reaches the request');
+    ok(normalizeProject({ brief: { delivery: 'nope' } }).brief.delivery === 'say' && normalizeProject({ brief: {} }).brief.delivery === 'say' && normalizeProject({ brief: { delivery: 'mix' } }).brief.delivery === 'mix', 'a project file is checked: junk or none reads as said aloud');
+    const asked = []; let reply = 'Idea one is a good one.\nIdea two is a good one.'; callAI = async (m, s, u) => { asked.push(u); return reply; };
+    await brainstorm(); ok($$('#idea-list button').length === 2 && !/Already suggested/.test(asked[0]), 'ideas are shown');
+    reply = 'IDEA ONE IS A GOOD ONE.\nIdea three is a new one.'; await brainstorm();
+    ok($$('#idea-list button').map(b => b.textContent).join('|') === 'Idea three is a new one.' && /Already suggested earlier[\s\S]*Idea two is a good one\./.test(asked[1]), 'the next press asks for new ones and never shows one again: ' + $('#idea-list').textContent);
+    await brainstorm(); ok(/one shown before/.test($('#idea-list').textContent), 'only repeats back: said so, not "no ideas"');
+    const len = lengthNow({ words: 150, spokenWords: 0, seconds: 0 }); ok(len.words === 150 && len.seconds > 0, 'an emote-only script has a length: ' + JSON.stringify(len));
+    brief().mode = 'create'; asked.length = 0; callAI = async (m, s, u) => { asked.push(u); throw new Error('stand-in'); }; // fails, so nothing is applied
+    await generate(); ok(asked.length === 1 && /- Fresh take: lean on /.test(asked[0]), 'a draft gets a fresh angle');
+    delete toolSeen[titlesKey]; asked.length = 0; callAI = async (m, s, u) => { asked.push(u); return asked.length === 1 ? 'Title Alpha' : 'Title Beta'; };
+    await runTool('titles'); await runTool('titles');
+    ok(!/Already suggested/.test(asked[0]) && /Already suggested earlier[\s\S]*Title Alpha/.test(asked[1] || ''), 'Titles is told what it gave before');
+  } catch (e) { errs.push('threw ' + (e.stack || e)); } finally {
+    callAI = keep.call; brief().delivery = keep.delivery; brief().mode = keep.mode; state.project.runs = keep.runs; if (keep.ideas) toolSeen[seenKey] = keep.ideas; else delete toolSeen[seenKey];
+    if (keep.titles) toolSeen[titlesKey] = keep.titles; else delete toolSeen[titlesKey];
+    state.settings.engine = keep.engine; state.providers.ollama.ready = keep.ready; renderBrief(); $('#toasts').innerHTML = keep.toasts;
+  }
+  return errs.join('; ');
 }
 function previewPrompt() {
   const b = buildBriefForAI(true);
@@ -1178,8 +1219,8 @@ function previewPrompt() {
   const room = state.settings.engine.mode === 'room';
   openModal({
     title: 'Prompt preview', wide: true,
-    body: '<div class="hint">This is exactly what Scripty sends' + (room ? ' to each writer (the Writers\' Room adds its merge, judge or relay steps afterwards)' : '') +
-      '. About ' + tokens.toLocaleString() + ' input tokens. Edit it and generate with your version if you like.</div>' +
+    body: '<div class="hint">This is what Scripty sends' + (room ? ' to each writer (the Writers\' Room adds its merge, judge or relay steps afterwards)' : '') +
+      '. The Generate button also adds a fresh angle picked at random for each draft; this preview, and a version you edit here, go without one. About ' + tokens.toLocaleString() + ' input tokens. Edit it and generate with your version if you like.</div>' +
       '<div class="field"><label>System</label><textarea class="input" id="pp-sys" rows="8">' + esc(p.system) + '</textarea></div>' +
       '<div class="field"><label>Message</label><textarea class="input" id="pp-user" rows="14">' + esc(p.user) + '</textarea></div>',
     actions: [
@@ -1241,12 +1282,12 @@ function renderAssist(body) {
   updateSelNote();
 }
 function renderLengthTool(body) {
-  const a = state.analysis, plan = targetPlan(), t = K.typeOf(brief().type);
-  if (!a.spokenWords) { body.innerHTML = '<div class="empty">' + ic('timer') + '<div><b>Live length analysis</b></div><div class="hint">Target: ' + plan.words.toLocaleString() + ' words (' + K.fmtTime(plan.seconds) + '). Start writing and this panel tracks runtime, pacing and speaker balance.</div></div>' +
+  const a = { ...state.analysis, ...lengthNow(state.analysis) }, plan = targetPlan(), t = K.typeOf(brief().type);
+  if (!a.words) { body.innerHTML = '<div class="empty">' + ic('timer') + '<div><b>Live length analysis</b></div><div class="hint">Target: ' + plan.words.toLocaleString() + ' words (' + K.fmtTime(plan.seconds) + '). Start writing and this panel tracks runtime, pacing and speaker balance.</div></div>' +
     '<div class="advice">' + K.adviseLength(brief().type, plan.seconds).map(x => '<div class="' + x.level + '">' + esc(x.text) + '</div>').join('') + '</div>'; return; }
   const max = Math.max(plan.seconds * 1.4, a.seconds, 1);
   const over = a.seconds > plan.seconds * 1.1, under = a.seconds < plan.seconds * 0.9;
-  const diff = Math.abs(a.spokenWords - plan.words);
+  const diff = Math.abs(a.words - plan.words);
   const verdict = over ? '<div class="warn">About ' + K.fmtTime(a.seconds - plan.seconds) + ' over target. Trim roughly ' + diff.toLocaleString() + ' words.</div>'
     : under ? '<div class="warn">About ' + K.fmtTime(plan.seconds - a.seconds) + ' under target. Add roughly ' + diff.toLocaleString() + ' words.</div>'
     : '<div class="ok">On target — within 10% of ' + K.fmtTime(plan.seconds) + '.</div>';
@@ -1259,7 +1300,7 @@ function renderLengthTool(body) {
     '<div class="hint">Green zone = within 10% of target · ' + wpm() + ' wpm' + (a.pauseSeconds ? ' · includes ' + K.fmtTime(a.pauseSeconds) + ' of pauses' : '') + '</div></div>' +
     '<div class="advice">' + verdict + '</div>' +
     ((over || under) ? '<div class="row gap" style="margin:10px 0"><button class="btn sm primary" data-action="fit-length">' + ic('wand') + (over ? 'Trim' : 'Expand') + ' to ~' + plan.words.toLocaleString() + ' words</button></div>' : '') +
-    '<div class="stat-grid">' + stat(a.words.toLocaleString(), 'total words') + stat(a.spokenWords.toLocaleString(), 'spoken words') + stat(a.scenes, 'sections') +
+    '<div class="stat-grid">' + stat(state.analysis.words.toLocaleString(), 'total words') + stat(a.spokenWords.toLocaleString(), 'spoken words') + stat(a.scenes, 'sections') +
       stat(a.cues.filter(c => c.kind === 'sfx').length, 'sound cues') + stat(a.avgSentence, 'words / sentence') + stat(a.flesch == null ? '—' : a.flesch, K.readingLevel(a.flesch)) + '</div>' +
     (bars ? '<div class="tool-section"><h4>' + ic('users') + 'Speaking share</h4>' + bars + '</div>' : '') +
     '<div class="tool-section"><h4>' + ic('info') + 'Advice for ' + esc(t.label) + '</h4><div class="advice">' + K.adviseLength(brief().type, a.seconds).map(x => '<div class="' + x.level + '">' + esc(x.text) + '</div>').join('') +
@@ -1650,8 +1691,8 @@ const ACTIONS = {
   tool: el => runTool(el.dataset.k),
   ask: () => { const q = $('#ask-q').value.trim(); if (!q) return; runTool(null, 'Answer this question about the script concisely and specifically: ' + q); },
   'fit-length': () => {
-    const plan = targetPlan(), a = state.analysis, over = a.seconds > plan.seconds;
-    assist((over ? 'Trim' : 'Expand') + ' this script to about ' + plan.words + ' spoken words (it has ' + a.spokenWords + ' now). Keep the structure, voice, cues and best lines; ' +
+    const plan = targetPlan(), a = lengthNow(state.analysis), over = a.seconds > plan.seconds;
+    assist((over ? 'Trim' : 'Expand') + ' this script to about ' + plan.words + (brief().delivery === 'emote' ? ' words of emotes' : ' spoken words') + ' (it has ' + a.words + ' now). Keep the structure, voice, cues and best lines; ' +
       (over ? 'cut repetition, filler and the weakest beats.' : 'add depth, examples and beats that fit the brief.'), over ? 'Trim to length' : 'Expand to length', true);
   },
   'play-all-cues': async () => { for (const c of state.analysis.cues.filter(x => x.kind !== 'pause')) { const p = playCueLabel(c.label, null, 4, true); if (p) await p; } },
@@ -2672,6 +2713,7 @@ window.__scripty = {
     const readerErr = await this.readerCheck();
     ok(!readerErr, 'reader: ' + readerErr);
     const phErr = await phrasesCheck(); ok(!phErr, 'Phrases: ' + phErr);
+    const freshErr = await freshCheck(); ok(!freshErr, 'Studio lines and fresh ideas: ' + freshErr);
     const planErr = await planCheck(); ok(!planErr, 'ChatGPT plan: ' + planErr);
     const voiceErr = await voiceCheck(); ok(!voiceErr, 'AI voices: ' + voiceErr);
     const clipErr = await this.clipCheck();

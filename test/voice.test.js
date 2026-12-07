@@ -78,6 +78,7 @@ test('directions become voice tags only for models that read them, and only when
   assert.equal(lineText({ text, say }, { tags: false }, {}), text);
   assert.equal(lineText({ text, say }, { tags: true }, { voiceTags: false }), text);
   assert.equal(lineText({ text: 'a', say: '(' + 'x'.repeat(200) + ') a' }, { tags: true }, {}), 'a', 'a long note is not a direction');
+  assert.equal(lineText({ text: 'Hello there', say: '(leans in (slowly) and smiles) Hello there' }, { tags: true }, {}), '[leans in slowly and smiles] Hello there', 'a direction with a pair of its own is one tag, never read');
 });
 
 test('a line is paid for once: kept, asked twice at once, and kept in memory until it is stored', async () => {

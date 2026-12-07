@@ -128,5 +128,7 @@ test('a hostile file cannot hang the window', () => {
     ['transition', () => K.isHeading('CUT TO' + S + 'x')], ['blank lines', () => F.fromFountain('\n'.repeat(100000) + 'x' + '\n '.repeat(50000))], ['reasoning', () => K.withoutReasoning(S + '\n'.repeat(50000) + S + '</think>x')],
     ['analysis (', () => K.analyzeScript('('.repeat(100000), 150)], ['analysis [', () => K.analyzeScript('['.repeat(100000), 150)], ['analysis {', () => K.analyzeScript('{'.repeat(100000), 150)], ['analysis .', () => K.analyzeScript('.'.repeat(100000) + 'a', 150)], ['words', () => K.spokenWords('('.repeat(100000))], ['kanji', () => F.fromRtf('{\\rtf1\\ansi\\ansicpg932 ' + "\\'83e".repeat(60000) + '}')],
     ['cues', () => F.toFountain('T', '[SFX '.repeat(20000), 'd')], ['cues in parentheses', () => K.analyzeScript('(SFX: '.repeat(15000), 150)],
+    ['nested directions', () => K.analyzeScript('(a '.repeat(30000) + ')'.repeat(30000), 150)], ['open then closed', () => K.analyzeScript('('.repeat(50000) + 'a' + ')'.repeat(50000), 150)],
+    ['a direction of 10 MB', () => K.spokenWords('SAM: (' + 'a '.repeat(5200000) + ')')],
     ['speaker', () => K.speakerOf('A:' + S + 'x\u2028y')], ['name', () => K.isName('AL' + S + 'x')], ['export', () => F.toFountain('T', 'A' + S + '(', 'd')]]) { const t = performance.now(); f(); assert.ok(performance.now() - t < 1500, n + ' took ' + Math.round(performance.now() - t) + ' ms'); }
 });

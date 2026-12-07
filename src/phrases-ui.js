@@ -7,7 +7,8 @@ const ph = { o: Ph.options(), mine: [], sets: [], loaded: false, error: '', q: '
 /** An emote is stored bare: shown and copied *like this*, as a chat shows it. */
 const shownLine = (s, l) => (s.mode === 'emote' ? '*' + l + '*' : l);
 const same = (a, b) => a.toLowerCase() === b.toLowerCase();
-let cancelPhrase = id => api.cancel(id); // a check replaces it
+let cancelPhrase = id => api.cancel(id); // a check replaces these two
+let savePhrases = sets => api.phraseAdd(sets);
 const phSave = () => { state.settings.phrases = { ...ph.o }; saveSettings(); };
 
 async function openPhrases() {
@@ -74,33 +75,43 @@ async function makePhrases(opts) {
   if (!checkReady([m])) return;
   const batch = ph.batch = { stopped: false, i: 0, n: o.kinds.length };
   ph.q = $('#ph-q').value = ''; // a search would hide what is being made
-  try { for (const k of o.kinds) { batch.i++; if (!(await makeSet(Ph.options({ ...o, kinds: [k] }), m)) || batch.stopped) break; } }
+  const b = brief(); // one batch follows the script open when Generate was pressed
+  try { for (const k of o.kinds) { batch.i++; if (!(await makeSet(Ph.options({ ...o, kinds: [k] }), m, b)) || batch.stopped) break; } } // stopped: also between two sets, while one is saved
   finally { ph.batch = null; showPhraseOptions(); renderPhrases(); }
 }
 /** One set; false when it was stopped or failed. */
-async function makeSet(o, m) {
+async function makeSet(o, m, b) {
   const model = m.model || defModel(m.provider), run = ph.run = { ...o, id: uid(), reqId: uid(), at: Date.now(), ai: pname(m.provider) + (model ? ' · ' + model : ''), lines: [], text: '', stopped: false };
-  const avoid = ph.sets.filter(s => s.kind === o.kind && s.custom === o.custom && s.mode === o.mode).flatMap(s => s.lines).slice(0, 30);
-  const p = Ph.buildPrompt(o, { language: brief().language, rating: brief().rating, avoid }), emote = o.mode === 'emote';
+  const avoid = ph.sets.filter(s => s.kind === o.kind && s.custom === o.custom && s.mode === o.mode).flatMap(s => s.lines).slice(0, 60);
+  const angle = Ph.ANGLES[Math.floor(Math.random() * Ph.ANGLES.length)]; // a new lean each time: the same choices twice must not come back alike
+  const p = Ph.buildPrompt(o, { language: b.language, rating: b.rating, avoid, angle }), emote = o.mode === 'emote';
+  /** The reply's lines, without any made before (the model may repeat one it was told to avoid). */
+  const seen = Ph.seenOf(ph.sets), fresh = (t, cut) => Ph.unseen(Ph.parse(t, 40, cut, emote), seen).slice(0, o.count);
   showPhraseOptions(); renderPhrases(); $('#view-phrases').scrollTop = 0;
   const how = { stop: '' }; let text = '', failed = '';
   try {
     text = await callAI(m, p.system, p.user, t => {
-      run.text += t; const lines = Ph.parse(run.text, o.count, true, emote);
+      run.text += t; const lines = fresh(run.text, true);
       if (lines.length !== run.lines.length) { run.lines = lines; if (state.view === 'phrases') $('#ph-live').innerHTML = phraseSetHTML(run, true); }
     }, run.reqId, how);
   } catch (e) { failed = cleanErr(e); }
   ph.run = null;
-  const set = Ph.cleanSet({ ...run, lines: Ph.parse(text || run.text, o.count, run.stopped || !!failed || ['length', 'refusal'].includes(how.ended), emote) }); // what was written before a stop or an error is kept too
+  const cut = run.stopped || !!failed || ['length', 'refusal'].includes(how.ended), said = Ph.parse(text || run.text, 40, cut, emote);
+  const set = Ph.cleanSet({ ...run, lines: fresh(text || run.text, cut) }); // what was written before a stop or an error is kept too
   if (set) ph.sets = Ph.addSets(ph.sets, [set]);
-  if (failed) toast(failed, 'err'); else if (!set && !run.stopped) toast('No phrases came back. Try again or pick another model.', 'err');
+  if (failed) toast(failed, 'err');
+  else if (!set && !run.stopped) toast(said.length ? 'Every line that came back was one made before, so none was kept. Try again.' : 'No phrases came back. Try again or pick another model.', 'err');
   showPhraseOptions(); renderPhrases();
-  if (set) await api.phraseAdd(ph.sets).catch(e => toast('These phrases are shown but could not be saved yet: ' + cleanErr(e), 'err')); // all of them: main adds only those it does not have, so one that failed before is saved now
+  if (set) await savePhrases(ph.sets).catch(e => toast('These phrases are shown but could not be saved yet: ' + cleanErr(e), 'err')); // all of them: main adds only those it does not have, so one that failed before is saved now
   return !failed && !run.stopped;
 }
 const phSetOf = el => ph.sets.find(s => s.id === el.closest('[data-set]').dataset.set);
-/** "Said by" in front, if a script can read it as a speaker: anything else would be read aloud. An emote goes in (parentheses), which the reader skips. */
-const spoken = (s, line) => { const by = s.by.toUpperCase(); line = s.mode === 'emote' ? '(' + line + ')' : line; return by && Object.keys(K.analyzeScript(by + ': x', 150).speakers).length === 1 ? by + ': ' + line : line; };
+/** "Said by" in front, if a script can read it as a speaker: anything else would be read aloud. An emote goes in (parentheses), which the reader skips;
+    brackets of its own are taken out: the reader takes one pair inside a direction, not more. */
+const spoken = (s, line) => {
+  const by = s.by.toUpperCase(); line = s.mode === 'emote' ? '(' + line.replace(/[()（）]/g, '') + ')' : line;
+  return by && Object.keys(K.analyzeScript(by + ': x', 150).speakers).length === 1 ? by + ': ' + line : line;
+};
 /** On a line of its own after the cursor's; a selection is never replaced and a line never split. */
 function insertPhrase(s, line) {
   const ed = editor(), was = ed.selectionEnd, end = ed.value.indexOf('\n', was), at = end < 0 ? ed.value.length : end, before = ed.value.slice(0, at), after = ed.value.slice(at);
@@ -157,7 +168,7 @@ Object.assign(ACTIONS, {
 /** Self-check: the AI is a stand-in and the clipboard is left alone. */
 async function phrasesCheck() {
   const errs = [], ok = (c, m) => { if (!c) errs.push(m); };
-  const keep = { call: callAI, text: editor().value, set: state.settings.phrases, forms: state.settings.phraseForms, engine: JSON.parse(JSON.stringify(state.settings.engine)), ready: state.providers.ollama.ready, toasts: $('#toasts').innerHTML, snaps: [...state.project.snapshots], cancel: cancelPhrase };
+  const keep = { call: callAI, text: editor().value, set: state.settings.phrases, forms: state.settings.phraseForms, engine: JSON.parse(JSON.stringify(state.settings.engine)), ready: state.providers.ollama.ready, toasts: $('#toasts').innerHTML, snaps: [...state.project.snapshots], cancel: cancelPhrase, save: savePhrases };
   const asked = [], click = s => $(s).click(), until = async f => { for (let i = 0; i < 100 && !f(); i++) await sleep(20); return f(); };
   let reply = '', copied = '', hold = null;
   try {
@@ -204,7 +215,7 @@ async function phrasesCheck() {
     { const lost = { ...ph.sets[0], id: uid(), lines: ['Not saved yet.'] }; ph.sets = Ph.addSets(ph.sets, [lost]); callAI = async () => 'And now.'; click('#ph-go'); await until(() => ph.sets.length === 8 && !ph.batch); await sleep(80); const l = await api.phraseList(); ok(l.length === 8 && l.some(s => s.id === lost.id), 'one that could not be saved is saved with the next: ' + l.length); }
     { const l2 = { ...ph.sets[0], id: uid() }; ph.loaded = false; ph.sets = [l2]; await openPhrases(); ok((await api.phraseList()).some(s => s.id === l2.id) && ph.sets.length === 9, 'or when the list can be read again'); }
     // forms: any number mixed, your own kept, and removed only when asked
-    { let user = ''; callAI = async (m, s, u) => { user = u; return 'Formed.'; };
+    { let user = '', made = 0; callAI = async (m, s, u) => { user = u; return 'Formed ' + ++made + '.'; };
       const fb = n => $$('[data-action="ph-form"]').find(b => b.dataset.name === n), names = () => ph.o.forms.map(f => f.name).join(), n = $('#ph-fname'), h = $('#ph-fhow');
       fb('Question').click(); fb('Order').click(); fb('Question').click(); ok(names() === 'Order' && fb('Order').getAttribute('aria-pressed') === 'true' && fb('Question').getAttribute('aria-pressed') === 'false', 'a form is picked and unpicked: ' + names());
       n.value = 'Rhyme'; h.value = 'two lines that rhyme'; n.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
@@ -241,19 +252,32 @@ async function phrasesCheck() {
       { let go; const before = users.length, h = new Promise(r => { go = r; }); cancelPhrase = () => go(); callAI = async (m, s, u, f) => { users.push(u); f('One.\n'); await h; return 'One.\n'; };
         click('#ph-go'); await until(() => ph.run && ph.run.lines.length); ok(/1 of 3/.test($('#ph-live').textContent), 'which of how many is being written is said: ' + $('#ph-live').textContent);
         click('#ph-go'); await until(() => !ph.batch); cancelPhrase = keep.cancel; ok(users.length === before + 1 && /Generate 3 sets/.test($('#ph-go').textContent), 'Stop ends the rest too: ' + (users.length - before)); }
+      { let go; const before = users.length, h = new Promise(r => { go = r; }); callAI = async (m, s, u) => { users.push(u); return 'Saved first.'; }; savePhrases = async sets => { await h; return api.phraseAdd(sets); };
+        click('#ph-go'); await until(() => users.length === before + 1 && !ph.run); click('#ph-go'); go(); await until(() => !ph.batch); savePhrases = keep.save; await sleep(50);
+        ok(users.length === before + 1 && (await api.phraseList()).some(s => s.lines[0] === 'Saved first.'), 'Stop between two sets, while one is saved, ends the rest and keeps that one: ' + (users.length - before)); }
       { const before = users.length; callAI = async (m, s, u) => { users.push(u); throw new Error('down'); }; $('#toasts').innerHTML = ''; click('#ph-go'); await until(() => !ph.batch);
         ok(users.length === before + 1 && /down/.test($('#toasts').textContent), 'a failure ends the rest, and is said: ' + (users.length - before)); } }
     // emotes: actions, not words, one toggle away; shown and copied *like this*, and put in a script where the reader skips them
     { let sys = '', user = ''; ph.o.kinds = ['flirt']; ph.o.kind = 'flirt'; click('[data-k="mode"][data-v="emote"]');
       ok(ph.o.mode === 'emote' && $('[data-k="mode"][data-v="emote"]').classList.contains('active') && !$('[data-k="mode"][data-v="say"]').classList.contains('active'), 'one toggle: ' + ph.o.mode);
-      callAI = async (m, s, u) => { sys = s; user = u; return '*leans in close*\n(smiles slowly)\n[sighs]\nbites her lip'; }; click('#ph-go'); await until(() => !ph.batch && user);
+      callAI = async (m, s, u) => { sys = s; user = u; return '*leans in close*\n(smiles slowly)\n[sighs]\nbites her lip\n_hums (softly) and sways_'; }; click('#ph-go'); await until(() => !ph.batch && user);
       ok(/emotes: things the speaker does/.test(user) && /flirts/.test(user) && /Done by: Sam/.test(user) && /roleplay/.test(sys) && !/say aloud/.test(sys), 'emotes are asked for: ' + user);
-      ok(ph.sets[0].lines.join('|') === 'leans in close|smiles slowly|sighs|bites her lip' && $('#phrases-list .ph-line').textContent === '*leans in close*' && / · Emote$/.test($('#phrases-list .ph-head b').textContent), 'stored bare, shown as emotes: ' + ph.sets[0].lines);
+      ok(ph.sets[0].lines.join('|') === 'leans in close|smiles slowly|sighs|bites her lip|hums (softly) and sways' && $('#phrases-list .ph-line').textContent === '*leans in close*' && / · Emote$/.test($('#phrases-list .ph-head b').textContent), 'stored bare, shown as emotes: ' + ph.sets[0].lines);
       click('[data-action="ph-copy"]'); ok(copied === '*leans in close*', 'copied as one: ' + copied); click('[data-action="ph-copyall"]'); ok(copied.split('\n')[3] === '*bites her lip*', 'all of them: ' + copied);
-      const ed = editor(); ed.value = ''; click('[data-action="ph-insert"]'); ok(ed.value === 'SAM: (leans in close)\n', 'in the script, where it is not read aloud: ' + ed.value); $('#toasts .toast:last-child button').click();
+      const ed = editor(); ed.value = ''; click('[data-action="ph-insert"]'); ok(ed.value === 'SAM: (leans in close)\n' && !K.analyzeScript(ed.value, 150).spokenWords, 'in the script, where it is not read aloud: ' + ed.value); $('#toasts .toast:last-child button').click();
+      ed.value = ''; $$('[data-action="ph-insert"]')[4].click(); ok(ed.value === 'SAM: (hums softly and sways)\n' && !K.analyzeScript(ed.value, 150).spokenWords, 'one with brackets of its own is not read aloud either: ' + ed.value); $('#toasts .toast:last-child button').click();
       click('[data-k="mode"][data-v="say"]'); user = ''; click('#ph-go'); await until(() => !ph.batch && user); ok(/different phrases/.test(user) && /say aloud/.test(sys) && ph.o.mode === 'say', 'and back to words said aloud'); }
+    // every press varies, and nothing made before comes back
+    { const users = []; let reply2 = ''; callAI = async (m, s, u) => { users.push(u); return reply2; }; const angle = u => (u.match(/This batch leans on (.+?)\. /) || [])[1];
+      reply2 = 'Line 1.\nBrand new one.\nLINE 2.'; const n0 = ph.sets.length; click('#ph-go'); await until(() => !ph.batch && users.length); // Line 1 and 2: made by the batch above
+      ok(ph.sets.length === n0 + 1 && ph.sets[0].lines.join('|') === 'Brand new one.', 'lines made before are dropped, whatever their case: ' + ph.sets[0].lines);
+      ok(Ph.ANGLES.includes(angle(users[0])) && /do not repeat these/.test(users[0]), 'a lean is picked and what came before is listed: ' + users[0]);
+      for (let i = 0; i < 6; i++) { reply2 = 'Fresh ' + i + '.'; click('#ph-go'); await until(() => !ph.batch && users.length === i + 2); }
+      ok(new Set(users.map(angle)).size > 1, 'the lean changes from press to press: ' + users.map(angle));
+      $('#toasts').innerHTML = ''; reply2 = 'Brand new one.\nfresh 1.'; const n1 = ph.sets.length; click('#ph-go'); await until(() => !ph.batch && users.length === 8);
+      ok(ph.sets.length === n1 && /made before/.test($('#toasts').textContent), 'a reply of repeats only is no set, and is said: ' + $('#toasts').textContent); }
   } catch (e) { errs.push('threw ' + (e.stack || e)); } finally {
-    callAI = keep.call; cancelPhrase = keep.cancel; delete navigator.clipboard.writeText;
+    callAI = keep.call; cancelPhrase = keep.cancel; savePhrases = keep.save; delete navigator.clipboard.writeText;
     for (const s of ph.sets) await api.phraseRemove(s.id).catch(() => {});
     ph.sets = []; ph.q = ''; state.providers.ollama.ready = keep.ready; state.settings.engine = keep.engine; state.settings.phrases = keep.set; state.settings.phraseForms = keep.forms; saveSettings();
     await setView('studio'); editor().value = keep.text; state.project.snapshots = keep.snaps; refreshAnalysis(); $('#toasts').innerHTML = keep.toasts;

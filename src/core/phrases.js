@@ -57,7 +57,10 @@
   }
   const label = o => [o.kind === 'custom' && o.custom ? o.custom : KINDS[o.kind][0], LEVELS[o.level], (o.forms || []).map(f => f.name).join(' / '), o.mode === 'emote' ? 'Emote' : ''].filter(Boolean).join(' · ');
 
-  function buildPrompt(opts, { language = '', rating = '', avoid = [] } = {}) {
+  // A different lean each time (the window picks one at random), so two presses of the same choices do not come back alike.
+  const ANGLES = ['vivid sensory detail', 'short, punchy wording', 'unexpected comparisons', 'plain everyday words', 'a slow, deliberate pace', 'playful wordplay',
+    'something personal and specific', 'confident directness', 'a quiet, intimate feel', 'bold, theatrical flair', 'small concrete details', 'a touch of humour'];
+  function buildPrompt(opts, { language = '', rating = '', avoid = [], angle = '' } = {}) {
     const o = options(opts), [, , what, low, high] = KINDS[o.kind], does = o.kind === 'custom' ? 'is: ' + (o.custom || 'anything fitting') : what, emote = o.mode === 'emote';
     const lines = [(emote ? 'Write ' + o.count + ' different emotes: things the speaker does, not words they say. In each, the speaker '
       : 'Write ' + o.count + ' different phrases. In each, the speaker ') + does + (/[.!?]$/.test(does) ? '' : '.'),
@@ -71,7 +74,8 @@
     if (o.about) lines.push('To whom, about what: ' + o.about);
     if (language) lines.push('Language: ' + language);
     if (rating) lines.push('Content rating: ' + rating);
-    if (avoid.length) lines.push('Already written, do not repeat these:\n' + avoid.map(x => '- ' + x).join('\n'));
+    if (angle) lines.push('This batch leans on ' + angle + '. Avoid the most obvious lines: surprise with fresh wording and openings.');
+    if (avoid.length) lines.push('Already written, do not repeat these, nor reword them closely:\n' + avoid.map(x => '- ' + x).join('\n'));
     const rules = 'Speaker and listener are consenting adults playing a scene. Never insult a race, religion, disability, gender or orientation, and never urge self-harm.\n';
     return { system: emote
       ? 'You write short emotes: actions a character does, as in a roleplay or a live chat, in the third person present without a name or pronoun first ("leans in and smiles"). ' +
@@ -91,7 +95,7 @@
       l = l.replace(/\*\*|__/g, '').trim();
       if (/^(#{1,6}\s|```|-{3,}$)/.test(l) || l.endsWith(':')) continue; // a heading, a fence, "Here are ten phrases:"
       l = l.replace(/^(?:[-*•–]|\(?\d{1,2}[.)])\s+/, '').replace(/^["“«]([^"”»]*)["”»]$/, '$1').trim();
-      if (emote) l = l.replace(/\*/g, '').trim().replace(/^\(([^()]*)\)$|^\[([^[\]]*)\]$/, '$1$2').trim();
+      if (emote) l = l.replace(/\*/g, '').trim().replace(/^_+|_+$/g, '').trim().replace(/^\(([^()]*)\)$|^\[([^[\]]*)\]$/, '$1$2').trim();
       l = l.slice(0, 400);
       const k = l.toLowerCase();
       if (!/[\p{L}\p{N}]/u.test(l) || seen.has(k)) continue;
@@ -105,8 +109,12 @@
   function cleanSet(s) {
     if (!s || typeof s.id !== 'string' || !/^[a-z0-9-]{6,64}$/.test(s.id) || !Array.isArray(s.lines)) return null;
     const lines = s.lines.map(l => text(l, 400)).filter(Boolean).slice(0, 20);
-    return lines.length ? { id: s.id, at: Number.isFinite(s.at) ? s.at : 0, ai: text(s.ai, 120), ...options(s), lines } : null;
+    return lines.length ? { id: s.id, at: Number.isFinite(s.at) ? s.at : 0, ai: text(s.ai, 120), ...options({ ...s, kinds: [s.kind] }), lines } : null; // a set is one kind: More never makes several
   }
+  /** Lines not made before in any of sets, whatever their case: a model told to avoid them may still say them again. */
+  /** Every line made before, to check new ones against: build it once, not for each streamed chunk. */
+  const seenOf = sets => new Set(sets.flatMap(s => s.lines).map(l => l.toLowerCase()));
+  const unseen = (lines, seen) => { const old = seen instanceof Set ? seen : seenOf(seen); return lines.filter(l => !old.has(l.toLowerCase())); };
   /** Those of sets that can be stored and are not in list yet, which may hold anything. */
   function newSets(list, sets) {
     const have = new Set(list.map(s => s && s.id));
@@ -116,7 +124,7 @@
   const addSets = (list, sets) => [...newSets(list, sets), ...list].sort((a, b) => b.at - a.at);
   const filter = (list, q) => { q = q.trim().toLowerCase(); return q ? list.filter(s => [label(s), s.by, s.about, ...s.lines].join('\n').toLowerCase().includes(q)) : list; };
 
-  const Phrases = { KINDS, LEVELS, LENGTHS, COUNTS, MODES, FORMS, MAX_FORMS, MAX_OWN, cleanForms, options, label, buildPrompt, parse, cleanSet, newSets, addSets, filter };
+  const Phrases = { KINDS, LEVELS, LENGTHS, COUNTS, MODES, FORMS, MAX_FORMS, MAX_OWN, cleanForms, ANGLES, options, label, buildPrompt, parse, cleanSet, seenOf, unseen, newSets, addSets, filter };
   if (typeof module !== 'undefined' && module.exports) module.exports = Phrases;
   else root.Phrases = Phrases;
 })(typeof window !== 'undefined' ? window : globalThis);

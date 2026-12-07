@@ -28,7 +28,7 @@ test('several kinds: kept in the order picked, once each; the first is the kind;
   assert.deepEqual(Ph.options({ kinds: ['tease', 'x', 'constructor', 'praise', 'tease'] }).kinds, ['tease', 'praise']); assert.equal(Ph.options({ kinds: ['tease', 'praise'] }).kind, 'tease');
   assert.deepEqual(Ph.options({ kind: 'flirt' }).kinds, ['flirt'], 'only kind: from an older version, or a stored set');
   for (const bad of [{ kinds: [] }, { kinds: 'praise' }, { kinds: ['nope'] }]) assert.deepEqual(Ph.options(bad).kinds, ['praise']);
-  assert.deepEqual(Ph.cleanSet(set('k', 1)).kinds, ['flirt']); assert.equal(Ph.cleanSet(set('k', 1)).mode, 'say', 'a set from before modes was said aloud');
+  assert.deepEqual(Ph.cleanSet(set('k', 1)).kinds, ['flirt']); assert.deepEqual(Ph.cleanSet(set('k', 1, { kinds: ['praise', 'tease', 'scold'] })).kinds, ['flirt'], 'a stored set is one kind, so More makes one'); assert.equal(Ph.cleanSet(set('k', 1)).mode, 'say', 'a set from before modes was said aloud');
 });
 test('emotes: asked for as actions, read back bare, named on the set', () => {
   const say = Ph.buildPrompt({ kind: 'flirt', by: 'Sam' }), emote = Ph.buildPrompt({ kind: 'flirt', by: 'Sam', mode: 'emote' });
@@ -36,6 +36,7 @@ test('emotes: asked for as actions, read back bare, named on the set', () => {
   assert.match(emote.system, /roleplay/); assert.match(emote.system, /no numbers, bullets, asterisks/); assert.ok(!/say aloud|Spoken by/.test(emote.system + emote.user));
   assert.match(say.user, /^Write 10 different phrases\./); assert.match(say.system, /say aloud/); assert.ok(!/emote/.test(say.system + say.user), 'control: said aloud is as before');
   assert.deepEqual(Ph.parse('*leans in*\n(smiles)\n[sighs softly]\n- *grins* wide\n1. bites her lip\n*leans in*', 9, false, true), ['leans in', 'smiles', 'sighs softly', 'grins wide', 'bites her lip']);
+  assert.deepEqual(Ph.parse('_tilts head_\n__nods__', 9, false, true), ['tilts head', 'nods'], 'italics too');
   assert.deepEqual(Ph.parse('(smiles) then (winks)', 9, false, true), ['(smiles) then (winks)'], 'only one bracket around the whole line is taken off');
   assert.deepEqual(Ph.parse('*whispers* come here\n(laughs)', 9), ['*whispers* come here', '(laughs)'], 'control: said aloud keeps them');
   assert.equal(Ph.label(Ph.options({ kind: 'flirt', level: 1, mode: 'emote' })), 'Flirt · Gentle · Emote');
@@ -60,6 +61,14 @@ test('forms are checked: named, once, short, and never too many', () => {
   assert.deepEqual(Ph.cleanForms([{ name: 'question', how: 'mine' }, { name: 'Mine' }]).map(f => f.name), ['Mine'], 'a given name is taken: theirs would never be sent'); assert.equal(Ph.options({ forms: many }).forms.length, Ph.MAX_FORMS);
   assert.ok(Ph.FORMS.length <= Ph.MAX_FORMS && Ph.options({ forms: Ph.FORMS }).forms.length === Ph.FORMS.length, 'every given form can be picked at once');
   assert.deepEqual(Ph.cleanSet(set('old', 1)).forms, [], 'a set from before forms reads as none');
+});
+test('no repeats: a lean asked for when given, and lines made before are dropped', () => {
+  const p = Ph.buildPrompt({ kind: 'praise' }, { angle: Ph.ANGLES[2], avoid: ['Old one'] }).user;
+  assert.match(p, /This batch leans on unexpected comparisons\. Avoid the most obvious lines/); assert.match(p, /do not repeat these, nor reword them closely:\n- Old one/);
+  assert.ok(!/leans on/.test(Ph.buildPrompt({ kind: 'praise' }).user), 'control: none when none is given'); assert.ok(Ph.ANGLES.length > 5 && new Set(Ph.ANGLES).size === Ph.ANGLES.length);
+  const sets = [set('a', 1, { lines: ['Good girl.', 'Well done.'] }), set('b', 2, { lines: ['Yes.'] })];
+  assert.deepEqual(Ph.unseen(['GOOD GIRL.', 'New.', 'yes.', 'Also new.'], sets), ['New.', 'Also new.']); assert.deepEqual(Ph.unseen(['A.'], []), ['A.']);
+  assert.deepEqual(Ph.unseen(['GOOD GIRL.', 'New.', 'yes.', 'Also new.'], Ph.seenOf(sets)), ['New.', 'Also new.'], 'built once, it answers the same');
 });
 test('a reply is read however it is dressed up', () => {
   for (const [r, want] of [

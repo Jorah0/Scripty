@@ -81,6 +81,45 @@ test('buildPrompt carries every brief field the user set', () => {
   assert.match(p.user, /\d+ words/);
   assert.match(p.system, /\[SFX:/, 'SFX cue convention is taught when SFX enabled');
 });
+test('lines: said aloud as before, emotes only, or a mix; emotes in (parentheses), which the reader skips', () => {
+  const sys = delivery => K.buildPrompt({ type: 'asmr', delivery }).system;
+  for (const d of [undefined, 'say', 'nope']) assert.ok(!/emote/i.test(sys(d)), 'said aloud: no emote rule (' + d + ')');
+  assert.match(sys('emote'), /Write emotes only: what each character does, never words they say/); assert.ok(!/Mix lines/.test(sys('emote')));
+  assert.match(sys('mix'), /Mix lines said aloud with emotes/); assert.ok(!/emotes only/.test(sys('mix')));
+  assert.match(K.buildAssistPrompt('Punch up', 'x', { delivery: 'mix' }).system, /Mix lines said aloud/, 'a revision keeps to it too');
+  assert.deepEqual(Object.keys(K.DELIVERIES), ['say', 'emote', 'mix']);
+  assert.equal(K.analyzeScript('SAM: (leans in close and smiles)\nSAM: (laughs softly)', 150).spokenWords, 0, 'the form asked for is not read aloud');
+  const spoken = t => K.analyzeScript(t, 150).spokenWords;
+  assert.equal(spoken('SAM: (leans in (slowly) and smiles)'), 0, 'a direction with a pair of its own is not read aloud');
+  assert.equal(spoken('SAM: Hi (whisper) there (laughs).'), 2, 'two directions on a line stay two');
+  assert.equal(spoken('SAM: (a (b c)'), 0, 'brackets that do not pair read as before');
+  assert.deepEqual(K.parseCues('(SFX: door (loud)) [SFX: rain [heavy]] {SFX: wind}').map(c => c.label), ['door (loud)', 'rain [heavy]', 'wind']);
+  const sysOf = (o, mode) => (mode ? K.buildPrompt({ type: 'asmr', mode, ...o }) : K.buildAssistPrompt('Fix grammar', 'x', o)).system;
+  for (const d of ['emote', 'mix']) {
+    assert.match(sysOf({ delivery: d }), /A line already written keeps its form/, d + ': an edit does not turn spoken lines into emotes');
+    assert.match(sysOf({ delivery: d }, 'fix'), /keeps its form/, d + ': nor does Fix');
+    for (const m of ['create', 'revise', 'continue']) assert.ok(!/keeps its form/.test(sysOf({ delivery: d }, m)), d + ' ' + m + ': new writing follows the choice');
+  }
+  assert.ok(!/keeps its form/.test(sysOf({ delivery: 'say' })), 'said aloud: nothing added');
+  const target = delivery => K.buildPrompt({ type: 'asmr', delivery, length: { value: 5, unit: 'minutes' } }).user;
+  assert.match(target('emote'), /Target length: ~\d+ words of emotes in all/, 'nothing is spoken: the target counts the emotes');
+  assert.match(target('say'), /Target length: ~\d+ words \(about 5:00 spoken/);
+});
+test('a new draft leans a different way; list tools are told what they gave before', () => {
+  const u = (mode, angle) => K.buildPrompt({ type: 'youtube', mode, angle, source: 'S' }).user;
+  assert.match(u('create', K.ANGLES[0]), /- Fresh take: lean on an unexpected opening\. Avoid the most predictable/);
+  assert.match(u('adapt', K.ANGLES[1]), /Fresh take/);
+  for (const m of ['revise', 'fix', 'continue']) assert.ok(!/Fresh take|unlike an earlier/.test(u(m, K.ANGLES[1])), m + ': it keeps to the script');
+  const b = { type: 'youtube', angle: K.ANGLES[2] }, d = [{ name: 'A', text: 'one' }, { name: 'B', text: 'two' }];
+  for (const [n, p] of [['merge', K.synthesisPrompt(d, b)], ['judge', K.judgePrompt(d, b)], ...K.RELAY_STAGES.slice(1).map(s => [s.id, s.make(b, 'x', { draft: 'y' })])])
+    assert.ok(!/Fresh take|unlike an earlier/.test(p.user), n + ': a step that builds on earlier text is not told to be unlike it');
+  assert.match(K.RELAY_STAGES[0].make(b).user, /Fresh take/, 'the outline, where the relay starts, does lean');
+  assert.ok(!/Fresh take/.test(u('create')), 'control: none without an angle'); assert.equal(new Set(K.ANGLES).size, K.ANGLES.length);
+  assert.equal(K.withEarlier('Ask.', ''), 'Ask.'); assert.equal(K.withEarlier('Ask.', '  '), 'Ask.');
+  assert.match(K.withEarlier('Ask.', '1. Old title'), /^Ask\.\n\nAlready suggested earlier; give new ones and none of these again:\n1\. Old title$/);
+  assert.ok(K.withEarlier('Ask.', 'x'.repeat(9000)).length < 6200, 'only the latest of what came before');
+  for (const k of ['titles', 'thumbnail', 'ideas']) assert.equal(K.TOOL_ACTIONS[k].fresh, true, k); assert.ok(!K.TOOL_ACTIONS.doctor.fresh, 'a critique may repeat what is still true');
+});
 
 test('sound variation: identity at 0, bounded, and never repeats the previous variant', () => {
   assert.deepEqual(K.soundVariation(0), { pitch: 1, gain: 1, offset: 0, semis: 0 });

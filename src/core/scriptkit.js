@@ -192,9 +192,10 @@
   // ---------- cues ----------
   const CUE_WORDS = 'SFX|SOUND|FX|MUSIC|AMBIENCE|AMBIENT|PAUSE|BEAT|BREATH';
   const CUE_RE = new RegExp(
-    '\\[\\s*(' + CUE_WORDS + ')\\b\\s*[:\\-\\u2013]?\\s*([^\\]]{0,4000})\\]' + // a limit: without one, a file of open cues is searched to its end for each
-    '|\\(\\s*(SFX|SOUND|FX|MUSIC|AMBIENCE)\\b\\s*[:\\-\\u2013]\\s*([^)]{0,4000})\\)' +
-    '|\\{\\s*(SFX|SOUND|FX|MUSIC|AMBIENCE)\\b\\s*[:\\-\\u2013]?\\s*([^}]{0,4000})\\}' +
+    // a limit, and no further than the next open bracket (one pair inside may be): else a file of open cues is searched far for each
+    '\\[\\s*(' + CUE_WORDS + ')\\b\\s*[:\\-\\u2013]?\\s*((?:[^\\[\\]]|\\[[^\\[\\]]*\\]){0,4000})\\]' +
+    '|\\(\\s*(SFX|SOUND|FX|MUSIC|AMBIENCE)\\b\\s*[:\\-\\u2013]\\s*((?:[^()]|\\([^()]*\\)){0,4000})\\)' +
+    '|\\{\\s*(SFX|SOUND|FX|MUSIC|AMBIENCE)\\b\\s*[:\\-\\u2013]?\\s*((?:[^{}]|\\{[^{}]*\\}){0,4000})\\}' +
     '|\\*\\*\\s*(SFX|SOUND|MUSIC)\\s*:\\s*\\*\\*\\s*([^\\n\\[({]*)', 'gi');
 
   function cueKind(word) {
@@ -294,10 +295,11 @@
   // ’ only where a name has it (O’Brien), and the colon of a time (5:30) ends no name.
   const SPEAKER_RE = /^(?:\*\*)?([\p{Lu}\p{Lo}](?:[\p{L}\p{M}\p{N}'.\-・ ]|’(?=\p{Lu})){0,28}?)(?:\s*[(（]([^)）]*)[)）])?(?:\*\*)?\s*[:：](?!(?<=\d[:：])\d)/u;
   const NAME_RE = /^(\p{Lu}[\p{Lu}\p{M}\p{N}'’.\- ]{1,28})(?:\s{0,8}\([^()]*\)){0,2}$/u;
-  // Directions, [cues] and {notes} are never spoken. For text.replace(PARENS, ...): looks no further than the last closing bracket, or a file of
+  // Directions, [cues] and {notes} are never spoken; a direction may hold one (pair) of its own, as in (leans in (slowly) and smiles). For text.replace(PARENS, ...): looks no further than the last closing bracket, or a file of
   // open ones would be searched to its end for each.
   const pairs = list => ({ [Symbol.replace]: (s, r) => list.reduce((t, [re, end]) => { const n = t.lastIndexOf(end) + 1; return t.slice(0, n).replace(re, r) + t.slice(n); }, String(s)) });
-  const ROUND = [[/\([^)]*\)/g, ')'], [/（[^）]*）/g, '）']], SQUARE = [[/\[[^\]]*\]/g, ']'], [/\{[^}]*\}/g, '}']], PARENS = pairs(ROUND), BRACKETS = pairs(SQUARE), UNSPOKEN = pairs([...ROUND, ...SQUARE]);
+  // the nesting has a limit: a direction of millions of characters would overflow the stack
+  const ROUND = [[/\((?:[^()]|\([^()]*\)){0,4000}\)|\([^)]*\)/g, ')'], [/（(?:[^（）]|（[^（）]*）){0,4000}）|（[^）]*）/g, '）']], SQUARE = [[/\[[^\]]*\]/g, ']'], [/\{[^}]*\}/g, '}']], PARENS = pairs(ROUND), BRACKETS = pairs(SQUARE), UNSPOKEN = pairs([...ROUND, ...SQUARE]);
   const UNSPACED = /[\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Thai}\p{sc=Lao}\p{sc=Khmer}\p{sc=Myanmar}]/u; // written without spaces between words
   const WORDS = new Intl.Segmenter(undefined, { granularity: 'word' });
 
@@ -475,7 +477,8 @@
   }
 
   // ---------- prompts ----------
-  function formatRules(brief) {
+  /** keep: an edit of text already written, whose lines keep their form whatever the Lines choice. */
+  function formatRules(brief, keep) {
     const inc = brief.include || {};
     const rules = [
       'Write each spoken line as `NAME: line` when there is more than one speaker (single narrators may omit the name).',
@@ -487,8 +490,19 @@
     if (inc.visuals) rules.push('Put visual / B-roll / on-screen-text notes on their own line starting with `VISUAL:`.');
     if (inc.timestamps) rules.push('Start each section with a markdown heading containing an estimated timestamp, e.g. `## [01:30] The Twist`.');
     if (['screenplay', 'tv'].includes(brief.type)) rules.push('Use standard screenplay conventions (scene headings INT./EXT., character names in caps above dialogue).');
+    // an emote goes in (parentheses), which the reader skips: on a line of its own, as an action in the third person present
+    if (brief.delivery === 'emote') rules.push('Write emotes only: what each character does, never words they say. Put every line as `NAME: (action in the third person present)`, e.g. `SAM: (leans in close and smiles)`, with no brackets inside it. Sounds go in [SFX: ...] cues.');
+    if (brief.delivery === 'mix') rules.push('Mix lines said aloud with emotes, about one emote for every two spoken lines. Put each emote on a line of its own as `NAME: (action in the third person present)`, e.g. `SAM: (leans in close)`, with no brackets inside it.');
+    if (keep && ['emote', 'mix'].includes(brief.delivery)) rules.push('That is for lines you add. A line already written keeps its form: a line said aloud stays said aloud and an emote stays an emote, unless the instruction asks otherwise.');
     return rules;
   }
+  // How the lines are delivered: said aloud (as before), emotes only, or both. A brief from before has none: said aloud.
+  const DELIVERIES = { say: 'Said aloud', emote: 'Emotes only', mix: 'Mix of both' };
+  /** A list tool asked again: what it gave before goes with the request, so it gives new ones. */
+  const withEarlier = (user, earlier) => (earlier && earlier.trim() ? user + '\n\nAlready suggested earlier; give new ones and none of these again:\n' + earlier.trim().slice(-6000) : user);
+  // A different lean for each new draft (the window picks one at random), so the same brief twice does not come back alike.
+  const ANGLES = ['an unexpected opening', 'a structure that is not the obvious one', 'vivid sensory detail', 'sharp, surprising lines', 'a slower, more intimate pace',
+    'a bolder, more playful voice', 'small concrete details', 'an emotional turn the audience will not see coming', 'a fresh image or metaphor at its heart', 'a touch of humour'];
 
   function buildPrompt(brief) {
     brief = brief || {};
@@ -500,7 +514,7 @@
       'You are Scripty, a professional script writer and script doctor who writes production-ready scripts.',
       'Script type: ' + t.label + '. ' + t.guide,
       'Formatting conventions:',
-      ...formatRules(brief).map(r => '- ' + r),
+      ...formatRules(brief, mode === 'fix').map(r => '- ' + r),
       '- Output only the script itself: no preamble, no explanations, no closing remarks.',
       brief.language && brief.language !== 'English' ? '- Write the script in ' + brief.language + '.' : '',
     ].filter(Boolean).join('\n');
@@ -528,9 +542,11 @@
       const cast = castOf(brief).filter(c => c.name || c.notes).map(c => c.label + (c.notes ? ' (' + c.notes + ')' : ''));
       add('Cast', people + (people === 1 ? ' speaker' : ' speakers') + (cast.length ? ': ' + cast.join('; ') : ''));
     }
-    if (plan.words) add('Target length', '~' + plan.words + ' words (about ' + fmtTime(plan.seconds) + (t.reading ? ' of reading' : ' spoken at ' + plan.wpm + ' words per minute') + '). Stay within 10% of this.');
+    if (plan.words) add('Target length', '~' + plan.words + (brief.delivery === 'emote' ? ' words of emotes in all (about ' + fmtTime(plan.seconds) + ' as read at ' + plan.wpm + ' words per minute)'
+      : ' words (about ' + fmtTime(plan.seconds) + (t.reading ? ' of reading' : ' spoken at ' + plan.wpm + ' words per minute') + ')') + '. Stay within 10% of this.');
     add('Include these elements', (brief.options || []).join(', '));
     add('Additional instructions', brief.extra);
+    if (brief.angle && ['create', 'adapt'].includes(mode)) add('Fresh take', 'lean on ' + brief.angle + '. Avoid the most predictable openings, lines and jokes; make this draft unlike an earlier one.');
     const scene = sceneBlock(brief);
     if (scene) lines.push('', scene);
     if (brief.source && mode !== 'create') lines.push('', '<source>', brief.source, '</source>');
@@ -554,12 +570,12 @@
 
   const TOOL_ACTIONS = {
     doctor: { label: 'Script doctor', prompt: 'Act as a script doctor. Give a concise, prioritized critique: what works, the biggest problems (structure, pacing, hook, clarity, character, length), and specific fixes with line references. Use short markdown sections.' },
-    titles: { label: 'Titles', prompt: 'Suggest 10 compelling titles for this script. For video, optimize for click-through without clickbait lies. Return a numbered list.' },
+    titles: { label: 'Titles', fresh: true, prompt: 'Suggest 10 compelling titles for this script. For video, optimize for click-through without clickbait lies. Return a numbered list.' },
     description: { label: 'Description & tags', prompt: 'Write a publish-ready description (with a hook line, summary, and chapter list if useful) and then 15-25 comma-separated tags/keywords.' },
-    thumbnail: { label: 'Thumbnail ideas', prompt: 'Suggest 6 thumbnail concepts: short on-image text (max 4 words), the visual, and the emotion it targets.' },
+    thumbnail: { label: 'Thumbnail ideas', fresh: true, prompt: 'Suggest 6 thumbnail concepts: short on-image text (max 4 words), the visual, and the emotion it targets.' },
     chapters: { label: 'Chapters', prompt: 'Produce a chapter list with estimated timestamps (MM:SS) based on a natural speaking pace, one line per chapter.' },
     summary: { label: 'Logline & summary', prompt: 'Write a one-sentence logline and a 100-word summary.' },
-    ideas: { label: 'Brainstorm ideas', prompt: 'Brainstorm 10 distinct, specific ideas or angles for this script. One per line, each a single vivid sentence, no numbering.' },
+    ideas: { label: 'Brainstorm ideas', fresh: true, prompt: 'Brainstorm 10 distinct, specific ideas or angles for this script. One per line, each a single vivid sentence, no numbering.' },
   };
 
   function briefContext(brief) {
@@ -574,7 +590,7 @@
 
   function buildAssistPrompt(instruction, passage, brief, wholeScript) {
     const system = 'You are Scripty, an expert script editor. ' + briefContext(brief) + '\n' +
-      formatRules(brief || {}).map(r => '- ' + r).join('\n') +
+      formatRules(brief || {}, true).map(r => '- ' + r).join('\n') +
       '\nReturn only the revised passage, ready to paste back in place. No commentary, no quotes around it.';
     const user = (wholeScript && wholeScript !== passage ? 'Context (full script, for reference only):\n<script>\n' + wholeScript.slice(0, 24000) + '\n</script>\n\n' : '') +
       'Instruction: ' + instruction + '\n\nPassage to revise:\n<passage>\n' + passage + '\n</passage>';
@@ -589,8 +605,10 @@
   }
 
   // ---------- multi-AI (Writers' Room) ----------
+  // a step that builds on earlier text is not told to be unlike it: only a first draft gets the lean
+  const settled = brief => ({ ...brief, angle: undefined });
   function synthesisPrompt(drafts, brief) {
-    const base = buildPrompt(brief);
+    const base = buildPrompt(settled(brief));
     const body = drafts.map((d, i) => '<draft id="' + (i + 1) + '" author="' + d.name + '">\n' + d.text + '\n</draft>').join('\n\n');
     return {
       system: base.system,
@@ -599,7 +617,7 @@
   }
 
   function judgePrompt(drafts, brief) {
-    const base = buildPrompt(brief);
+    const base = buildPrompt(settled(brief));
     const body = drafts.map((d, i) => '<draft id="' + (i + 1) + '">\n' + d.text + '\n</draft>').join('\n\n');
     return {
       system: 'You are a strict, fair script competition judge.',
@@ -616,9 +634,9 @@
 
   const RELAY_STAGES = [
     { id: 'outline', label: 'Outline', make: (brief) => { const p = buildPrompt(brief); return { system: p.system.replace('Output only the script itself', 'Output only the outline'), user: p.user + '\n\nFirst, produce only a detailed beat-by-beat outline (sections, beats, key lines, cues, estimated timings) — not the full script.' }; } },
-    { id: 'draft', label: 'Draft', make: (brief, prev) => { const p = buildPrompt(brief); return { system: p.system, user: p.user + '\n\nWrite the full script following this outline:\n<outline>\n' + prev + '\n</outline>' }; } },
-    { id: 'critique', label: 'Critique', make: (brief, prev) => ({ system: 'You are a demanding script editor.', user: 'Brief:\n' + buildPrompt(brief).user + '\n\nCritique this draft against the brief. List the 5-10 most important, specific improvements (hook, pacing, clarity, voice, length, cues).\n\n<draft>\n' + prev + '\n</draft>' }) },
-    { id: 'polish', label: 'Polish', make: (brief, prev, history) => { const p = buildPrompt(brief); return { system: p.system, user: p.user + '\n\nApply this editorial critique to the draft and output the final, polished script.\n\n<draft>\n' + history.draft + '\n</draft>\n\n<critique>\n' + prev + '\n</critique>' }; } },
+    { id: 'draft', label: 'Draft', make: (brief, prev) => { const p = buildPrompt(settled(brief)); return { system: p.system, user: p.user + '\n\nWrite the full script following this outline:\n<outline>\n' + prev + '\n</outline>' }; } },
+    { id: 'critique', label: 'Critique', make: (brief, prev) => ({ system: 'You are a demanding script editor.', user: 'Brief:\n' + buildPrompt(settled(brief)).user + '\n\nCritique this draft against the brief. List the 5-10 most important, specific improvements (hook, pacing, clarity, voice, length, cues).\n\n<draft>\n' + prev + '\n</draft>' }) },
+    { id: 'polish', label: 'Polish', make: (brief, prev, history) => { const p = buildPrompt(settled(brief)); return { system: p.system, user: p.user + '\n\nApply this editorial critique to the draft and output the final, polished script.\n\n<draft>\n' + history.draft + '\n</draft>\n\n<critique>\n' + prev + '\n</critique>' }; } },
   ];
 
   // ---------- sound variation, AI sound recipes, hotkeys ----------
@@ -712,7 +730,7 @@
     soundVariation, sanitizeRecipe, recipeDuration, parseSoundRecipe, soundRecipePrompt, accelFromEvent,
     keepRuns, keepSnapshots, addDraft, mergeRun,
     spokenWords, timeLeft, clampWpm, WPM_MIN, WPM_MAX, SCENE_LOCATIONS,
-    SCRIPT_TYPES, TONES, MODES, UNITS, BUILTIN_SOUNDS, ASSIST_ACTIONS, TOOL_ACTIONS, RELAY_STAGES,
+    SCRIPT_TYPES, TONES, MODES, UNITS, DELIVERIES, ANGLES, withEarlier, BUILTIN_SOUNDS, ASSIST_ACTIONS, TOOL_ACTIONS, RELAY_STAGES,
     typeOf, lengthPlan, adviseLength, fmtTime, parseCues, matchSound, soundsFor, analyzeScript, readingLevel, countWords, isNoteLine, isLabel, bare, leadCues, isHeading, isName, withoutReasoning, speakerOf, pieces, PARENS, BRACKETS,
     buildPrompt, buildAssistPrompt, buildToolPrompt, synthesisPrompt, judgePrompt, parseWinner,
   };
