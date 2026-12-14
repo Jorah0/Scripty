@@ -7,6 +7,7 @@ const os = require('os');
 const crypto = require('crypto');
 const P = require('./src/core/providers.js');
 const C = require('./src/core/clips.js');
+const ScriptSearch = require('./src/core/scriptsearch.js');
 const W = require('./src/core/wav.js');
 const ML = require('./src/core/modellab.js');
 const Ph = require('./src/core/phrases.js');
@@ -1048,6 +1049,10 @@ function registerIPC() {
     while (found.size > 1000) found.delete(found.keys().next().value);
     return list.map(({ url, ...c }) => c);
   });
+  // Scripts to read: from Wikisource only. The window gives the words to look for, or the number of a text, never an address.
+  const wikiFetch = SMOKE ? () => Promise.reject(new Error('The self-check searches nothing.')) : (u, o) => fetch(u, o);
+  handle('scripts:search', (e, q) => ScriptSearch.find(str(q, 200), wikiFetch));
+  handle('scripts:get', (e, id) => ScriptSearch.get(id, wikiFetch));
   handle('clips:get', (e, id) => C.download(clipOf(id).url, fetch)); // kept in memory only; nothing is stored until it is a WAV
   handle('clips:add', (e, id, wav, label, waiting) => {
     const c = clipOf(id), lib = readJSON(SFX_INDEX(), []);

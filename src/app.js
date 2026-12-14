@@ -170,8 +170,14 @@ function normalizeProject(p) {
     snapshots: arr(p.snapshots).filter(s => s && SAFE.test(s.id) && typeof s.content === 'string').map(s => ({ ...s, words: Number(s.words) || K.countWords(s.content), t: Number(s.t) || Date.now(), label: String(s.label || 'Snapshot') })),
     runs: arr(p.runs).filter(safeRun).map(fixRun), voices: obj(p.voices), aiVoices: cleanVoices(p.aiVoices), sfxOverrides: obj(p.sfxOverrides),
     music: { id: typeof obj(p.music).id === 'string' ? p.music.id : '', volume: Number.isFinite(obj(p.music).volume) ? Math.max(0, Math.min(1, p.music.volume)) : 0.25 },
-    cueTiming: timing(p.cueTiming), cueTimings: spare.map(timing).filter(t => t.length),
+    cueTiming: timing(p.cueTiming), cueTimings: spare.map(timing).filter(t => t.length), origin: cleanOrigin(p.origin),
   };
+}
+/** Where a script that was found came from, and what its author says about using it; null for one written here. */
+function cleanOrigin(o) {
+  if (!o || typeof o !== 'object') return null;
+  const s = (k, n) => (typeof o[k] === 'string' ? o[k].trim().slice(0, n) : ''), url = s('url', 2000);
+  return { title: s('title', 200), author: s('author', 120), url: /^https?:\/\/[^\s]+$/i.test(url) ? url : '', licence: s('licence', 200), terms: (Array.isArray(o.terms) ? o.terms : []).filter(x => typeof x === 'string').slice(0, 8).map(x => x.slice(0, 300)) };
 }
 function welcomeProject() {
   const p = newProject('youtube');
@@ -1354,7 +1360,11 @@ function soundOptions(sel) {
 function renderCuesTool(body) {
   const seen = new Set();
   const cues = state.analysis.cues.filter(c => c.kind !== 'pause' && !seen.has(c.label.toLowerCase()) && seen.add(c.label.toLowerCase()));
+  const from = state.project.origin, credits = usedCredits().length + (from ? 1 : 0), scan = '<button class="btn sm" data-action="ss-scan-open" title="Looks for sounds in the text and shows them to you before anything is added">' + ic('search') + 'Scan the text for sounds</button>';
+  const credit = credits ? '<button class="btn sm ghost" data-action="copy-credits" title="Attribution for the script and the CC BY clips it uses">' + ic('copy') + 'Copy credits (' + credits + ')</button>' : '';
   body.innerHTML = deckHTML() + '<div class="tool-section"><h4>' + ic('wave') + 'Cues in this script (' + cues.length + ')</h4>' +
+    (from ? '<div class="hint" style="margin-bottom:8px">' + esc('Written by ' + (from.author || 'someone else') + '. ' + (from.licence ? from.licence + '. ' : '') + (from.terms.length ? 'The author says: ' + from.terms.join(' ') : '')) +
+      (from.url ? ' <button class="btn sm ghost" data-action="open-url" data-url="' + esc(from.url) + '">' + ic('external') + 'Its page</button>' : '') + '</div>' : '') +
     (cues.length ? cues.map(c => { const m = cueMatch(c.label); const ov = state.project.sfxOverrides[c.label.toLowerCase()] || '', wait = waitingFor(c.label).length;
       return '<div class="list-row"><button class="round-play" data-action="play-cue" data-label="' + esc(c.label) + '" title="Play">' + ic('play') + '</button>' +
         '<div class="meta"><b>' + (c.kind === 'music' ? 'MUSIC: ' : '') + esc(c.label) + '</b><span>' + (m ? '→ ' + esc(cueSays(c.label)) : '<span style="color:var(--warn)">No match</span>') + '</span></div>' +
@@ -1364,8 +1374,8 @@ function renderCuesTool(body) {
         '<select class="input" style="width:110px" data-override="' + esc(c.label.toLowerCase()) + '">' + soundOptions(ov) + '</select></div>'; }).join('') +
       '<div class="row gap wrap" style="margin-top:4px"><button class="btn sm primary" data-action="takes-all" title="Give every cue several different sounds">' + ic('layers') + 'Takes for every cue</button><button class="btn sm" data-action="play-all-cues">' + ic('play') + 'Play all in order</button>' +
       (silentCues().length ? '<button class="btn sm primary" data-action="find-all-clips" title="Searches the free sound library with each cue’s words and adds the best tested match">' + ic('search') + 'Find clips for ' + silentCues().length + ' unmatched</button>' : '') +
-      (usedCredits().length ? '<button class="btn sm ghost" data-action="copy-credits" title="Attribution for the CC BY clips this script uses">' + ic('copy') + 'Copy credits (' + usedCredits().length + ')</button>' : '') + '</div>'
-      : '<div class="hint">No [SFX: …] or [MUSIC: …] cues yet. Turn on “Sound effect cues” in the brief, use Assist → Add SFX cues, or insert them from the board below.</div>') + '</div>' +
+      scan + credit + '</div>'
+      : '<div class="hint">No [SFX: …] or [MUSIC: …] cues yet. Turn on “Sound effect cues” in the brief, use Assist → Add SFX cues, or insert them from the board below.</div><div class="row gap wrap" style="margin-top:8px">' + scan + credit + '</div>') + '</div>' +
     '<div class="tool-section"><h4>' + ic('music') + 'Quick board <span class="hint" style="text-transform:none;letter-spacing:0;font-weight:400">· click to play, Shift+click to insert</span></h4><div class="mini-board">' +
       K.BUILTIN_SOUNDS.map(s => '<button data-action="board-play" data-id="' + s.id + '" data-name="' + esc(s.name) + '" title="' + esc(s.keywords.join(', ')) + '">' + esc(s.name) + '</button>').join('') + '</div></div>';
 }
@@ -1391,6 +1401,7 @@ async function setView(v) {
   if (v === 'routing') await renderRouting();
   if (v === 'aiapps') renderAiApps();
   if (v === 'phrases') openPhrases();
+  if (v === 'scripts') openScripts();
   if (v === 'remote') { renderRemote(); refreshRemoteStatus(); }
   if (v === 'lab') openLab();
   if (v !== 'studio') { stopRead(); readerFull(false); }
@@ -2170,8 +2181,8 @@ Object.assign(ACTIONS, {
     if (done) toast(added + (added === 1 ? ' clip' : ' clips') + ' added.' + (missed.length ? ' No close match for: ' + missed.join(', ') + '. Use Find to choose one yourself.' : ' Press play to test them.'), added ? 'ok' : '');
   },
   'copy-credits': () => {
-    const list = usedCredits();
-    navigator.clipboard.writeText(list.map(s => s.source.credit || '"' + s.source.title + '" by ' + s.source.creator + ', ' + s.source.licenseName + ' ' + s.source.licenseUrl).map((t, i) => t + ' ' + list[i].source.page).join('\n'));
+    const list = usedCredits(), o = state.project.origin;
+    navigator.clipboard.writeText((o ? 'Script: "' + (o.title || state.project.title) + '"' + (o.author ? ' by ' + o.author : '') + (o.licence ? ', ' + o.licence : '') + (o.url ? ' ' + o.url : '') + (list.length ? '\n' : '') : '') + list.map(s => s.source.credit || '"' + s.source.title + '" by ' + s.source.creator + ', ' + s.source.licenseName + ' ' + s.source.licenseUrl).map((t, i) => t + ' ' + list[i].source.page).join('\n'));
     toast('Credits copied. Paste them into your description.', 'ok');
   },
 });
@@ -2759,6 +2770,7 @@ window.__scripty = {
     const readerErr = await this.readerCheck();
     ok(!readerErr, 'reader: ' + readerErr);
     const phErr = await phrasesCheck(); ok(!phErr, 'Phrases: ' + phErr);
+    const findErr = await scriptsCheck(); ok(!findErr, 'Find scripts: ' + findErr);
     const freshErr = await freshCheck(); ok(!freshErr, 'Studio lines and fresh ideas: ' + freshErr);
     const planErr = await planCheck(); ok(!planErr, 'ChatGPT plan: ' + planErr);
     const voiceErr = await voiceCheck(); ok(!voiceErr, 'AI voices: ' + voiceErr);

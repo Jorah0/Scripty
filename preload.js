@@ -41,6 +41,7 @@ contextBridge.exposeInMainWorld('scripty', {
   clipSearch: inv('clips:search'),
   clipGet: inv('clips:get'),
   clipAdd: inv('clips:add'),
+  scriptSearch: inv('scripts:search'), scriptGet: inv('scripts:get'),
   setReading: inv('win:reading'),
   openData: inv('data:open'),
   phraseList: inv('phrases:list'), phraseAdd: inv('phrases:add'), phraseRemove: inv('phrases:remove'),

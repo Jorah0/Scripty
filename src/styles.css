@@ -447,6 +447,10 @@ kbd { font: 600 10.5px var(--ui); padding: 1px 5px; border-radius: 4px; border: 
 .ph-row { display: flex; align-items: center; gap: 6px; }
 .ph-line { flex: 1; min-width: 0; text-align: left; border: 0; background: transparent; padding: 6px 8px; margin-left: -8px; border-radius: 8px; font-size: 15px; cursor: pointer; overflow-wrap: anywhere; }
 .ph-line:hover, .ph-line:focus-visible { background: var(--soft); }
+.ss-sites { display: grid; gap: 6px; }
+.ss-sites .btn { justify-content: flex-start; }
+.ss-text { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; line-height: 1.6; max-height: 60vh; overflow: auto; margin: 0; padding: 4px 14px 14px; }
+.ss-about span { display: block; white-space: normal; }
 @media (max-height: 760px) { #rail { gap: 1px; padding: 6px 0; } .rail-btn { padding: 5px 0 3px; gap: 1px; } .rail-btn.small { padding: 5px 0; } .ph-form { position: static; max-height: none; } }
 
 /* takes, downloads, make it longer */
