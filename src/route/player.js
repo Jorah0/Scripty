@@ -26,7 +26,7 @@
     /** fetchSound({ id, ver, size }) -> something playAs can play; sound: the engine (sfx.js); report({ ready, missed }). */
     constructor({ now, fetchSound, sound, report, wait = LATE, retryMs = 2000, reportMs = 0 }) {
       Object.assign(this, { now, fetchSound, sound, report, wait, retryMs, reportMs, lives: 0, timer: null });
-      this.clock = new RouteClock(); this.held = new Map(); this.missed = []; this.config = { on: false, volume: 1, method: 'there' }; this.last = -1; this.stopped = -1; this.gen = 0; this.told = '';
+      this.clock = new RouteClock(); this.held = new Map(); this.missed = []; this.config = { on: false, volume: 1, method: 'there' }; this.last = -1; this.stopped = -1; this.gen = 0; this.told = ''; this.music = null; this.musicN = -1; this.playing = false;
     }
     /** Reports what changed: at most one message per reportMs, and again later when it was not accepted. */
     tell() {
@@ -46,6 +46,18 @@
       if (!Number.isSafeInteger(m.n)) return;
       if (m.type === 'stop') { this.stopped = Math.max(this.stopped, m.n); this.missed = []; this.sound.stopReceived(); return this.tell(); }
       if (m.type === 'play') return this.play(m);
+      if (m.type === 'music') {
+        if (m.n <= this.musicN) return;
+        this.musicN = m.n; this.music = m.on === true && typeof m.id === 'string' && SOUND_ID.test(m.id) ? { id: m.id, volume: num(m.volume, 0, 1, 0) } : null;
+        return this.tune();
+      }
+    }
+    /** Background music as it should be now. It may start late: when its file has arrived, or after the link was away. */
+    tune() {
+      const m = this.music, h = m && this.config.on && this.config.method !== 'live' && this.held.get(m.id), want = !!(h && h.sound);
+      if (!want && !this.playing) return;
+      this.playing = want;
+      this.sound.musicAs(want ? { id: m.id, blob: h.sound } : null, want ? m.volume * this.config.volume : 0);
     }
     async setConfig(m) {
       const gen = ++this.gen, on = m.on === true, method = m.method === 'live' ? 'live' : 'there';
@@ -59,7 +71,7 @@
       }
       for (const [id, h] of this.held) if (!want.has(id) || want.get(id).ver !== h.ver) this.held.delete(id);
       for (const s of want.values()) if (!this.held.has(s.id)) this.held.set(s.id, { ver: s.ver, sound: null });
-      this.tell();
+      this.tell(); this.tune();
       for (const s of want.values()) {
         const h = this.held.get(s.id);
         if (!h || h.sound || h.ver !== s.ver) continue;
@@ -69,7 +81,7 @@
           this.tell(); await sleep(this.retryMs);
           if (this.gen !== gen || life !== this.lives || this.held.get(s.id) !== h) return;
         }
-        this.tell();
+        this.tell(); this.tune();
       }
     }
     async play(m) {
@@ -95,7 +107,7 @@
       return this.sound.playAs(target, num(m.max, 0, 3600, 0), { pitch: num(v.pitch, 0.25, 4, 1), gain: num(v.gain, 0, 4, 1), offset: num(v.offset, 0, 1, 0) }, volume);
     }
     /** The sender is gone: nothing may keep playing that nobody can stop. A new connection counts from the start. */
-    lost() { this.lives++; clearTimeout(this.timer); this.timer = null; this.sound.stopReceived(); this.clock.reset(); this.last = this.stopped = -1; this.told = ''; this.missed = []; }
+    lost() { this.lives++; clearTimeout(this.timer); this.timer = null; this.sound.stopReceived(); this.music = null; this.musicN = -1; this.tune(); this.clock.reset(); this.last = this.stopped = -1; this.told = ''; this.missed = []; }
   }
 
   const api = { RouteClock, RoutePlayer, SOUND_ID, MAX_SOUND, MAX_ALL };

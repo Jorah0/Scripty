@@ -384,6 +384,26 @@ test('player: plays what is ready, with the row volume, once', async () => {
   for (const m of [null, 5, {}, { type: 'play' }, { ...play(4, { id: 'nope' }), at: 0 }, { ...play(5, { layers: [{}] }), at: 'x' }, { type: 'config', sounds: 'x' }, { type: '__proto__' }]) await p.message(m);
   assert.equal(heard.filter(x => x !== 'stop').length, 3, 'nonsense plays nothing');
 });
+test('background music: checked, sent to who connects later, and gone when it is off', async () => {
+  assert.deepEqual(cleanEvent({ type: 'music', n: 1, on: true, id: 'sound-aaa', volume: 9 }), { type: 'music', n: 1, on: true, id: 'sound-aaa', volume: 1 });
+  for (const id of ['../x', 5, null, '']) assert.equal(cleanEvent({ type: 'music', n: 1, on: true, id }).on, false, String(id));
+  const s = setup(), a = await obsRow(s), l = listen(a.port, a.key), musics = x => x.got.filter(m => m.type === 'music');
+  try {
+    await l.opened; s.routing.send(cleanEvent({ type: 'music', n: 5, on: true, id: 'sound-aaa', volume: 0.4 })); assert.ok(await until(() => musics(l).length === 1));
+    const late = listen(a.port, a.key); await late.opened; assert.ok(await until(() => musics(late).length === 1), 'a page that opens later joins in'); assert.equal(musics(late)[0].volume, 0.4); late.close();
+    s.routing.send(cleanEvent({ type: 'music', n: 6, on: false })); const after = listen(a.port, a.key); await after.opened; await until(() => after.got.length); await sleep(50); assert.equal(musics(after).length, 0); after.close();
+  } finally { l.close(); await s.routing.stop(); }
+});
+test('player: music starts when its file is there, follows the levels, outlives Stop, and ends with the link', async () => {
+  const tunes = [], { p } = player(); p.sound.musicAs = (t, vol) => tunes.push([t && t.id, t && t.blob, Math.round(vol * 100) / 100]);
+  const on = { type: 'music', n: 1, on: true, id: 'sound-aaa', volume: 0.5 };
+  await p.message(cfg({}, [])); await p.message({ ...on, at: 0 }); assert.equal(tunes.length, 0, 'not without its file');
+  await p.message(cfg()); assert.deepEqual(tunes.at(-1), ['sound-aaa', 'A1', 0.25]);
+  await p.message({ ...on, n: 2, volume: 1, at: 0 }); assert.deepEqual(tunes.at(-1), ['sound-aaa', 'A1', 0.5]); await p.message({ ...on, n: 1, volume: 0, at: 0 }); assert.equal(tunes.at(-1)[2], 0.5, 'an older message');
+  const c = tunes.length; await p.message({ type: 'stop', n: 9, at: 0 }); assert.ok(tunes.slice(c).every(t => t[0]), 'Stop is for the sounds');
+  await p.message(cfg({ on: false })); assert.equal(tunes.at(-1)[0], null); await p.message(cfg()); assert.equal(tunes.at(-1)[0], 'sound-aaa');
+  p.lost(); assert.equal(tunes.at(-1)[0], null);
+});
 test('player: late, missing and off are skipped and reported, never queued', async () => {
   const { p, heard, reports, clock, blobs } = player();
   await p.message(cfg());

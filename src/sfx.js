@@ -226,6 +226,41 @@
     if (feedOut) feedOut.disconnect();
     feed = feedLimit = feedOut = live = null;
   }
+  // ---------- background music ----------
+  let music = null; // { id, entry, level, ctx, loop }: our own
+  const rxMusic = new Map(); // received, by link: { id, blob, vol, g, loop }
+  /** One track over and over: its end fades into its next start, so there is no gap to hear. */
+  function looper(url, onend, onfail) {
+    const c = ctx, bus = c.createGain(), all = new Set(); let cur = null, over = false;
+    const curve = up => Float32Array.from({ length: 33 }, (_, i) => Math.sin((up ? i : 32 - i) / 32 * Math.PI / 2));
+    const over3 = a => Math.max(0.05, Math.min(3, a.duration / 4 || 3));
+    const start = first => {
+      const a = new Audio(url), g = c.createGain(), me = cur = { a, g, out: false };
+      g.gain.value = 0; g.connect(bus); c.createMediaElementSource(a).connect(g); all.add(me);
+      a.onplaying = () => { a.onplaying = null; g.gain.setValueCurveAtTime(curve(true), c.currentTime, first ? Math.min(1, over3(a)) : over3(a)); };
+      a.onended = () => { all.delete(me); g.disconnect(); if (!over && cur === me) start(false); }; // the timer was late: no fade, but no silence either
+      a.onerror = () => { if (!over) { stop(); if (onfail) onfail(); } };
+      a.play().catch(() => {});
+    };
+    const timer = setInterval(() => {
+      const { a, g, out } = cur, left = a.duration - a.currentTime;
+      if (out || !(left <= over3(a))) return;
+      cur.out = true; g.gain.setValueCurveAtTime(curve(false), c.currentTime, Math.max(0.05, left)); start(false);
+    }, 100);
+    function stop() { if (over) return; over = true; clearInterval(timer); bus.gain.setTargetAtTime(0, c.currentTime, 0.15); setTimeout(() => { for (const x of all) x.a.pause(); bus.disconnect(); if (onend) onend(); }, 900); }
+    start(true);
+    return { bus, stop };
+  }
+  function lostMusic() { Sound.music(null); if (Sound.onMusicLost) Sound.onMusicLost(); }
+  /** Music has its own way out, beside the cues', so that stopping the cues leaves it playing. */
+  function wireMusic() {
+    if (!music) return;
+    if (!ctx || music.ctx !== ctx) { ac(); music.loop.stop(); music.ctx = ctx; music.loop = looper(music.url, null, lostMusic); } // the engine was replaced
+    const v = Math.min(1, volume * music.level), bus = music.loop.bus;
+    bus.disconnect();
+    bus.connect(gain(v * (local.on ? local.volume : 0), limiter));
+    if (feedLimit) bus.connect(gain(v, feedLimit));
+  }
   async function setRoute(cfg) {
     const { devices = [] } = cfg, result = { local: '', devices: {} };
     local = { on: true, volume: 1, device: '', ...cfg.local };
@@ -237,6 +272,8 @@
       mixedAudio.clear();
       const old = ctx;
       ctx = master = limiter = localIn = null; rx.clear(); sink = '';
+      const got = [...rxMusic]; rxMusic.clear(); // started again below, in the new engine
+      setTimeout(() => { for (const [g, x] of got) { x.loop.stop(); if (rxMusic.has(g)) continue; if (x.hushed) rxMusic.set(g, x); else Sound.musicAs(x, x.vol, g); } });
       for (const k of Object.keys(noiseBufs)) delete noiseBufs[k];
       setTimeout(() => old.close(), 100);
     }
@@ -269,8 +306,10 @@
       for (const el of liveIn.values()) el.setSinkId(sink).catch(() => el.setSinkId('').catch(() => {}));
     }
     if (localIn) localIn.gain.value = local.on ? local.volume : 0;
+    wireMusic();
     return result;
   }
+  const tellMusic = () => { if (onRouted) onRouted({ type: 'music', n: ++routeN, on: true, id: music.id, volume: Math.min(1, volume * music.level) }); };
   const Sound = {
     has: id => !!RECIPES[id],
     /** Play a built-in sound id or a library entry. Resolves when it finishes (capped at maxSeconds). */
@@ -306,7 +345,32 @@
       if (!sound) return null;
       return { sound, done: Sound.play(sound, maxSeconds) };
     },
-    setVolume(v) { volume = Math.max(0, Math.min(1, Number(v))); if (master) master.gain.value = volume; if (feed) feed.gain.value = volume; },
+    setVolume(v) { volume = Math.max(0, Math.min(1, Number(v))); if (master) master.gain.value = volume; if (feed) feed.gain.value = volume; if (music) { wireMusic(); tellMusic(); } },
+    /** Background music: a library entry and a level, or null for off. It goes wherever performed sounds go. */
+    music(entry, level) {
+      const was = music, id = entry && entry.id;
+      if (was && was.id !== id) { was.loop.stop(); music = null; }
+      if (!entry) { if (was && onRouted) onRouted({ type: 'music', n: ++routeN, on: false }); return; }
+      ac();
+      const url = entry.url || fileUrl(entry.path);
+      music = music || { id, url, ctx, loop: looper(url, null, lostMusic) };
+      music.level = Math.max(0, Number(level) || 0) * lv(entry);
+      wireMusic(); tellMusic();
+    },
+    musicOn: () => (music ? music.id : ''),
+    onMusicLost: null, // the window's: the track could not be played
+    /** Stop here for music from other PCs. It stays known, so only something new starts again, not the next change of its level. */
+    hushMusic() { for (const x of rxMusic.values()) { x.hushed = true; x.loop.stop(); } },
+    /** Music from another PC: { id, blob }, or null. The same track again only changes its level. */
+    musicAs(target, vol, group) {
+      const was = rxMusic.get(group);
+      if (was && target && was.id === target.id && was.blob === target.blob) { was.vol = vol; was.g.gain.setTargetAtTime(vol, ctx.currentTime, 0.05); return; }
+      if (was) { rxMusic.delete(group); was.loop.stop(); }
+      if (!target) return;
+      rx48 = true; ac();
+      const url = URL.createObjectURL(target.blob), g = gain(vol, limiter), loop = looper(url, () => URL.revokeObjectURL(url));
+      loop.bus.connect(g); rxMusic.set(group, { id: target.id, blob: target.blob, vol, g, loop });
+    },
     /** Everything heard on this PC. routed: the destinations too (Stop, Escape, the end of a reading; not the end of trying a sound). */
     stopAll(routed) {
       for (const a of playingAudio) fadeOut(a);

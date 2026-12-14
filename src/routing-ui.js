@@ -14,16 +14,18 @@ function routeSettings() {
       .map(d => ({ id: s(d.id), name: s(d.name) || 'Output', on: !!d.on, volume: vol(d.volume), device: s(d.device), label: s(d.label) })),
   });
 }
-const soundName = id => (state.sfxLib.find(s => s.id === id) || K.BUILTIN_SOUNDS.find(s => s.id === id) || { name: 'a sound' }).name;
+const soundName = id => (state.sfxLib.find(s => s.id === id) || state.tracks.find(s => s.id === id) || K.BUILTIN_SOUNDS.find(s => s.id === id) || { name: 'a sound' }).name;
 /** The open script's own sounds, from Next onwards first, so receivers hold them before they are needed. */
 function offerSounds() {
-  const cues = deckCues(), ids = [...new Set([...cues.slice(deck.i), ...cues.slice(0, deck.i)].map(c => cueMatch(c.label)).filter(m => m && m.path).map(m => m.id)), ...linesAhead()];
+  const all = deckCues(), cues = [...all.slice(deck.i), ...all.slice(0, deck.i)], track = musicTrack();
+  // what plays next for every cue, the spoken lines, then the other takes
+  const ids = [...new Set([...(track ? [track] : []), ...cues.map(c => cueMatch(c.label)), ...linesAhead().map(id => ({ id, path: id })), ...cues.flatMap(c => cuePool(c.label))].filter(m => m && m.path).map(m => m.id))];
   const s = ids.slice().sort().join(); // a new order alone is not worth a message
   if (s === routeOffered) return;
   routeOffered = s; api.routeOffer(ids);
 }
 function gotLinks(s) {
-  if (s !== routeLinks) { routeLinks = s; checkLive(); }
+  if (s !== routeLinks) { const was = musicTooBig(); routeLinks = s; checkLive(); if (musicTooBig() !== was && $('#music-body')) renderMusic(); }
   if (state.view !== 'routing') return;
   const at = document.activeElement, body = $('#routing-body'), rows = [...body.querySelectorAll('[data-route^="row-"]')];
   // A control in use is left alone: only the words beside it change.
@@ -51,7 +53,7 @@ function rxPlayer(id) {
     now: () => performance.now(), reportMs: 250,
     fetchSound: async s => new Blob([await api.rxSound(id, s.id, s.ver)], { type: 'audio/wav' }),
     report: r => api.rxReport(id, r).catch(() => false),
-    sound: { has: Sound.has, stopReceived: () => Sound.stopReceived(id), playAs: (t, max, v, vol) => Sound.playAs(t, max, v, vol * rxVol(id), id) },
+    sound: { has: Sound.has, stopReceived: () => Sound.stopReceived(id), playAs: (t, max, v, vol) => Sound.playAs(t, max, v, vol * rxVol(id), id), musicAs: (t, vol) => Sound.musicAs(t, vol * rxVol(id), id) },
   }));
   return rxPlayers.get(id);
 }
@@ -70,6 +72,7 @@ async function rxEvent(id, m) {
 function gotRx(s) {
   rxState = s;
   for (const [id, p] of rxPlayers) if (!s.links.some(l => l.id === id)) { p.lost(); rxPlayers.delete(id); if (rxLive.has(id)) { rxLive.get(id).stop(); rxLive.delete(id); } }
+  for (const p of rxPlayers.values()) p.tune();
   for (const [id, x] of rxLive) x.volume(rxPlayer(id).config.volume * rxVol(id));
   gotLinks(routeLinks);
 }

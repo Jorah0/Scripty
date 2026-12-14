@@ -106,6 +106,14 @@
     return { problems, penalty };
   }
 
+  /** A made take is held to more than a found clip: the measured problems that keep it out of "keep all that passed". */
+  function takeProblems(s) {
+    const p = verdict(s).problems;
+    if (s.seconds && s.seconds < 0.1) p.push('Almost nothing to hear');
+    if (s.seconds && s.air < 9000) p.push('Muffled');
+    return p;
+  }
+
   // ---------- network (main process only) ----------
   async function search(label, kind, o, fetchFn) {
     const out = new Map();
@@ -154,7 +162,7 @@
     throw new Error('Too many redirects.');
   }
 
-  const Clips = { GOOD, queries, contentWords, parseResults, rank, stats, quality, verdict, search, download };
+  const Clips = { GOOD, queries, contentWords, parseResults, rank, stats, quality, verdict, takeProblems, search, download };
   if (typeof module !== 'undefined' && module.exports) module.exports = Clips;
   else root.Clips = Clips;
 })(typeof window !== 'undefined' ? window : globalThis);

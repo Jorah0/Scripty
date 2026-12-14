@@ -70,6 +70,7 @@ function rewriteSdp(text, addresses) {
 function cleanEvent(m) {
   if (!m || typeof m !== 'object' || !Number.isSafeInteger(m.n) || m.n < 0) return null;
   if (m.type === 'stop') return { type: 'stop', n: m.n };
+  if (m.type === 'music') return m.on === true && typeof m.id === 'string' && SOUND_ID.test(m.id) ? { type: 'music', n: m.n, on: true, id: m.id, volume: num(m.volume, 0, 1, 0) } : { type: 'music', n: m.n, on: false };
   if (m.type !== 'play' || typeof m.id !== 'string' || !SOUND_ID.test(m.id)) return null;
   const v = m.v && typeof m.v === 'object' ? m.v : {};
   const e = { type: 'play', n: m.n, id: m.id, v: { pitch: num(v.pitch, 0.25, 4, 1), gain: num(v.gain, 0, 4, 1), offset: num(v.offset, 0, 1, 0) }, volume: num(m.volume, 0, 1, 0), max: num(m.max, 0, 3600, 0) };
@@ -91,6 +92,7 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
   const full = () => cfg.rows.length + locked.length >= MAX_ROWS;
   let server = null, host = '', port = 0, linkServer = null, linkPort = 0, pairServer = null, pairPort = 0, offered = new Map(), tooBig = [], unavailable = [], queue = Promise.resolve();
   let connN = 0;
+  let music = null; // the background music that is on: a receiver that connects later joins in
   const sent = new Set(); // ids announced lately: the only other ones a receiver may name
   const sockets = new Set(), conns = new Map(), reports = new Map(), rates = new Map(), loads = new Map(), retired = new Map(); // by row id
   const linked = new Set(); // connections of linked Scriptys
@@ -128,6 +130,8 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
     });
   }
   const configOf = r => ({ type: 'config', on: r.on, volume: r.volume, method: r.method, sounds: !r.on || r.method === 'live' ? [] : [...offered].map(([id, s]) => ({ id, ver: s.ver, size: s.size })) });
+  /** How a receiver should be now: its settings, then the music if there is any. */
+  const hello = r => JSON.stringify(configOf(r)) + '\n' + (music && r.on && r.method === 'there' ? JSON.stringify(music) + '\n' : '');
   function write(id, text) {
     const c = conns.get(id);
     if (!c) return;
@@ -181,7 +185,7 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
       conns.set(r.id, c);
       res.on('error', () => {});
       res.on('close', () => { if (conns.get(r.id) === c) drop(r.id); });
-      res.write(JSON.stringify(configOf(r)) + '\n');
+      res.write(hello(r));
       return onStatus();
     }
     if (fetching) {
@@ -381,7 +385,7 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
   return {
     sync,
     /** The window is gone or reloading: nobody could stop what is playing, so every receiver is cut off and falls silent. */
-    silence() { for (const r of cfg.rows) { drop(r.id); bury(r.id); } },
+    silence() { music = null; for (const r of cfg.rows) { drop(r.id); bury(r.id); } },
     stop() { pair = null; queue = queue.then(async () => { stopFinder(); for (const id of [...conns.keys()]) drop(id); await stopPair(); await stopLink(); return close(); }); return queue; },
     /** Shows a code for ten minutes, for one link. */
     async pairOpen() {
@@ -412,7 +416,7 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
       if (patch.method === 'live' || patch.method === 'there') r.method = patch.method;
       if (typeof patch.name === 'string') r.name = name(patch.name) || r.name;
       store();
-      write(id, JSON.stringify(configOf(r)) + '\n');
+      write(id, hello(r));
       await sync();
     },
     async remove(id) {
@@ -459,12 +463,13 @@ function createRouting({ staticDir, load, save, soundInfo, soundFile, onStatus =
     send(e) {
       if (!e) return;
       let ver;
+      if (e.type === 'music') music = e.on ? e : null;
       if (e.type === 'play') {
         sent.delete(e.id); sent.add(e.id); if (sent.size > 200) sent.delete(sent.values().next().value);
         if (e.file) try { ver = (soundInfo(e.id) || {}).ver; } catch { /* then whatever the receiver holds */ }
       }
       const text = JSON.stringify({ ...e, ...(ver ? { ver } : {}), at: clock() }) + '\n';
-      for (const r of cfg.rows) if (r.on) { if (r.method === 'there') write(r.id, text); else if (e.type === 'play') write(r.id, JSON.stringify({ type: 'wake', n: e.n }) + '\n'); }
+      for (const r of cfg.rows) if (r.on) { if (r.method === 'there') write(r.id, text); else if (e.type === 'play' || e.on) write(r.id, JSON.stringify({ type: 'wake', n: e.n }) + '\n'); }
     },
     status() {
       return { running: !!(server || linkServer || pairServer), linkPort, pairPort, connections: sockets.size, host, port: port || cfg.port, configuredPort: cfg.port, error: [errors.http, errors.link, errors.pair].filter(Boolean).join(' '), pairing: pairing() ? { code: pair.code, until: pair.until } : null, tooBig: [...tooBig], unavailable: [...unavailable],

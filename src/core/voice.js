@@ -11,6 +11,7 @@ const HOST = 'https://api.elevenlabs.io'; // the only place the key, a line or a
 const VOICE_ID = /^[A-Za-z0-9]{8,64}$/, MODEL_ID = /^[a-z0-9_]{3,60}$/, FILE_ID = /^voice-[0-9a-f]{40}$/;
 const FORMATS = ['pcm_48000', 'mp3_44100_192', 'mp3_44100_128']; // best first; what a plan refuses is skipped
 const MAX_BYTES = 120 * 1024 * 1024, MAX_JSON = 8 * 1024 * 1024, MAX_WAV = 200 * 1024 * 1024, DEFAULT_MODEL = 'eleven_multilingual_v2';
+const SOUND_MODEL = 'eleven_text_to_sound_v3', SOUND_FORMATS = ['wav_48000', 'mp3_44100_192', 'mp3_44100_128'], SOUND_RATE = 40, SOUND_MAX = 200; // credits per second when the length is given (documentation, 2026-12)
 const MAX_CHARS = 12000, MAX_LINES = 5000; // about 13 minutes of speech: anything longer than 20 could be paid for and then not stored
 // From the documentation (2026-11-30): what each model does not take. Anything else is learned from the service's own list.
 const KNOWN = {
@@ -60,6 +61,7 @@ const idOf = (voice, body) => 'voice-' + crypto.createHash('sha256').update(JSON
 /** fetchFn, key() and enabled() come from main; dir is where finished lines are kept; load/save keep the list of voices and models. */
 function createVoice({ dir, key, enabled, options, load, save, fetchFn, wait = ms => new Promise(r => setTimeout(r, ms)), idleMs = 60000, headMs = 300000 }) {
   let format = 0, left = null, tier = '', approved = new Set(); // lines whose cost the user was shown
+  let quote = null, soundFormat = 0; // the sounds whose cost the user was shown last
   const refused = []; // { model, voice, key, value }: what the service turned down, so it is not tried with every line
   const isRefused = (model, voice, key, value) => refused.some(x => x.model === model && (voice === null || x.voice === voice) && x.key === key && x.value === value);
   const pending = new Map(), busy = new Map(); // answers not stored yet; requests under way
@@ -223,6 +225,33 @@ function createVoice({ dir, key, enabled, options, load, save, fetchFn, wait = m
       fs.renameSync(fileOf(id) + '.tmp', fileOf(id));
       pending.delete(id);
       return have(id);
+    },
+    /** What these sounds would cost. items: [{ text, seconds }], one sound each. Only what is named here can be made, each once, and only until the next quote. */
+    soundCost(items) {
+      const todo = (Array.isArray(items) ? items.slice(0, SOUND_MAX) : []).map(x => ({ text: clean(x && x.text, 450), seconds: Math.round(Math.max(0.5, Math.min(30, Number(x && x.seconds) || 4)) * 10) / 10 })).filter(x => x.text);
+      quote = { id: crypto.randomUUID(), todo };
+      return { id: quote.id, sounds: todo.length, credits: Math.ceil(todo.reduce((s, x) => s + x.seconds * SOUND_RATE, 0)), left };
+    },
+    /** Sound i of that quote: bytes of a WAV or MP3 for the window to measure and convert. This is what costs. */
+    async makeSound(id, i) {
+      const q = quote, x = q && q.id === id && Number.isInteger(i) && q.todo[i];
+      if (!x) throw new Error('The cost of this sound was not shown yet.');
+      q.todo[i] = null; // once, whatever happens next, except when the service says that it made nothing
+      for (let tries = 0, at = soundFormat; ; ) {
+        try {
+          const r = await ask(HOST + '/v1/sound-generation?output_format=' + SOUND_FORMATS[at], { text: x.text, duration_seconds: x.seconds, prompt_influence: 0.5, model_id: SOUND_MODEL }, MAX_BYTES);
+          const b = r.data, wav = b.subarray(0, 4).toString('latin1') === 'RIFF' && b.subarray(8, 12).toString('latin1') === 'WAVE';
+          if (!wav && !(b.subarray(0, 3).toString('latin1') === 'ID3' || (b[0] === 0xff && (b[1] & 0xe0) === 0xe0))) throw new Error('ElevenLabs sent something that is not a sound.');
+          soundFormat = at;
+          if (left != null) left = Math.max(0, left - Math.ceil(x.seconds * SOUND_RATE));
+          return b;
+        } catch (e) {
+          if (e.status === 429 && ++tries <= 3) { await wait(2000 * tries); continue; }
+          if ([400, 402, 403, 422].includes(e.status) && /output[_ .]?format|\bwav|\bpcm|\bmp3|kbps|khz|bitrate|sample rate/i.test(e.named) && at < SOUND_FORMATS.length - 1) { at++; continue; }
+          if (e.status) q.todo[i] = x;
+          throw e;
+        }
+      }
     },
     size: () => files().reduce((s, f) => { try { s.bytes += fs.statSync(path.join(dir, f)).size; s.files++; } catch { /* just deleted */ } return s; }, { files: 0, bytes: 0 }),
     /** Only when the user asks. */

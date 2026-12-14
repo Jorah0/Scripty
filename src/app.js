@@ -102,7 +102,11 @@ const GEN_LABEL = { create: 'Generate script', revise: 'Revise script', fix: 'Fi
 
 // ================= state =================
 const state = {
-  settings: null, providers: {}, info: {}, project: null, sfxLib: [], view: 'studio', editorMode: 'edit', tool: 'runs',
+  /** The library as main sends it. Takes that wait for the user's ear and background music are kept apart, so no cue can ever play one. */
+  get sfxLib() { return this.sounds; },
+  set sfxLib(all) { this.sounds = all.filter(s => !s.waiting && !s.music); this.takes = all.filter(s => s.waiting); this.tracks = all.filter(s => s.music); },
+  sounds: [], takes: [], tracks: [],
+  settings: null, providers: {}, info: {}, project: null, view: 'studio', editorMode: 'edit', tool: 'runs',
   analysis: K.analyzeScript('', 150), liveRuns: new Set(), genRun: null, readSeq: [], reading: false, readToken: null, voices: [], dirty: false,
 };
 const brief = () => state.project.brief;
@@ -128,8 +132,9 @@ function withDefaults(s) {
   s.engine = { ...e, ...(s.engine || {}), relay: { ...e.relay, ...((s.engine || {}).relay || {}) } };
   if (s.autoApply == null) s.autoApply = true;
   if (s.sfxVary == null) s.sfxVary = 0.5;
+  if (s.followLead == null) s.followLead = 1;
   const taken = Object.values(s.hotkeys || {}).includes('F7');
-  s.hotkeys = { next: 'F9', source: taken ? '' : 'F7', replay: 'F8', stop: 'F10', aivoice: '', global: false, ...(s.hotkeys || {}) };
+  s.hotkeys = { next: 'F9', source: taken ? '' : 'F7', replay: 'F8', stop: 'F10', aivoice: '', music: '', follow: '', global: false, ...(s.hotkeys || {}) };
   return s;
 }
 
@@ -137,7 +142,7 @@ function newProject(type) {
   type = K.SCRIPT_TYPES[type] ? type : 'youtube';
   const t = K.typeOf(type);
   return {
-    id: uid(), title: 'Untitled script', createdAt: Date.now(), updatedAt: Date.now(), content: '', snapshots: [], runs: [], voices: {}, aiVoices: {}, sfxOverrides: {},
+    id: uid(), title: 'Untitled script', createdAt: Date.now(), updatedAt: Date.now(), content: '', snapshots: [], runs: [], voices: {}, aiVoices: {}, sfxOverrides: {}, music: { id: '', volume: 0.25 },
     brief: {
       mode: 'create', type, title: '', ideas: '', focus: '', audience: '', tones: [], tags: [], pov: '', rating: '', language: 'English', delivery: 'say',
       people: 1, characters: [{ name: '', notes: '', lore: '' }], scene: { location: '', describe: '', context: '' }, length: { value: t.defaultLength[0], unit: t.defaultLength[1] }, wpm: 0, options: [],
@@ -164,6 +169,7 @@ function normalizeProject(p) {
       characters: arr(b.characters).length ? b.characters.map(c => ({ ...obj(c), ...Object.fromEntries(['name', 'notes', 'lore'].map(k => [k, String(obj(c)[k] ?? '')])) })) : d.brief.characters },
     snapshots: arr(p.snapshots).filter(s => s && SAFE.test(s.id) && typeof s.content === 'string').map(s => ({ ...s, words: Number(s.words) || K.countWords(s.content), t: Number(s.t) || Date.now(), label: String(s.label || 'Snapshot') })),
     runs: arr(p.runs).filter(safeRun).map(fixRun), voices: obj(p.voices), aiVoices: cleanVoices(p.aiVoices), sfxOverrides: obj(p.sfxOverrides),
+    music: { id: typeof obj(p.music).id === 'string' ? p.music.id : '', volume: Number.isFinite(obj(p.music).volume) ? Math.max(0, Math.min(1, p.music.volume)) : 0.25 },
     cueTiming: timing(p.cueTiming), cueTimings: spare.map(timing).filter(t => t.length),
   };
 }
@@ -615,11 +621,25 @@ function restoreSnapshot(id, snapFirst) {
 }
 
 // ================= perform view =================
-function cueMatch(label) {
-  const ov = state.project.sfxOverrides[String(label).toLowerCase()];
-  if (ov) { const s = state.sfxLib.find(x => x.id === ov) || K.BUILTIN_SOUNDS.find(x => x.id === ov); if (s) return s; }
-  return K.matchSound(label, state.sfxLib, K.BUILTIN_SOUNDS);
+/** Every sound that may play for a cue: the one the user chose, or all its takes, or the best match. */
+function cuePool(label) {
+  const key = K.poolKey(label), ov = state.project.sfxOverrides[String(label).toLowerCase()];
+  if (ov) { const s = state.sfxLib.find(x => x.id === ov) || K.BUILTIN_SOUNDS.find(x => x.id === ov); if (s) return [s]; }
+  const own = state.sfxLib.filter(x => x.pool === key);
+  if (own.length) return own;
+  const m = K.matchSound(label, state.sfxLib, K.BUILTIN_SOUNDS);
+  return !m ? [] : m.pool ? state.sfxLib.filter(x => x.pool === m.pool) : [m];
 }
+const dealt = new Map(); // by pool: { id: the take that plays next, left: those not played in this round }
+function deal(pool, last) { const key = pool[0].pool || pool[0].id, d = K.dealTake(pool.map(s => s.id), (dealt.get(key) || {}).left, last); dealt.set(key, d); return d; }
+/** The sound this cue plays next. Asking changes nothing, so receivers can be told in advance. */
+function cueMatch(label) {
+  const pool = cuePool(label);
+  if (pool.length < 2) return pool[0] || null;
+  const d = dealt.get(pool[0].pool || pool[0].id);
+  return (d && pool.find(s => s.id === d.id)) || pool.find(s => s.id === deal(pool).id);
+}
+const cueSays = label => { const p = cuePool(label); return p.length > 1 ? p.length + ' takes in turn' : p.length ? p[0].name : ''; };
 function speechText(s) { return s.replace(K.PARENS, ' ').replace(K.BRACKETS, ' ').replace(/[*_#>`~]/g, '').replace(/\s+/g, ' ').trim(); }
 function fmtInline(s) { return esc(s).replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>').replace(K.PARENS, m => '<span class="paren">' + m + '</span>'); }
 /** Turn script text into rendered blocks and an ordered read sequence (speech, cues, pauses). */
@@ -636,8 +656,8 @@ function buildPerform(text, interactive) {
     const k = here.findIndex(x => x.label === c.label), cue = k < 0 ? undefined : here.splice(0, k + 1).pop().i;
     seq.push({ type: c.kind, label: c.label, el: id, cue, next: cue != null ? cue : next() });
     return '<span class="cue ' + c.kind + (m ? '' : ' nomatch') + '" id="' + id + '"' + (interactive ? ' data-action="play-cue" data-label="' + esc(c.label) + '"' : '') +
-      ' title="' + (m ? 'Plays: ' + esc(m.name) : 'No matching sound — assign one in the Sounds tab') + '"><span class="pi">' + ic('play') + '</span>' +
-      (c.kind === 'music' ? 'MUSIC' : 'SFX') + ': ' + esc(c.label) + (m ? ' <small>· ' + esc(m.name) + '</small>' : '') + '</span>';
+      ' title="' + (m ? 'Plays: ' + esc(cueSays(c.label)) : 'No matching sound — assign one in the Sounds tab') + '"><span class="pi">' + ic('play') + '</span>' +
+      (c.kind === 'music' ? 'MUSIC' : 'SFX') + ': ' + esc(c.label) + (m ? ' <small>· ' + esc(cueSays(c.label)) + '</small>' : '') + '</span>';
   };
   for (const raw of text.split(/\r?\n/)) {
     let line = raw.trim();
@@ -696,7 +716,8 @@ function playCueLabel(label, elId, maxSeconds, tryOut) {
   }
   const el = elId && document.getElementById(elId);
   if (el) el.classList.add('playing');
-  const done = Sound.play(m, maxSeconds, !tryOut);
+  const done = Sound.play(m, maxSeconds, !tryOut), pool = cuePool(label);
+  if (pool.length > 1) deal(pool, m.id);
   done.then(() => el && el.classList.remove('playing'));
   return done;
 }
@@ -800,14 +821,23 @@ function readerMark(it, range) {
 function readerStatus() {
   const b = $('[data-action="reader-play"]');
   b.innerHTML = ic(reader.token ? 'pause' : 'play') + '<span>' + (reader.token ? 'Pause' : readerActive() ? 'Resume' : 'Start reader') + '</span>';
+  followShow();
   $('#reader-left').textContent = readerActive() ? K.fmtTime(K.timeLeft(state.readSeq, readerWpm(), reader.i, reader.w, it => (clipFor(it) || { seconds: 0 }).seconds)) + ' left' : '';
 }
 function readerHalt() { // stop the clock but keep the place
   if (!reader.token) return;
   reader.token = reader.wait = null; reader.line = false;
+  followEnd();
   api.setReading(false);
 }
 function readerPause() { if (reader.token) reader.paused = true; if (reader.wait != null) deck.done.delete(reader.wait); /* cut off: Resume plays it again */ if (reader.line) reader.w = 0; /* so does a spoken line */ readerHalt(); Sound.stopAll(true); readerStatus(); }
+/** The same reading, from the same word, with other settings. Sounds that play go on. */
+function readerAgain() {
+  if (!reader.token) return;
+  if (reader.line) { reader.w = 0; Sound.stopAll(true); } // a line the AI voice is in the middle of is said again
+  readerHalt(); reader.paused = true;
+  readerStart().catch(e => toast(cleanErr(e), 'err'));
+}
 function readerStop(keepSounds) {
   if (!readerActive()) return;
   readerHalt();
@@ -833,47 +863,57 @@ async function readerStart(from) {
   const token = reader.token = {}, live = () => reader.token === token;
   api.setReading(true);
   let t = performance.now();
+  let voice = null; // while the user is followed: where they are in the script (follow-ui.js)
+  let begun = false; // an error after this ends the reading; one before it keeps the place
   // Each step is timed from when the last one was due, so delays never add up. The length is a function: a new pace applies mid-word.
-  const hold = async ms => {
+  const hold = async (ms, over) => {
     for (;;) {
       if (!live()) return false;
       if (readingStale()) return false;
+      if (over && over()) { t = performance.now(); return true; }
       const due = t + ms(), now = performance.now();
       if (now >= due) { t = now - due > 1000 ? now : due; return true; } // after a sleep or freeze, carry on instead of racing to catch up
       await sleep(Math.min(due - now, 50));
     }
   };
+  /** On to the next part, or to where the user went. */
+  const step = () => { const to = voice && voice.jumped(); if (to) { reader.i = to.i; reader.w = to.w; deckFrom(to.i); } else { reader.i++; reader.w = 0; } };
   try {
     if (aiVoiceOn()) { await voicesReady(fresh); if (!live() || readingStale()) return; t = performance.now(); }
-    for (; reader.i < state.readSeq.length; reader.i++, reader.w = 0) {
+    if (followOn()) { voice = await followBegin(live); if (!live() || readingStale()) return; t = performance.now(); }
+    begun = true;
+    for (; reader.i < state.readSeq.length; step()) {
       const it = state.readSeq[reader.i];
       state.readingNow = it.type === 'speech' ? it.speaker + ': ' + it.text : it.type === 'pause' ? 'Pause ' + it.seconds + 's' : (it.type === 'music' ? 'MUSIC: ' : 'SFX: ') + it.label;
       if (it.type === 'speech') {
         let el = null, words = [];
         const line = reader.w ? null : clipFor(it); // one the user is in the middle of stays theirs
         if (line) { reader.w = 0; reader.line = true; t = performance.now(); playLine(line); }
+        if (voice) voice.listen(!line); // what the AI voice says is not the user
         for (;; reader.w++) {
           if (!el || !el.isConnected) { el = document.getElementById(it.seg); words = el ? wordRanges(el) : []; } // the view re-renders when the pace changes
           if (reader.w >= words.length) break;
           readerMark(it, words[reader.w]); readerStatus();
+          if (voice && !line) { if (!(await hold(() => Infinity, () => voice.said(reader.i, reader.w, words.length)))) return; if (voice.moved()) break; continue; }
           if (!(await hold(line ? () => lineWord(line, words, reader.w) : () => 60000 / readerWpm()))) return;
         }
         if (line && !words.length && !(await hold(() => line.seconds * 1000))) return;
         reader.line = false;
+        if (voice && line) { voice.seek(reader.i + 1); voice.listen(true); }
       } else if (it.type === 'pause') {
         readerMark(it); readerStatus();
-        if (!(await hold(() => it.seconds * 1000))) return;
+        if (!(await hold(() => it.seconds * 1000, voice && (() => voice.past(reader.i))))) return; // who speaks on already does not want the rest of the pause
       } else {
         readerMark(it);
         const done = state.settings.readSfx && !deckPass(it) && cueMatch(it.label) && playCueLabel(it.label, it.el);
         const next = state.readSeq[reader.i + 1];
         // Sounds play under the reading. Only cues with nothing to read between them take turns (6 s at most each).
-        if (done && next && next.label) { reader.wait = it.cue; await Promise.race([done, sleep(6000)]); if (!live()) return; reader.wait = null; t = performance.now(); }
+        if (done && next && next.label) { reader.wait = it.cue; await Promise.race([done, sleep(6000), ...(voice ? [voice.pastSoon(reader.i, live)] : [])]); if (!live()) return; reader.wait = null; t = performance.now(); }
       }
     }
     readerStop(true); // let the last sound ring out
     toast('End of the script.', 'ok');
-  } catch (e) { if (live()) readerStop(); throw e; }
+  } catch (e) { if (live()) { if (begun) readerStop(); else { readerHalt(); reader.paused = true; readerStatus(); } } throw e; } // it could not begin: the place is kept
 }
 function readerJump(i) {
   const playing = !!reader.token;
@@ -1299,7 +1339,8 @@ function renderLengthTool(body) {
     '<div class="gauge"><div class="zone" style="left:' + (plan.seconds * 0.9 / max * 100) + '%;width:' + (plan.seconds * 0.2 / max * 100) + '%"></div><div class="fill ' + (over ? 'over' : '') + '" style="width:' + (a.seconds / max * 100) + '%"></div></div>' +
     '<div class="hint">Green zone = within 10% of target · ' + wpm() + ' wpm' + (a.pauseSeconds ? ' · includes ' + K.fmtTime(a.pauseSeconds) + ' of pauses' : '') + '</div></div>' +
     '<div class="advice">' + verdict + '</div>' +
-    ((over || under) ? '<div class="row gap" style="margin:10px 0"><button class="btn sm primary" data-action="fit-length">' + ic('wand') + (over ? 'Trim' : 'Expand') + ' to ~' + plan.words.toLocaleString() + ' words</button></div>' : '') +
+    '<div class="row gap wrap" style="margin:10px 0">' + (over ? '<button class="btn sm primary" data-action="fit-length">' + ic('wand') + 'Trim to ~' + plan.words.toLocaleString() + ' words</button>' : '') +
+      '<button class="btn sm' + (under ? ' primary' : '') + '" data-action="expand" title="Adds to the script in parts. Your lines stay as they are.">' + ic('plus') + 'Make it longer…</button></div>' +
     '<div class="stat-grid">' + stat(state.analysis.words.toLocaleString(), 'total words') + stat(a.spokenWords.toLocaleString(), 'spoken words') + stat(a.scenes, 'sections') +
       stat(a.cues.filter(c => c.kind === 'sfx').length, 'sound cues') + stat(a.avgSentence, 'words / sentence') + stat(a.flesch == null ? '—' : a.flesch, K.readingLevel(a.flesch)) + '</div>' +
     (bars ? '<div class="tool-section"><h4>' + ic('users') + 'Speaking share</h4>' + bars + '</div>' : '') +
@@ -1314,13 +1355,14 @@ function renderCuesTool(body) {
   const seen = new Set();
   const cues = state.analysis.cues.filter(c => c.kind !== 'pause' && !seen.has(c.label.toLowerCase()) && seen.add(c.label.toLowerCase()));
   body.innerHTML = deckHTML() + '<div class="tool-section"><h4>' + ic('wave') + 'Cues in this script (' + cues.length + ')</h4>' +
-    (cues.length ? cues.map(c => { const m = cueMatch(c.label); const ov = state.project.sfxOverrides[c.label.toLowerCase()] || '';
+    (cues.length ? cues.map(c => { const m = cueMatch(c.label); const ov = state.project.sfxOverrides[c.label.toLowerCase()] || '', wait = waitingFor(c.label).length;
       return '<div class="list-row"><button class="round-play" data-action="play-cue" data-label="' + esc(c.label) + '" title="Play">' + ic('play') + '</button>' +
-        '<div class="meta"><b>' + (c.kind === 'music' ? 'MUSIC: ' : '') + esc(c.label) + '</b><span>' + (m ? '→ ' + esc(m.name) : '<span style="color:var(--warn)">No match</span>') + '</span></div>' +
+        '<div class="meta"><b>' + (c.kind === 'music' ? 'MUSIC: ' : '') + esc(c.label) + '</b><span>' + (m ? '→ ' + esc(cueSays(c.label)) : '<span style="color:var(--warn)">No match</span>') + '</span></div>' +
         (m ? '' : '<button class="btn sm" data-action="gen-cue" data-label="' + esc(c.label) + '" title="Have your AI design this sound">' + ic('sparkles') + 'AI</button>') +
         '<button class="btn sm" data-action="find-clips" data-label="' + esc(c.label) + '" data-kind="' + esc(c.kind) + '" data-cue="1" title="Find and test real recordings for this cue">' + ic('search') + 'Find</button>' +
+        '<button class="btn sm' + (wait ? ' primary' : '') + '" data-action="takes" data-label="' + esc(c.label) + '" title="Several different sounds for this cue, played in turn. You hear and approve each one.">' + ic('layers') + 'Takes' + (wait ? ' · ' + wait + ' to check' : '') + '</button>' +
         '<select class="input" style="width:110px" data-override="' + esc(c.label.toLowerCase()) + '">' + soundOptions(ov) + '</select></div>'; }).join('') +
-      '<div class="row gap wrap" style="margin-top:4px"><button class="btn sm" data-action="play-all-cues">' + ic('play') + 'Play all in order</button>' +
+      '<div class="row gap wrap" style="margin-top:4px"><button class="btn sm primary" data-action="takes-all" title="Give every cue several different sounds">' + ic('layers') + 'Takes for every cue</button><button class="btn sm" data-action="play-all-cues">' + ic('play') + 'Play all in order</button>' +
       (silentCues().length ? '<button class="btn sm primary" data-action="find-all-clips" title="Searches the free sound library with each cue’s words and adds the best tested match">' + ic('search') + 'Find clips for ' + silentCues().length + ' unmatched</button>' : '') +
       (usedCredits().length ? '<button class="btn sm ghost" data-action="copy-credits" title="Attribution for the CC BY clips this script uses">' + ic('copy') + 'Copy credits (' + usedCredits().length + ')</button>' : '') + '</div>'
       : '<div class="hint">No [SFX: …] or [MUSIC: …] cues yet. Turn on “Sound effect cues” in the brief, use Assist → Add SFX cues, or insert them from the board below.</div>') + '</div>' +
@@ -1365,13 +1407,13 @@ async function renderProjects() {
 }
 function renderSounds() {
   $('#sfx-volume').value = state.settings.sfxVolume;
-  $('#library-list').innerHTML = state.sfxLib.length ? state.sfxLib.map(s => '<div class="list-row"><button class="round-play" data-action="lib-play" data-id="' + esc(s.id) + '">' + ic('play') + '</button>' +
+  $('#library-list').innerHTML = (state.takes.length ? '<h4>Takes to check</h4><div class="hint">Nothing plays in a script until you keep it.</div>' + state.takes.map(t => takeRow(t, true)).join('') : '') + (state.sfxLib.length ? state.sfxLib.map(s => '<div class="list-row"><button class="round-play" data-action="lib-play" data-id="' + esc(s.id) + '">' + ic('play') + '</button>' +
     '<input class="input" style="max-width:220px" data-lib="name" data-id="' + esc(s.id) + '" value="' + esc(s.name) + '" title="Name">' +
     '<input class="input" data-lib="keywords" data-id="' + esc(s.id) + '" value="' + esc((s.keywords || []).join(', ')) + '" placeholder="keywords that trigger it, comma separated" title="Cue keywords">' +
     '<input type="range" min="0.1" max="1" step="0.05" data-lib="volume" data-id="' + esc(s.id) + '" value="' + esc(s.volume || 1) + '" title="Volume" style="width:90px">' +
     (s.source ? '<button class="pill' + (s.source.license === 'by' ? ' warn' : ' ok') + '" style="border:0;cursor:pointer" data-action="open-url" data-url="' + esc(s.source.page) + '" title="' + esc('By ' + s.source.creator + (s.source.license === 'by' ? ' — credit required' : ' — no credit needed')) + '">' + esc(s.source.licenseName) + '</button>' : '') +
     '<button class="icon-btn" data-action="lib-rm" data-id="' + esc(s.id) + '" title="Remove">' + ic('trash') + '</button></div>').join('')
-    : '<div class="card" style="padding:16px"><div class="hint">Add your own .mp3 / .wav / .ogg / .flac / .m4a files. Scripty stores each as a 24-bit, 48 kHz WAV (your file is not changed). Give each a few keywords, and any cue containing those words (e.g. <code>[SFX: dog barking]</code>) plays your file instead of a built-in sound.</div></div>';
+    : '<div class="card" style="padding:16px"><div class="hint">Add your own .mp3 / .wav / .ogg / .flac / .m4a files. Scripty stores each as a 24-bit, 48 kHz WAV (your file is not changed). Give each a few keywords, and any cue containing those words (e.g. <code>[SFX: dog barking]</code>) plays your file instead of a built-in sound.</div></div>');
   const cats = {};
   for (const s of K.BUILTIN_SOUNDS) (cats[s.category] = cats[s.category] || []).push(s);
   $('#board-grid').innerHTML = Object.entries(cats).map(([c, list]) => '<div class="board-cat"><h4>' + esc(c) + '</h4><div class="board">' + list.map(s =>
@@ -1444,6 +1486,7 @@ async function saveAll() { do { if (!(await saveNow())) return false; } while (s
 async function openProjectObj(p) {
   if (state.project && !(await saveAll())) return false; // it is not left while its changes are not safe
   stopRead();
+  musicOff(); // it belongs to the script that is left
   closeFinder();
   lastCue = '';
   if (deck.rec) { // a recording belongs to the script it was made in; a saved one is only replaced when the user says so
@@ -1692,8 +1735,8 @@ const ACTIONS = {
   ask: () => { const q = $('#ask-q').value.trim(); if (!q) return; runTool(null, 'Answer this question about the script concisely and specifically: ' + q); },
   'fit-length': () => {
     const plan = targetPlan(), a = lengthNow(state.analysis), over = a.seconds > plan.seconds;
-    assist((over ? 'Trim' : 'Expand') + ' this script to about ' + plan.words + (brief().delivery === 'emote' ? ' words of emotes' : ' spoken words') + ' (it has ' + a.words + ' now). Keep the structure, voice, cues and best lines; ' +
-      (over ? 'cut repetition, filler and the weakest beats.' : 'add depth, examples and beats that fit the brief.'), over ? 'Trim to length' : 'Expand to length', true);
+    if (!over) return expandModal(); // longer: only added to, never written again
+    assist('Trim this script to about ' + plan.words + (brief().delivery === 'emote' ? ' words of emotes' : ' spoken words') + ' (it has ' + a.words + ' now). Keep the structure, voice, cues and best lines; cut repetition, filler and the weakest beats.', 'Trim to length', true);
   },
   'play-all-cues': async () => { for (const c of state.analysis.cues.filter(x => x.kind !== 'pause')) { const p = playCueLabel(c.label, null, 4, true); if (p) await p; } },
   'board-play': (el, e) => {
@@ -1706,7 +1749,7 @@ const ACTIONS = {
   'snap-restore': el => restoreSnapshot(el.dataset.id, true),
   'snap-rm': el => { state.project.snapshots = state.project.snapshots.filter(x => x.id !== el.dataset.id); markDirty(); renderTool(); },
   // sounds page
-  'stop-sounds': () => Sound.stopAll(true),
+  'stop-sounds': () => stopSounds(),
   'sfx-import': el => importSounds(el),
   'lib-play': el => { const s = state.sfxLib.find(x => x.id === el.dataset.id); if (s) Sound.play(s); },
   'lib-rm': async el => { if (!(await confirmModal('Remove this sound from your library?', 'Remove'))) return; state.sfxLib = await api.sfxRemove(el.dataset.id); renderSounds(); },
@@ -1814,7 +1857,7 @@ function bindEvents() {
     if (e.key === 'Enter' && e.target.id === 'clip-query') { e.preventDefault(); ACTIONS['clip-search'](); return; }
     if (e.key === 'Enter' && e.target.id === 'clip-q') { e.preventDefault(); ACTIONS['clip-board-search'](); return; }
     if (e.target.id === 'find-q' && e.key === 'Enter') { e.preventDefault(); findNext(); return; }
-    if (e.key === 'Escape') { if ($('#modal-root').innerHTML) { closeModal(); return; } closeMenu(); stopRead(); readerFull(false); Sound.stopAll(true); $('#findbar').classList.add('hidden'); return; }
+    if (e.key === 'Escape') { if ($('#modal-root').innerHTML) { closeModal(); return; } closeMenu(); stopRead(); readerFull(false); stopSounds(); $('#findbar').classList.add('hidden'); return; }
     if (!(e.ctrlKey || e.metaKey)) return;
     const k = e.key.toLowerCase();
     const map = { enter: () => (state.view === 'phrases' ? makePhrases() : generate()), s: () => ACTIONS.snapshot(), f: () => ACTIONS.find(), p: () => setEditorMode(state.editorMode === 'edit' ? 'perform' : 'edit'),
@@ -1895,14 +1938,14 @@ function deckRestart() {
   if (begun) { deck.done.add(it.cue); deck.i = it.cue + 1; } // it is playing now: Next is the one after it
 }
 function deckReplay() { if (readingStale()) return; if (deck.last >= 0 && deck.last < deckCues().length) deckPlay(deck.last); else deckNext(); }
-function deckStop() { deck.timers.forEach(clearTimeout); deck.timers = []; Sound.stopAll(true); renderDeck(); }
+function deckStop() { deck.timers.forEach(clearTimeout); deck.timers = []; stopSounds(); renderDeck(); }
 function runHotkey(a) {
   const there = { next: 'next-sound', replay: 'replay-sound', stop: 'stop-sounds' }[a], to = state.settings.keysTo;
   if (there && to) { // the keys drive another Scripty. Never this one instead: the wrong script would play.
     if (a === 'stop') deckStop(); // what is heard here falls silent in any case
     return void api.rxCommand(to, there).catch(e => toast(cleanErr(e), 'err'));
   }
-  if (a === 'next') deckNext(); else if (a === 'source') nextSource(); else if (a === 'replay') deckReplay(); else if (a === 'stop') deckStop(); else if (a === 'aivoice') setAiVoice(!aiVoiceOn()).catch(e => toast(cleanErr(e), 'err'));
+  if (a === 'next') deckNext(); else if (a === 'source') nextSource(); else if (a === 'replay') deckReplay(); else if (a === 'stop') deckStop(); else if (a === 'aivoice') setAiVoice(!aiVoiceOn()).catch(e => toast(cleanErr(e), 'err')); else if (a === 'music') musicToggle(); else if (a === 'follow') setFollow(!followOn()).catch(e => toast(cleanErr(e), 'err'));
 }
 // Next audio source: the same cue with a different sound each press; in the clip finder, the next tested clip. Listening changes nothing until you keep one.
 let lastCue = '', sources = { label: '', i: 0, list: [] };
@@ -1933,7 +1976,7 @@ function nextClip() {
   ACTIONS['clip-play']($('[data-action="clip-play"][data-id="' + CSS.escape(c.id) + '"]'));
 }
 const HK_ACTIONS = { next: ['Play the next cue', ''], source: ['Play the next audio source', 'Tries another sound for the current cue. While finding clips, plays the next one.'], replay: ['Replay the last cue', ''], stop: ['Stop all sounds', ''],
-  aivoice: ['AI voices on or off', 'Takes effect at the next line.'] };
+  aivoice: ['AI voices on or off', 'Takes effect at the next line.'], music: ['Background music on or off', ''], follow: ['Follow where I’m reading on or off', 'Works while you read: you keep your place and the sounds go on.'] };
 const hkLabel = a => esc((state.settings.hotkeys || {})[a] || '—');
 function deckHTML() {
   const cues = deckCues(), next = cues[deck.i], timing = state.project.cueTiming || [];
@@ -1962,7 +2005,7 @@ const clipApi = { search: api.clipSearch, get: api.clipGet, add: api.clipAdd, sa
 const TEST_TOP = 6;
 let finder = null; // the open search: { label, kind, cue, noCredit, list, status }
 const silentCues = () => { const seen = new Set(); return deckCues().filter(c => !cueMatch(c.label) && !seen.has(c.label.toLowerCase()) && seen.add(c.label.toLowerCase())); };
-const usedCredits = () => [...new Set(deckCues().map(c => cueMatch(c.label)).filter(m => m && m.source && m.source.license === 'by'))];
+const usedCredits = () => [...new Set(deckCues().flatMap(c => cuePool(c.label)).filter(m => m && m.source && m.source.license === 'by'))];
 const MAX_MINUTES = 20; // ponytail: the whole file is decoded in memory; stream it if anyone needs hour-long beds
 const secondsOf = blob => new Promise(res => {
   const a = new Audio(), done = s => { URL.revokeObjectURL(a.src); res(s); };
@@ -2018,7 +2061,7 @@ async function optimizeLibrary() {
   const todo = state.sfxLib.filter(s => s.file && s.opt !== 2 && s.opt !== -1), failed = [];
   for (const s of todo) {
     while (reader.token) await sleep(1000); // never compete with someone reading aloud
-    try { const { wav } = await toWav(await api.sfxRead(s.id)); if (!wav) throw new Error('silent'); state.sfxLib = await api.sfxReplace(s.id, wav); } catch { failed.push(s.name); state.sfxLib = await api.sfxReplace(s.id, null).catch(() => state.sfxLib); }
+    try { const { wav } = await toWav(await api.sfxRead(s.id)); if (!wav) throw new Error('silent'); state.sfxLib = await api.sfxReplace(s.id, wav); } catch { failed.push(s.name); const lib = await api.sfxReplace(s.id, null).catch(() => null); if (lib) state.sfxLib = lib; }
   }
   if (todo.length) { toast((todo.length - failed.length) + ' library sounds converted to optimized WAV.' + (failed.length ? ' Could not convert: ' + failed.join(', ') : ''), failed.length ? 'err' : 'ok'); if (state.view === 'sounds') renderSounds(); }
 }
@@ -2042,7 +2085,8 @@ const clipProblems = c => (c.stats ? Clips.verdict(c.stats).problems : []);
 async function addClip(c, label, cue, proj) {
   const r = await clipApi.add(c.id, c.wav, label);
   state.sfxLib = r.lib;
-  if (cue) { proj.sfxOverrides[cue.toLowerCase()] = r.id; if (proj === state.project) markDirty(); else await clipApi.save(proj); }
+  const key = String(cue || '').toLowerCase(), mine = state.sfxLib.find(s => s.id === r.id), joins = mine && mine.pool === K.poolKey(cue); // one more take of this cue; a clip that another cue already uses is chosen for this one by name
+  if (cue) { if (joins) delete proj.sfxOverrides[key]; else proj.sfxOverrides[key] = r.id; if (proj === state.project) markDirty(); else await clipApi.save(proj); }
   renderToolIf('cues');
   if (state.view === 'sounds') renderSounds();
   if (state.editorMode === 'perform') renderPerform();
@@ -2577,6 +2621,8 @@ async function init() {
   startVoices().catch(() => {});
   startAiApps().catch(() => {});
   startPlan().catch(() => {});
+  startFollow().catch(() => {});
+  startTakes().catch(() => {});
   startRouting().catch(e => toast('Sound routing: ' + cleanErr(e), 'err'));
   applyHotkeys().catch(() => {});
   api.onRemoteCommand(cmd => { try { handleRemote(cmd); } catch (e) { toast(cleanErr(e), 'err'); } });
@@ -2747,7 +2793,7 @@ window.__scripty = {
     ok(cueMatch('door knock').id === 'k2' && state.project.sfxOverrides['door knock'] === 'k2', 'Keep assigns the one being heard');
     heard.length = 0; playCueLabel('zzqx'); lastCue = 'zzqx'; press('F7'); ok(!heard.length && $('#toasts').textContent.includes('Find more'), 'no other source: offers to find one');
     await setView('settings');
-    ok($$('[data-action="hk-capture"]').map(b => b.dataset.a).join() === 'next,source,replay,stop,aivoice', 'the key can be changed in Settings');
+    ok($$('[data-action="hk-capture"]').map(b => b.dataset.a).join() === 'next,source,replay,stop,aivoice,music,follow', 'the key can be changed in Settings');
     $('[data-action="hk-capture"][data-a="source"]').click(); press('F9');
     ok(state.settings.hotkeys.source === 'F9' && state.settings.hotkeys.next === '', 'a key belongs to one action only');
     await setView('studio');
@@ -3040,6 +3086,95 @@ window.__scripty = {
     } catch (e) { errs.push(e.message); } finally {
       readerStop(); Sound.play = play0; state.settings.readSfx = sfx0; brief().wpm = wpm0;
       editor().value = text; refreshAnalysis(); syncWpm(); setEditorMode('edit'); $('#toasts').innerHTML = toast0;
+    }
+    return errs.join(' | ');
+  },
+  /** Following, takes, music and making a script longer, with stand-ins for the microphone, the models and the AI. */
+  async performing() {
+    const errs = [], ok = (c, m) => { if (!c) errs.push(m); }, until = async (f, ms = 3000) => { for (const t = performance.now(); performance.now() - t < ms; await sleep(20)) if (f()) return true; return false; };
+    const keep = { text: editor().value, play: Sound.play, call: callAI, hear: { ...hear }, make: { ...makeApi }, packs: packState, set: JSON.stringify(state.settings), ov: state.project.sfxOverrides, lib: [...state.sounds, ...state.takes, ...state.tracks], ready: {}, runs: state.project.runs, type: brief().type, wpm: brief().wpm, toasts: $('#toasts').innerHTML };
+    const all = JSON.parse(JSON.stringify(packState)); for (const p of Object.values(all)) p.ready = true;
+    const noise = secs => { let b = 0; return Wav.encode([Float32Array.from({ length: 48000 * secs }, (_, i) => { b = b * 0.3 + (Math.random() - 0.5) * 0.7; return b * Math.exp(-i / 48000 / secs * 5); })], 48000); };
+    try {
+      // the real microphone path: the worklet loads and gives a tenth of a second at a time (a tone stands in for the device: the user's microphone is never opened by a check)
+      { const gum = navigator.mediaDevices.getUserMedia, c = new AudioContext(), osc = c.createOscillator(), to = c.createMediaStreamDestination(); osc.connect(to); osc.start(); await c.resume(); let asked = null; navigator.mediaDevices.getUserMedia = async o => { asked = o; return to.stream; };
+        let n = 0, loud = 0; const m = await openMic(x => { n += x.length === 1600 ? 1 : -99; loud = Math.max(loud, ...x); }, () => {}); ok(await until(() => n > 12), 'microphone: ' + n + ' pieces'); ok(loud > 0.001, 'microphone: only silence ' + loud); m.close(); await sleep(250); const was = n; await sleep(300); ok(n === was && to.stream.getTracks().every(t => t.readyState === 'ended'), 'microphone: still open after it was closed'); ok(asked.audio.noiseSuppression === false, 'whispering is not filtered out'); navigator.mediaDevices.getUserMedia = gum; c.close(); }
+
+      // following: the reader stands still until a word is said, and each sound plays when it is reached
+      const plays = []; Sound.play = t => { plays.push(t.id); return sleep(30); };
+      let seg = 0, opened = 0, closed = 0; hear.start = async () => ++seg; hear.stop = () => {}; hear.send = () => {}; hear.mic = async () => { opened++; return { close() { closed++; } }; };
+      gotPacks(all); state.settings.follow = true; state.settings.followLead = 0; state.settings.readSfx = true; state.settings.aiVoice = false; state.project.sfxOverrides = {}; state.sfxLib = [];
+      const say = text => gotHeard({ seg, text, lag: 100 });
+      setEditorMode('perform'); editor().value = 'ALEX: The old harbour was quiet tonight.\n[SFX: door knock]\nSAM: Somebody must be standing outside there.\n[SFX: rain]\nALEX: Then we should open it and see.'; brief().wpm = 320; refreshAnalysis();
+      ok($('#follow-on').checked === false || followOn(), 'the switch shows the setting'); followShow(); ok($('#follow-on').checked, 'the switch is on');
+      let run = readerStart(0); ok(await until(() => following && following.ready), 'it listens'); await sleep(400);
+      ok(reader.i === 0 && reader.w === 0 && !plays.length, 'nothing moves before a word is said: ' + [reader.i, reader.w, plays]);
+      say('the old harbour'); ok(await until(() => reader.w === 3), 'three words on: ' + reader.w); ok(!plays.length, 'no sound too early');
+      say('the old harbour was quiet tonight'); ok(await until(() => plays.length === 1 && reader.i === 2), 'the sound plays when its place is reached: ' + [plays, reader.i]);
+      ok(/quiet tonight/.test($('#follow-state').textContent), 'what was heard is shown: ' + $('#follow-state').textContent);
+      // off and on again while reading: the place is kept and the sounds are not cut
+      let cut = 0; const stop0 = Sound.stopAll; Sound.stopAll = (...a) => { cut++; return stop0.apply(Sound, a); };
+      const was = opened; await setFollow(false); await run; ok(await until(() => reader.token && closed === was) && !following && !$('#follow-on').checked, 'off: the microphone closes and the reading goes on');
+      ok(await until(() => reader.w > 1), 'off: it moves by the clock'); await setFollow(true); ok(await until(() => following && following.ready) && opened === was + 1, 'on again'); ok(reader.token && reader.i >= 2 && !cut, 'the place and the sounds are kept: ' + [reader.i, cut]); Sound.stopAll = stop0;
+      const knocks = plays.length; seg++; say('the old harbour was quiet tonight and'); ok(await until(() => plays.length > knocks), 'going back is followed, and its sound plays again: ' + reader.i);
+      const before = plays.filter(x => x === 'rain').length; seg++; say('somebody must be standing outside there then we should'); ok(await until(() => reader.i >= 4), 'going ahead is followed: ' + reader.i); ok(plays.filter(x => x === 'rain').length <= before + 1, 'a sound plays once');
+      hearing.onLost('gone'); ok(!reader.token && reader.paused && !following, 'a lost microphone pauses and keeps the place'); readerStop();
+      // the last words of a part are often misheard (a year, a name): the silence after them counts, and the script ends
+      editor().value = 'ALEX: It was built in 1995.\n[SFX: door knock]\n(beat)\nSAM: Nobody lives there now.'; refreshAnalysis(); plays.length = 0; run = readerStart(0); await until(() => following && following.ready);
+      say('it was built in'); await sleep(900); ok(!plays.length, 'a pause for effect sets no sound off'); say('it was built in nineteen ninety five'); ok(await until(() => plays.length === 1), 'a misheard last word does not hold the sound back');
+      ok(await until(() => state.readSeq[reader.i] && state.readSeq[reader.i].speaker === 'SAM', 5000), 'on to the next line: ' + reader.i); say('it was built in nineteen ninety five nobody lives there cow'); ok(await until(() => !reader.token, 5000), 'and the script ends'); await run;
+      // removing the download while it is in use
+      run = readerStart(0); await until(() => following && following.ready); const openNow = opened - closed; await api.packRemove('speech'); ok(await until(() => !following && !reader.token && reader.paused) && openNow === 1 && opened === closed, 'removed while following: the microphone closes, the place is kept'); readerStop(true); gotPacks(all);
+      // Try it, with following off, leaves nothing running
+      { let off = 0; hear.stop = () => { off++; }; state.settings.follow = false; await followModal(); $('[data-action="follow-try"]').click(); ok(await until(() => tryOut), 'Try it listens'); closeModal(); ok(!tryOut && !hearing && off === 1 && opened === closed, 'closing it ends the listener: ' + off); state.settings.follow = true; hear.stop = () => {}; }
+      hear.mic = async () => { throw new Error('No microphone is connected.'); }; let why = ''; await readerStart(0).catch(e => { why = e.message; }); ok(/No microphone/.test(why) && !reader.token && !hearing, 'no microphone: said, and not stuck'); readerStop(true);
+      gotPacks(Object.fromEntries(Object.entries(all).map(([k, p]) => [k, { ...p, ready: false }]))); ok(!followOn() && !$('#follow-on').checked, 'not installed: off'); await setFollow(true); ok($('#modal-root [data-pack="speech"] [data-action="pack-install"]'), 'switching on offers the download'); closeModal(); gotPacks(all);
+      state.settings.follow = false;
+
+      // takes: made, measured, heard, and only then used, in turn
+      editor().value = '[SFX: zither gliss]'; refreshAnalysis(); state.project.sfxOverrides = {};
+      const made = []; makeApi.make = async (pack, text, s) => { made.push([pack, text, s]); return new Uint8Array(noise(1)); };
+      ACTIONS.takes({ dataset: { label: 'zither gliss' } }); takes.source = 'pc'; takes.count = 3; renderTakes(); $('#takes-body [data-action="take-make"]').click();
+      ok(await until(() => state.takes.length === 3 && !takes.run, 15000), 'three takes: ' + state.takes.length + ' ' + (takes && takes.status)); ok(new Set(made.map(m => m[1])).size === 3 && made[0][0] === 'sounds', 'each is described differently');
+      ok($$('#takes-body [data-action="take-keep"]').length === 3 && !keptFor('zither gliss').length && cuePool('zither gliss').every(s => s.pool !== 'zither gliss'), 'none is used before it was kept');
+      $('#takes-body [data-action="take-drop"]').click(); ok(await until(() => state.takes.length === 2), 'Reject removes it'); const bad = state.takes[0]; bad.checks = ['Muffled']; renderTakes();
+      ok(/Muffled/.test($('#takes-body').textContent) && /Keep all 1 /.test($('#takes-body').textContent), 'a measured fault is named and not kept with the rest'); $$('#takes-body [data-action="take-keep"]')[0].click(); await until(() => keptFor('zither gliss').length === 1); $$('#takes-body [data-action="take-keep"]')[0].click(); ok(await until(() => keptFor('zither gliss').length === 2), 'kept');
+      closeModal(); plays.length = 0; for (let i = 0; i < 6; i++) { const said = cueMatch('zither gliss').id; playCueLabel('zither gliss'); ok(plays.at(-1) === said, 'what was announced is what plays'); }
+      ok(new Set(plays).size === 2 && plays.every((p, i) => !i || p !== plays[i - 1]), 'takes alternate: ' + plays);
+      // bought ones: the price first, and an edit voids it
+      let asks = 0; const buys = []; makeApi.cost = async items => { asks++; return { id: 'q' + asks, sounds: items.length, credits: 160 * items.length, left: 5000 }; }; makeApi.buy = async (q, i) => { buys.push([q, i]); return new Uint8Array(noise(1)); };
+      const info = voiceInfo; voiceInfo = { ...info, key: 'saved' }; ACTIONS.takes({ dataset: { label: 'zither gliss' } }); ACTIONS['take-source']({ dataset: { v: 'elevenlabs' } }); takes.count = 2; renderTakes();
+      ok(!$('#takes-body [data-action="take-make"]'), 'no buying before the cost is shown'); $('#takes-body [data-action="take-cost"]').click(); ok(await until(() => $('#takes-body [data-action="take-make"]')), 'the cost'); ok(/Make 2 for 320 credits/.test($('#takes-body').textContent), $('#takes-body').textContent.slice(0, 200));
+      $('#take-text').value = 'another thing'; $('#take-text').dispatchEvent(new Event('input', { bubbles: true })); ok(!$('#takes-body [data-action="take-make"]') && !buys.length, 'an edit voids the price');
+      $('#takes-body [data-action="take-cost"]').click(); await until(() => $('#takes-body [data-action="take-make"]')); $('#takes-body [data-action="take-make"]').click(); ok(await until(() => state.takes.length === 2 && !takes.run, 15000), 'bought takes wait to be checked'); ok(JSON.stringify(buys) === '[["q2",0],["q2",1]]', 'each bought once: ' + JSON.stringify(buys)); closeModal(); voiceInfo = info;
+
+      // a bought sound that could not be stored is kept and stored later, not bought again
+      { const shop = voiceInfo, store = makeApi.store; voiceInfo = { ...shop, key: 'saved' }; buys.length = 0; for (const t of [...state.takes]) state.sfxLib = await makeApi.remove(t.id); makeApi.store = async () => { throw new Error('disk full'); }; ACTIONS.takes({ dataset: { label: 'zither gliss' } }); ACTIONS['take-source']({ dataset: { v: 'elevenlabs' } }); takes.count = 1; renderTakes();
+        $('#takes-body [data-action="take-cost"]').click(); await until(() => $('#takes-body [data-action="take-make"]')); $('#takes-body [data-action="take-make"]').click(); ok(await until(() => $('#takes-body [data-action="take-save"]'), 15000) && /disk full/.test(takes.status), 'a sound that was paid for is not lost: ' + (takes && takes.status));
+        makeApi.store = store; $('#takes-body [data-action="take-save"]').click(); ok(await until(() => state.takes.length === 1, 15000) && buys.length === 1 && !unsaved.length, 'stored later, bought once: ' + buys.length); closeModal(); voiceInfo = shop; }
+      // a cue with a very long name finds its takes; and takes are found on the Sounds page when their cue is gone
+      { const long = 'zither gliss ' + 'very slowly and softly '.repeat(6) + 'end'; await storeTake({ label: long, n: 1, text: 'x' }, noise(1), 'pc'); ok(waitingFor(long).length === 1, 'a long name: waiting'); renderSounds(); const row = $('#library-list [data-action="take-keep"][data-id="' + waitingFor(long)[0].id + '"]'); ok(row && !takes, 'listed on the Sounds page'); row.click(); ok(await until(() => keptFor(long).length === 1) && cuePool(long)[0] === keptFor(long)[0], 'a long name: kept and used');
+        const left = state.takes.length; renderSounds(); $('#library-list [data-action="take-drop"]').click(); ok(await until(() => state.takes.length === left - 1), 'Reject works there too'); }
+      // Stop on the PC that receives: the music from the other PC ends, and its next change of level does not bring it back
+      { const A = window.Audio, all = []; window.Audio = function (u) { const a = new A(u); all.push(a); return a; }; const blob = new Blob([noise(3)], { type: 'audio/wav' }), vol = state.settings.sfxVolume; Sound.musicAs({ id: 'far', blob }, 0.001, 'g'); ok(await until(() => all.length === 1 && !all[0].paused), 'received music plays'); ACTIONS['stop-sounds'](); ok(await until(() => all.every(a => a.paused)), 'Stop ends received music'); Sound.musicAs({ id: 'far', blob }, 0.002, 'g'); await sleep(200); ok(all.length === 1 && all[0].paused, 'a new level does not bring it back'); Sound.musicAs(null, 0, 'g'); Sound.musicAs({ id: 'far', blob }, 0.001, 'g'); ok(await until(() => all.length === 2), 'turned on again there: it plays'); Sound.musicAs(null, 0, 'g');
+        Sound.setVolume(0); let said = 0; const lost = Sound.onMusicLost; Sound.onMusicLost = () => { said++; lost(); }; Sound.music({ id: 'gone', path: 'C:/no/such/track.wav' }, 1); ok(await until(() => said === 1) && !Sound.musicOn() && /off/.test($('#music-btn').textContent), 'a missing track: off, and said'); Sound.onMusicLost = lost; Sound.setVolume(vol); window.Audio = A; }
+
+      // longer, in parts
+      const lines = n => Array.from({ length: n }, (_, i) => 'ALEX: Fresh passage ' + Math.random().toString(36).slice(2) + ' ' + 'about the sea and the long night '.repeat(6) + i + '.').join('\n');
+      const prompts = []; callAI = async (m, s, u) => { prompts.push(u); const z = /lines (\d+) (?:and|to) (\d+)/.exec(u); return '@@ AFTER ' + z[2] + '\n' + lines(13) + '\n@@ END'; };
+      const prov = primaryMember().provider, rdy = state.providers[prov].ready; state.providers[prov].ready = true; keep.ready = { prov, rdy };
+      const START = 'ALEX: One quiet evening by the sea.\n\nSAM: ' + 'and so it went on and on '.repeat(40) + '.\n\nALEX: The end.'; editor().value = START; refreshAnalysis(); const base = wordsOf(START);
+      ACTIONS.expand(); longer.target = base + 1600; renderLonger(); ok(/about 3 parts/.test($('#longer-plan').textContent), $('#longer-plan').textContent); $('[data-action="longer-go"]').click();
+      ok(await until(() => longer && longer.last && !longer.run, 8000), 'it ends'); ok(prompts.length >= 2 && Math.abs(wordsOf(longerText(longer)) - longer.target) < longer.target * 0.15, 'parts until the length is reached: ' + prompts.length + ' parts, ' + wordsOf(longerText(longer)) + ' of ' + longer.target);
+      ok(editor().value === START, 'the script is untouched until Use'); const had = prompts.length; $('[data-action="longer-more"]').click(); ok(longer.target > wordsOf(longerText(longer)), 'further than the goal'); $('[data-action="longer-go"]').click(); ok(await until(() => prompts.length > had && !longer.run, 8000), 'it goes on');
+      const boxes = $$('[data-longer]'); boxes[0].click(); ok(longer.skip.size === 1 && !$$('[data-longer]')[0].checked, 'one is left out'); const want = longerText(longer); $('[data-action="longer-use"]').click();
+      ok(editor().value === want && START.split('\n').filter(Boolean).every(l => want.includes(l)) && wordsOf(want) > base + 1000, 'used, with every old line in it'); ok(state.project.snapshots.some(s => s.text === START || s.content === START), 'the old version is in History');
+      const btn = $$('#toasts button').at(-1); btn.click(); ok(editor().value === START, 'Undo');
+      prompts.length = 0; callAI = async () => { prompts.push(1); throw new Error('offline'); }; ACTIONS.expand(); longer.target = base + 900; await expandRun(longer); ok(prompts.length === 1 && /offline/.test(longer.status) && editor().value === START, 'an error stops it: ' + longer.status); closeModal();
+    } catch (e) { errs.push(e.stack || e.message); } finally {
+      closeModal(); readerStop(); Sound.play = keep.play; callAI = keep.call; Object.assign(hear, keep.hear); Object.assign(makeApi, keep.make); if (keep.ready.prov) state.providers[keep.ready.prov].ready = keep.ready.rdy;
+      for (const t of [...state.takes, ...state.sounds].filter(s => s.pool && s.pool.startsWith('zither gliss'))) await api.sfxRemove(t.id);
+      state.sfxLib = keep.lib; state.project.sfxOverrides = keep.ov; state.project.runs = keep.runs; Object.assign(state.settings, JSON.parse(keep.set)); gotPacks(keep.packs); brief().wpm = keep.wpm; editor().value = keep.text; refreshAnalysis(); syncWpm(); setEditorMode('edit'); $('#toasts').innerHTML = keep.toasts;
     }
     return errs.join(' | ');
   },

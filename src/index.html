@@ -89,6 +89,9 @@
           </div>
           <div id="read-bar" class="readbar hidden">
             <button class="btn sm primary" data-action="reader-play" title="You read aloud. Scripty follows at your pace and plays the sounds."><i data-icon="play"></i><span>Start reader</span></button>
+            <label class="mini" title="Scripty listens on this PC and goes where you are in the script: every sound plays when you reach it. Off: it moves at your words per minute. Can be switched while you read."><input type="checkbox" id="follow-on"> Follow where I’m reading</label>
+            <button class="icon-btn" data-action="follow-setup" title="Microphone and voice following" aria-label="Microphone and voice following"><i data-icon="mic"></i></button>
+            <span class="mini hidden" id="follow-state"></span>
             <label class="mini" title="Your approximate reading speed. Also sets the script length and runtime estimate.">Words / min <input class="input wpm" id="reader-wpm" type="number" min="40" max="320" step="5" data-bind="brief.wpm" data-type="number"></label>
             <span class="mini" id="reader-left" aria-live="off"></span>
             <button class="btn sm ghost" data-action="reader-full" title="Full screen with large text"><i data-icon="monitor"></i>Full screen</button>
@@ -99,6 +102,8 @@
             <label class="mini"><input type="checkbox" id="read-sfx"> Play SFX</label>
             <button class="btn sm ghost" data-action="voices"><i data-icon="users"></i>Voices</button>
             <button class="btn sm ghost hidden" id="ai-voice-btn" data-action="ai-voice" aria-pressed="false" title="Characters you gave an AI voice are spoken by it. Everyone else is read as before.">AI voices: off</button>
+            <button class="btn sm ghost" id="music-btn" data-action="music-toggle" aria-pressed="false" title="Background music under everything, also in OBS">Music: off</button>
+            <button class="icon-btn" data-action="music-setup" title="Choose the background music" aria-label="Choose the background music"><i data-icon="music"></i></button>
             <span class="muted hint">Reader: you read, sounds play by themselves · Space pauses · ↑↓ pace · click a line to jump there</span>
           </div>
           <div class="editor-wrap">
@@ -143,6 +148,7 @@
           <div><h1>Sound Board</h1><p class="muted">Every <code>[SFX: …]</code> cue in a script is matched to a sound here. Built-in sounds are synthesized live, and you can add your own files.</p></div>
           <div class="row gap">
             <label class="mini">Volume <input type="range" id="sfx-volume" min="0" max="1" step="0.05"></label>
+            <button class="btn" data-action="music-setup"><i data-icon="music"></i>Background music</button>
             <button class="btn" data-action="stop-sounds"><i data-icon="stop"></i>Stop all</button>
             <button class="btn primary" data-action="sfx-import"><i data-icon="upload"></i>Add sound files</button>
           </div>
@@ -250,6 +256,8 @@
   <script src="core/wav.js"></script>
   <script src="core/clips.js"></script>
   <script src="core/phrases.js"></script>
+  <script src="core/expand.js"></script>
+  <script src="core/follow.js"></script>
   <script src="sfx.js"></script>
   <script src="app.js"></script>
   <script src="route/player.js"></script>
@@ -259,5 +267,8 @@
   <script src="aiapps-ui.js"></script>
   <script src="chatgpt-ui.js"></script>
   <script src="phrases-ui.js"></script>
+  <script src="follow-ui.js"></script>
+  <script src="takes-ui.js"></script>
+  <script src="expand-ui.js"></script>
 </body>
 </html>

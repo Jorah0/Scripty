@@ -1,5 +1,5 @@
 'use strict';
-const { app, BrowserWindow, ipcMain, dialog, safeStorage, shell, nativeTheme, Menu, globalShortcut, powerSaveBlocker, clipboard, session } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, safeStorage, shell, nativeTheme, Menu, globalShortcut, powerSaveBlocker, clipboard, session, utilityProcess } = require('electron');
 const K = require('./src/core/scriptkit.js');
 const path = require('path');
 const fs = require('fs');
@@ -16,6 +16,8 @@ const { createRouting, cleanEvent } = require('./src/core/routing.js');
 const { createRouteLink } = require('./src/core/routelink.js');
 const { createRemote, apkFor } = require('./src/core/remote.js');
 const { createVoice } = require('./src/core/voice.js');
+const { createPacks } = require('./src/core/packs.js');
+const { createSoundMaker } = require('./src/core/soundmaker.js');
 const { createAiApps } = require('./src/core/aiapps.js');
 const { createChatGPT } = require('./src/core/chatgpt.js');
 const QRCode = require('qrcode');
@@ -295,7 +297,7 @@ function exportKit(o) {
 }
 
 // ---------- sound hotkeys: work system-wide (e.g. while OBS or a game has focus) when "global" is on ----------
-const HOTKEY_ACTIONS = ['next', 'source', 'replay', 'stop', 'aivoice'];
+const HOTKEY_ACTIONS = ['next', 'source', 'replay', 'stop', 'aivoice', 'music', 'follow'];
 function applyHotkeys(hk) {
   globalShortcut.unregisterAll();
   const failed = [];
@@ -388,6 +390,7 @@ function runSmoke() {
     await smokeRemote(errors);
     await smokeRouting(errors);
     await smokeVoice(errors);
+    await smokePerforming(errors);
     await smokeLink(errors);
     await smokeAiApps(errors);
     if (SHOT_DIR) {
@@ -719,7 +722,6 @@ function initRouting() {
     onCommand: type => { if (win && !win.isDestroyed()) win.webContents.send('remote:command', { type }); },
     ...(SMOKE ? { port: 0, findPort: SMOKE_FIND } : {}),
   });
-  const tell = (ch, ...a) => { if (win && !win.isDestroyed()) win.webContents.send(ch, ...a); };
   routeLink = createRouteLink({
     load: () => config.remote.routeLinks, save: l => { config.remote.routeLinks = l; saveConfig(); },
     encrypt: k => (safeStorage.isEncryptionAvailable() ? encKey(k) : null), decrypt: decKey,
@@ -732,6 +734,25 @@ function initRouting() {
 let voice = null;
 const spoken = []; // self-check only: what would have been sent
 /** A spoken line reaches the page that OBS opens, as a file, like any other sound. */
+/** The new performing tools in the window, then background music at the mixer and on the page that OBS opens. */
+async function smokePerforming(errors) {
+  const js = c => win.webContents.executeJavaScript(c), wait = ms => new Promise(r => setTimeout(r, ms)), until = async (f, ms) => { for (const t = Date.now(); Date.now() - t < ms; await wait(50)) if (await f()) return true; return false; }; let obs, row;
+  try {
+    const bad = await js('window.__scripty.performing()'); if (bad) errors.push('performing: ' + bad);
+    await js('routeAdd("here")'); row = routing.status().rows.at(-1); await js('routeRowSet(' + JSON.stringify(row.id) + ', { on: true })'); await js('routeCopy(' + JSON.stringify(row.id) + ')');
+    const page = async () => { const w = new BrowserWindow({ show: false, webPreferences: { sandbox: true, backgroundThrottling: false, autoplayPolicy: 'no-user-gesture-required' } }); w.webContents.setAudioMuted(true); await w.loadURL(copied); return w; };
+    const id = await js('(async () => { const x = Float32Array.from({ length: 96000 }, (_, i) => 0.5 * Math.sin(i / 8)); const r = await api.takeStore(Wav.encode([x], 48000), { music: true, name: "Smoke music" }); state.sfxLib = r.lib; chooseMusic(r.id); state.project.music.volume = 0.5; return r.id; })()');
+    if (await js('cuePool("smoke music").some(s => s.id === ' + JSON.stringify(id) + ')')) errors.push('music: a cue could play the track');
+    obs = await page(); const on = c => obs.webContents.executeJavaScript(c), hook = 'window.__m = []; { const f = Sound.musicAs; Sound.musicAs = function (...a) { window.__m.push(a[0] ? [a[0].id, a[0].blob.size, a[1]] : null); return f.apply(this, a); }; } true'; await on(hook);
+    await js('Sound.setVolume(1); musicToggle(); true'); if (!(await until(() => on('window.__m.some(m => m && m[0] === ' + JSON.stringify(id) + ' && m[1] > 100000 && Math.abs(m[2] - 0.5) < 0.01)'), 6000))) errors.push('music: not on the page: ' + JSON.stringify(await on('window.__m')) + JSON.stringify(routing.status().rows.at(-1)));
+    if (!(await js('$("#music-btn").getAttribute("aria-pressed") === "true"'))) errors.push('music: the button does not say that it is on');
+    const peak = await js('(async () => { await Sound.route({ live: true }); const t = Sound.tap(); await t.ctx.setSinkId({ type: "none" }).catch(() => {}); await t.ctx.resume(); const top = async () => { const x = new Float32Array(16384); let lo = 9, hi = 0; for (let i = 0; i < 12; i++) { await sleep(250); t.feed.getFloatTimeDomainData(x); const p = x.reduce((m, v) => Math.max(m, Math.abs(v)), 0); lo = Math.min(lo, p); hi = Math.max(hi, p); } return [lo, hi]; }; await sleep(800); const going = await top(); Sound.stopAll(true); const after = await top(); musicToggle(); await sleep(1200); const off = await top(); await t.ctx.setSinkId("").catch(() => {}); await Sound.route({}); return { going, after, off }; })()');
+    if (!(peak.going[0] > 0.1 && peak.going[1] < 0.5 && peak.after[0] > 0.1 && peak.off[1] < 0.01)) errors.push('music: levels at the mixer over the loop points, after Stop, and off: ' + JSON.stringify(peak));
+    if (!(await until(() => on('window.__m.at(-1) === null'), 3000))) errors.push('music: still on the page after it was turned off');
+    await js('musicToggle(); true'); obs.destroy(); obs = await page(); if (!(await until(() => on('player.playing === true'), 8000))) errors.push('music: a page that opens later does not join in');
+    await js('(async () => { musicOff(); state.sfxLib = await api.sfxRemove(' + JSON.stringify(id) + '); state.project.music.id = ""; return true; })()');
+  } catch (e) { errors.push('performing: ' + e.message); } finally { if (obs && !obs.isDestroyed()) obs.destroy(); if (row) await js('routeRemove(' + JSON.stringify(row.id) + ')').catch(() => {}); }
+}
 async function smokeVoice(errors) {
   const js = c => win.webContents.executeJavaScript(c); let obs;
   try {
@@ -764,6 +785,36 @@ function initVoice() {
   voice = createVoice({ dir: dataPath('voices'), key: voiceKey, enabled: () => config.settings.aiVoice === true, options: () => config.settings,
     load: () => config.voice, save: v => { config.voice = v; saveConfig(); }, fetchFn: SMOKE ? fakeSpeech : (u, o) => fetch(u, o) });
 }
+// ---------- what runs on this PC: the downloads, the sound and music maker, the listener ----------
+let packs = null, maker = null;
+const tell = (ch, ...a) => { if (win && !win.isDestroyed()) win.webContents.send(ch, ...a); };
+const noKeys = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !/KEY|TOKEN|SECRET|PASSW/i.test(k))); // what such a program may see of the environment
+const runTool = (exe, args, o) => new Promise((res, rej) => execFile(exe, args, { windowsHide: true, env: noKeys(), maxBuffer: 16 * 1024 * 1024, ...o }, (e, out, err) => (e ? rej(Object.assign(e, { stderr: String(err || '') })) : res())));
+function initPacks() {
+  packs = createPacks({ dir: dataPath('packs'), fetchFn: SMOKE ? () => Promise.reject(new Error('The self-check downloads nothing.')) : (u, o) => fetch(u, o), onChange: () => tell('packs:status', packs.status()),
+    unzip: (zip, into, names) => runTool(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe'), ['-xf', path.basename(zip), ...names], { cwd: into, timeout: 120000 }) });
+  maker = createSoundMaker({ packs, run: runTool });
+}
+/** The listener is a process of its own. It is started when the user wants to be followed, holds the model while that is on, and never gets more than sound. */
+let ear = null;
+function earStart() {
+  if (!packs.ready('speech')) return Promise.reject(new Error('Install voice following first.'));
+  if (!ear) {
+    const p = utilityProcess.fork(path.join(__dirname, 'src', 'core', 'ear.js'), [], { serviceName: 'Scripty voice following', stdio: 'ignore', env: noKeys() }), me = ear = { p, waits: [] };
+    const fail = why => { if (ear === me) ear = null; p.kill(); for (const w of me.waits.splice(0)) w.no(new Error(why)); tell('hear:lost', why); };
+    p.on('message', m => { if (ear !== me) return; if (m.type === 'ready') for (const w of me.waits.splice(0)) w.yes(m.seg); else if (m.type === 'error') fail('Voice following stopped: ' + m.text); else tell('hear:text', { seg: m.seg, text: m.text, lag: m.lag }); });
+    p.on('exit', () => { if (ear === me) fail('Voice following stopped.'); });
+    p.postMessage({ type: 'open', dir: packs.path('speech') });
+  } else ear.p.postMessage({ type: 'fresh' });
+  return new Promise((yes, no) => ear.waits.push({ yes, no }));
+}
+async function earStop() {
+  const me = ear; ear = null;
+  if (!me) return;
+  for (const w of me.waits.splice(0)) w.no(new Error('Switched off.'));
+  const gone = new Promise(r => { me.p.once('exit', r); setTimeout(r, 3000).unref(); });
+  me.p.kill(); await gone;
+}
 const voiceStatus = () => ({ ...voice.status(), key: config.keys.elevenlabs && voiceKey() ? 'saved' : voiceKey() ? 'env' : 'none', made: voice.size() });
 
 // ---------- AI apps (Claude, ChatGPT / Codex over MCP) ----------
@@ -776,7 +827,6 @@ function askWindow(what, args) {
 }
 /** config.remote.aiApps: older versions keep what is inside config.remote and never read it. */
 function initAiApps() {
-  const tell = (ch, ...a) => { if (win && !win.isDestroyed()) win.webContents.send(ch, ...a); };
   aiApps = createAiApps({
     load: () => config.remote.aiApps, save: c => { config.remote.aiApps = c; saveConfig(); }, encrypt: k => (safeStorage.isEncryptionAvailable() ? encKey(k) : null), decrypt: e => (e.enc ? decKey(e) : ''), version: app.getVersion(), ask: askWindow,
     store: { list: () => { try { return fs.readdirSync(PROJECTS()).filter(f => f.endsWith('.json')).map(f => f.slice(0, -5)).filter(i => SAFE_ID.test(i)); } catch { return []; } },
@@ -953,12 +1003,12 @@ function registerIPC() {
     if (fs.statSync(f).size > 400 * 1024 * 1024) throw new Error('larger than 400 MB');
     return fs.promises.readFile(f);
   });
-  handle('sfx:save', (e, token, wav) => {
+  handle('sfx:save', (e, token, wav, music) => {
     const from = picked.get(token);
     if (!from) throw new Error('Unknown sound.');
     const id = crypto.randomUUID(), file = storeWav(id, wav), lib = readJSON(SFX_INDEX(), []);
     const name = path.basename(from, path.extname(from)).replace(/[_\-]+/g, ' ').trim();
-    lib.push({ id, name, file, opt: 2, volume: 1, keywords: name.toLowerCase().split(/[^a-z0-9]+/).filter(w => w.length > 2) });
+    lib.push({ id, name, file, opt: 2, volume: 1, keywords: name.toLowerCase().split(/[^a-z0-9]+/).filter(w => w.length > 2), ...(music === true ? { music: true } : {}) });
     writeJSON(SFX_INDEX(), lib);
     picked.delete(token);
     return sfxLib();
@@ -999,19 +1049,49 @@ function registerIPC() {
     return list.map(({ url, ...c }) => c);
   });
   handle('clips:get', (e, id) => C.download(clipOf(id).url, fetch)); // kept in memory only; nothing is stored until it is a WAV
-  handle('clips:add', (e, id, wav, label) => {
+  handle('clips:add', (e, id, wav, label, waiting) => {
     const c = clipOf(id), lib = readJSON(SFX_INDEX(), []);
     let s = lib.find(x => x.source && x.source.id === c.id);
     if (!s) {
       s = { id: crypto.randomUUID(), name: c.title.replace(/\.(wav|mp3|aiff?|flac|ogg|m4a)$/i, ''), opt: 2, volume: 1,
-        keywords: [str(label, 80).toLowerCase().trim()].filter(Boolean), // the whole phrase: "door knock" must not capture every cue with "door" in it
+        keywords: [K.poolKey(label)].filter(Boolean), ...(K.poolKey(label) ? { pool: K.poolKey(label) } : {}), ...(waiting === true ? { waiting: true } : {}), // the whole phrase: "door knock" must not capture every cue with "door" in it
         source: { id: c.id, title: c.title, creator: c.creator, license: c.license, licenseName: c.licenseName, licenseUrl: c.licenseUrl, page: c.page, credit: c.credit } };
       s.file = storeWav(s.id, wav, 55 * 1024 * 1024); // three minutes of stereo
       lib.push(s);
       writeJSON(SFX_INDEX(), lib);
-    }
+    } else if (s.waiting && waiting !== true) { delete s.waiting; writeJSON(SFX_INDEX(), lib); } // chosen by hand after all
     return { id: s.id, lib: sfxLib() };
   });
+  // Takes: several sounds for one cue. A made one waits for the user to hear and keep it; until then nothing plays it.
+  handle('takes:cost', (e, items) => voice.soundCost(items));
+  handle('takes:buy', (e, quote, i) => voice.makeSound(String(quote), i));
+  handle('takes:make', (e, pack, text, seconds) => maker.make(pack === 'music' ? 'music' : 'sounds', str(text, 600), Number(seconds)).then(r => r.data));
+  handle('takes:store', (e, wav, o) => {
+    o = o && typeof o === 'object' ? o : {};
+    const id = crypto.randomUUID(), lib = readJSON(SFX_INDEX(), []), pool = K.poolKey(o.pool), music = o.music === true, name = str(o.name, 80).trim() || (music ? 'Music' : 'Sound');
+    if (!music && !pool) throw new Error('Which cue is this sound for?');
+    lib.push({ id, name, file: storeWav(id, wav, 60 * 1024 * 1024), opt: 2, volume: 1, keywords: music ? [] : [pool], made: o.made === 'elevenlabs' ? 'elevenlabs' : 'pc', prompt: str(o.prompt, 600),
+      checks: (Array.isArray(o.checks) ? o.checks : []).slice(0, 8).map(x => str(x, 60)), ...(music ? { music: true } : { pool, waiting: true }) });
+    writeJSON(SFX_INDEX(), lib);
+    return { id, lib: sfxLib() };
+  });
+  handle('takes:keep', (e, ids) => {
+    const want = new Set((Array.isArray(ids) ? ids : []).map(String)), lib = readJSON(SFX_INDEX(), []);
+    for (const s of lib) if (want.has(s.id)) delete s.waiting;
+    writeJSON(SFX_INDEX(), lib);
+    return sfxLib();
+  });
+  handle('packs:status', () => packs.status());
+  handle('packs:install', async (e, id) => { await packs.install(String(id)); return packs.status(); });
+  handle('packs:stop', (e, id) => { packs.stop(String(id)); return packs.status(); });
+  handle('packs:remove', async (e, id) => {
+    if (Object.values(packs.status()).some(p => p.busy)) throw new Error('A download is running.');
+    if (id === 'speech') { tell('hear:lost', 'Voice following was removed.'); await earStop(); } // its files are free only when it has ended
+    packs.remove(String(id)); return packs.status();
+  });
+  handle('hear:start', () => earStart());
+  handle('hear:stop', () => earStop());
+  ipcMain.on('hear:audio', (e, samples, t) => { if (ear && samples instanceof Float32Array && samples.length <= 16000) ear.p.postMessage({ type: 'audio', samples, t: Number(t) }); });
   if (SMOKE) handle('smoke:wav', (e, wav) => { const id = crypto.randomUUID(), lib = readJSON(SFX_INDEX(), []); lib.push({ id, name: 'Routing test tone', file: storeWav(id, wav), opt: 2, volume: 1, keywords: ['routing test tone'] }); writeJSON(SFX_INDEX(), lib); return sfxLib(); });
   handle('hotkeys:set', (e, hk) => applyHotkeys(hk));
   handle('sfx:update', (e, entry) => {
@@ -1171,6 +1251,7 @@ else {
     config = loadConfig();
     initRemote();
     initVoice();
+    initPacks();
     initRouting();
     initAiApps();
     initChatGPT();
@@ -1182,6 +1263,6 @@ else {
     aiApps.sync();
   });
   app.on('before-quit', () => { quitting = true; if (remote) remote.stop(); });
-  app.on('will-quit', () => globalShortcut.unregisterAll());
+  app.on('will-quit', () => { globalShortcut.unregisterAll(); earStop(); });
   app.on('window-all-closed', () => app.quit());
 }

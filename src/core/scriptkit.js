@@ -588,10 +588,10 @@
     return bits.join(' | ') + (scene ? '\n\n' + scene : '');
   }
 
+  const editorSystem = (brief, answer) => 'You are Scripty, an expert script editor. ' + briefContext(brief) + '\n' +
+    formatRules(brief || {}, true).map(r => '- ' + r).join('\n') + '\n' + answer;
   function buildAssistPrompt(instruction, passage, brief, wholeScript) {
-    const system = 'You are Scripty, an expert script editor. ' + briefContext(brief) + '\n' +
-      formatRules(brief || {}, true).map(r => '- ' + r).join('\n') +
-      '\nReturn only the revised passage, ready to paste back in place. No commentary, no quotes around it.';
+    const system = editorSystem(brief, 'Return only the revised passage, ready to paste back in place. No commentary, no quotes around it.');
     const user = (wholeScript && wholeScript !== passage ? 'Context (full script, for reference only):\n<script>\n' + wholeScript.slice(0, 24000) + '\n</script>\n\n' : '') +
       'Instruction: ' + instruction + '\n\nPassage to revise:\n<passage>\n' + passage + '\n</passage>';
     return { system, user };
@@ -651,6 +651,21 @@
     const db = (rnd() * 2 - 1) * 3 * a;
     return { pitch: Math.pow(2, semis / 12), gain: Math.pow(10, db / 20), offset: rnd() * 0.03 * a, semis };
   }
+
+  /** Takes of one cue, dealt like cards: all of them once in a random order before any comes again, and never the same twice in a row. left: ids not dealt yet. */
+  /** The name under which the takes of a cue are kept. */
+  const poolKey = label => String(label == null ? '' : label).slice(0, 80).toLowerCase().trim();
+  function dealTake(ids, left, last, rnd) {
+    rnd = rnd || Math.random;
+    let deck = (left || []).filter(x => ids.includes(x));
+    if (!deck.length) deck = ids.slice();
+    const from = deck.length > 1 || ids.length < 2 ? deck.filter(x => x !== last || ids.length < 2) : deck[0] === last ? ids.filter(x => x !== last) : deck;
+    const id = from[Math.floor(rnd() * from.length)];
+    return { id, left: deck.filter(x => x !== id) };
+  }
+  /** The same sound described a little differently for each take, so that takes differ in more than chance. */
+  const TAKE_TURNS = ['', ', close up', ', a softer take', ', slightly slower', ', a different angle', ', a little quicker', ', more detailed', ', in a small quiet room'];
+  const takePrompt = (text, i) => String(text).trim() + TAKE_TURNS[i % TAKE_TURNS.length];
 
   const clampN = (v, lo, hi, def) => { const n = Number(v); return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : def; };
   const pick = (v, list) => (list.includes(v) ? v : list[0]);
@@ -727,12 +742,12 @@
   }
 
   const ScriptKit = {
-    soundVariation, sanitizeRecipe, recipeDuration, parseSoundRecipe, soundRecipePrompt, accelFromEvent,
+    soundVariation, poolKey, dealTake, takePrompt, sanitizeRecipe, recipeDuration, parseSoundRecipe, soundRecipePrompt, accelFromEvent,
     keepRuns, keepSnapshots, addDraft, mergeRun,
     spokenWords, timeLeft, clampWpm, WPM_MIN, WPM_MAX, SCENE_LOCATIONS,
     SCRIPT_TYPES, TONES, MODES, UNITS, DELIVERIES, ANGLES, withEarlier, BUILTIN_SOUNDS, ASSIST_ACTIONS, TOOL_ACTIONS, RELAY_STAGES,
     typeOf, lengthPlan, adviseLength, fmtTime, parseCues, matchSound, soundsFor, analyzeScript, readingLevel, countWords, isNoteLine, isLabel, bare, leadCues, isHeading, isName, withoutReasoning, speakerOf, pieces, PARENS, BRACKETS,
-    buildPrompt, buildAssistPrompt, buildToolPrompt, synthesisPrompt, judgePrompt, parseWinner,
+    buildPrompt, buildAssistPrompt, editorSystem, buildToolPrompt, synthesisPrompt, judgePrompt, parseWinner,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = ScriptKit;
   else root.ScriptKit = ScriptKit;
