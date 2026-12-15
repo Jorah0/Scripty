@@ -1,7 +1,7 @@
 # Scripty
 
 Electron desktop app (plain JavaScript, no framework or bundler) plus an Android companion. Main process: `main.js`; window: `src/app.js`,
-`src/sfx.js`, `src/routing-ui.js`, `src/voice-ui.js`, `src/aiapps-ui.js`, `src/chatgpt-ui.js`, `src/phrases-ui.js`, `src/follow-ui.js`, `src/takes-ui.js`, `src/expand-ui.js`; pure modules shared by both and by tests: `src/core/`; phone page: `src/remote/`. Features are listed in README.md.
+`src/sfx.js`, `src/routing-ui.js`, `src/voice-ui.js`, `src/aiapps-ui.js`, `src/chatgpt-ui.js`, `src/phrases-ui.js`, `src/follow-ui.js`, `src/takes-ui.js`, `src/expand-ui.js`, `src/scripts-ui.js`; pure modules shared by both and by tests: `src/core/`; phone page: `src/remote/`. Features are listed in README.md.
 
 ## Project contract
 
@@ -28,6 +28,8 @@ Electron desktop app (plain JavaScript, no framework or bundler) plus an Android
 - Store or send what the microphone hears, or have it open when the reader (or the try-out) is not following. Only `src/core/ear.js`, on this PC, gets it.
 - Let a take that waits for the user's ear, or background music, play for a cue; or start music by itself.
 - Change a line the user wrote when making a script longer, except where `src/core/expand.js` allows it, and only after the user pressed Use.
+- Search for scripts (`src/core/scriptsearch.js`) anywhere but `en.wikisource.org`: the other sites refuse programs or ask each reader to agree first, so
+  they only open in the user's browser. Change a word of a found script: the scan and the AI put in cues, nothing else. Hide what its author says about use.
 - Spend money by itself: an AI voice line is made only while AI voices are on and after the user pressed a button that showed the cost, and only once. A sound effect: only after such a button, each quoted one once.
 - Let the window name a path or an address: files by dialog token or library id, clips by id from our own search.
 - Let a sign-in token of the ChatGPT plan (`src/core/chatgpt.js`) reach anything but `auth.openai.com` and `api.openai.com`, the window, a log, an error or a

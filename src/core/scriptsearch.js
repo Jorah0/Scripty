@@ -6,7 +6,7 @@
   const K = typeof module !== 'undefined' && module.exports ? require('./scriptkit.js') : root.ScriptKit;
   const API = 'https://en.wikisource.org/w/api.php', MAX_TEXT = 400000, MAX_PAGE = 8e6;
   const VOICES = ['', 'F4A', 'M4A', 'A4A', 'F4M', 'M4F', 'F4F', 'M4M'];
-  const words = s => String(s == null ? '' : s).replace(/[\u0000-\u001f"\\]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
+  const words = s => String(s == null ? '' : s).replace(/[\u0000-\u001f"\\]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 100);
   const web = (q, safe) => 'https://duckduckgo.com/?' + new URLSearchParams({ q, ...(safe ? { kp: '1' } : {}) });
 
   // ---------- where to look ----------
@@ -35,12 +35,14 @@
   }
   const plain = s => String(s || '').replace(/<[^<>]*>/g, '').replace(/&(amp|lt|gt|quot|#0?39|nbsp);/g, (m, e) => ({ amp: '&', lt: '<', gt: '>', quot: '"', nbsp: ' ' }[e] || "'")).replace(/\s+/g, ' ').trim();
   const pageOf = id => 'https://en.wikisource.org/?curid=' + id;
+  // pages that list works instead of being one (their search takes 300 letters at most), and books nobody reads to fall asleep
+  const NO_LISTS = ' -hastemplate:Disambiguation -hastemplate:Versions -hastemplate:Translations', DRY = /cyclop(?:æ|ae)dia|britannica|statutes|dictionary|advertisement|congress|constitution|treaty|supreme court|\bv\. |(?:^|\/)(?:index|contents|preface|errata|glossary)$/i;
   /** Texts to read aloud: [{ id, title, words, about, page }]. */
   async function find(q, fetchFn) {
     q = words(q);
     if (!q) throw new Error('Type what you are looking for.');
-    const j = await ask({ action: 'query', list: 'search', srsearch: q + ' -intitle:Advertisements -intitle:Index -intitle:Contents', srnamespace: '0', srlimit: '40', srprop: 'wordcount|snippet' }, fetchFn);
-    return (j && j.query && Array.isArray(j.query.search) ? j.query.search : []).filter(r => r && Number.isSafeInteger(r.pageid) && r.pageid > 0 && r.wordcount >= 60 && r.wordcount <= 40000)
+    const j = await ask({ action: 'query', list: 'search', srsearch: q + NO_LISTS, srnamespace: '0', srlimit: '50', srprop: 'wordcount|snippet' }, fetchFn);
+    return (j && j.query && Array.isArray(j.query.search) ? j.query.search : []).filter(r => r && Number.isSafeInteger(r.pageid) && r.pageid > 0 && r.wordcount >= 60 && r.wordcount <= 40000 && !DRY.test(r.title))
       .map(r => ({ id: r.pageid, title: String(r.title).slice(0, 200), words: r.wordcount, about: plain(r.snippet).slice(0, 240), page: pageOf(r.pageid) }));
   }
   /** One of them, as the web page it is. The window reads its text out; nothing of the page is ever shown. */
@@ -50,11 +52,13 @@
     if (!p || typeof p.text !== 'string') throw new Error('This text is no longer there.');
     return { id, title: String(p.title || '').slice(0, 200), html: p.text, page: pageOf(id) };
   }
-  /** From the parsed page: takes out what is not the work itself, and names the author. fromPage: ScriptFile.fromPage. */
+  /** From the parsed page: takes out what is not the work itself, and names the author and what its licence asks. fromPage: ScriptFile.fromPage. */
   function fromWiki(doc, fromPage) {
     const by = doc.querySelector('.ws-header .fn, .ws-header .contributor-text'), author = by ? by.textContent.replace(/\s+/g, ' ').trim().replace(/^by /i, '').slice(0, 120) : '';
+    for (const x of doc.querySelectorAll('style, script, .licensetpl')) x.remove(); // .licensetpl: data for machines, such as "Public domain false"
+    const licence = [...doc.querySelectorAll('.licenseContainer')].map(x => x.textContent.replace(/\s+/g, ' ').trim()).filter(Boolean).join(' ').slice(0, 600);
     for (const x of doc.querySelectorAll('.ws-header, .ws-noexport, .noprint, .pagenum, .mw-editsection, .reference, .references, .mw-references-wrap, .licenseContainer, .toc, #toc, figure')) x.remove();
-    return { author, text: fromPage(doc).replace(/[\u200b\ufeff]/g, '').trim() };
+    return { author, licence, text: fromPage(doc).replace(/[\u200b\ufeff]/g, '').trim() };
   }
 
   // ---------- what a text says about itself ----------
@@ -67,7 +71,7 @@
   // ---------- the scan ----------
   // id: the built-in sound it has to lead to. note: in a direction like (rain starts). said: in what is spoken, so it asks for more than the bare word. on: it goes on, so once is enough.
   const SOUNDS = [
-    { id: 'thunder', cue: 'Distant thunder', note: /\bthunder/i, said: /\bthunder(?:s|ed|ing|clap|storm)?\b/i },
+    { id: 'thunder', cue: 'Distant thunder', note: /\bthunder/i, said: /\bthunder(?:s|ed|clap|storm)?\b/i },
     { id: 'rain', cue: 'Gentle rain', on: true, note: /\b(?:rain(?:s|ing|fall|drops?)?|drizzl\w*|downpour)\b/i, said: /\b(?:raining|rainfall|raindrops?|rain[- ]storm|(?:hear|listen to|sound of|patter of|drum(?:ming)? of) (?:the |that |this )?(?:\w+ )?rain|rain (?:is |was |came |comes |keeps |kept |began to |begins to )?(?:fall|fell|patter|tap|drum|beat|pour|hit|against|on the|outside)\w*)/i },
     { id: 'ocean', cue: 'Ocean waves', on: true, note: /\b(?:ocean|waves|surf|seashore)\b/i, said: /\b(?:(?:hear|listen to|sound of|roar of|murmur of) (?:the )?(?:\w+ )?(?:ocean|sea|waves|surf)|waves (?:are |were )?(?:break|broke|crash|lap|roll|wash)\w*)/i },
     { id: 'fire', cue: 'Fire crackle', on: true, note: /\b(?:fire(?:place)?|campfire|hearth|embers|crackl\w+)\b/i, said: /\b(?:fire(?:place)? (?:is |was )?(?:crackl|burn|blaz|glow|roar)\w*|crackl\w+ (?:fire|flames|logs|hearth)|(?:light|lit|stoke|stir)(?:s|ed|red|ring|ing)? (?:the |a |up the )?fire\b|(?:by|beside|before) the (?:\w+ )?(?:fire|fireside|hearth)\b)/i },
@@ -95,54 +99,79 @@
   const TAGGED = /\b[FMANT]{1,3}4[FMANT]{1,3}\b/; // the line of tags above a script
   /** A direction in the author's own way of writing: (door opens), [soft rain], {knocking}, *footsteps*. */
   const NOTE = /\(([^()\n]{2,90})\)|\[([^\[\]\n]{2,90})\]|\{([^{}\n]{2,90})\}|(?<![*\w])\*([^*\n]{2,90})\*(?![*\w])/g;
-  const QUIET = /^(?:a )?(?:(very long|long|short|brief|slight|small) )?(?:pause|silence|beat)s?(?: here)?[.…]*$/i;
+  const QUIET = /^(?:a )?(?:(very long|long|short|brief|slight|small) )?(pause|silence|beat)s?(?: here)?[.…]*$/i;
+  /** Words that make it a sentence, or something said to the listener: such a text is never taken out, whatever it stands in. */
+  const PROSE = /["“”]|\b(?:o|i|me|my|he|she|it|we|us|they|you|your|who|which|that|for|was|were|is|are|am|had|has|have|did|would|could|should|said|but|because|though|if|when|listen|hear|feel|let|come|turn|look)\b/i;
+  /** A sound that ends, or is not there. */
+  const OVER = /\b(?:no|not|without|stop(?:s|ped|ping)?|end(?:s|ed|ing)?|cease[sd]?|fad(?:es?|ed|ing)(?! in\b)|d(?:ies|ied|ying) (?:down|away|out)|(?:go|goes|going|went|grows?|falls?) (?:quiet|silent|still)|quiet(?:er|s)|turn(?:s|ed)? off)\b/i;
+  const APPARATUS = /^(?:footnote|illustration|image|figure|page|note|chapter|continued|https?:)/i, TITLE = /\d|,|\p{Lu}\S*\s.*\p{Lu}/u; // a title or a date: (Book the First), (Glass, 1992)
+  const ENDS = /(?<![.!?…])[.!?…]+["”’')\]*_]*(?=\s*$|\s+[^\s\p{Ll}])/gu, SHORT = /(?:^|[^\p{L}])(?:Mr|Mrs|Ms|Dr|St|No|Nos|Vol|Capt|Col|Prof|Rev|Lt|Mt|Messrs|Mme|Jr|Sr|Gen|Sgt|Ft|etc|e\.g|i\.e|[ap]\.m|[A-HJ-Z])$/u;
+  /** As much of a long text as is looked at, up to the end of a line or a word. */
+  function head(text) {
+    text = String(text);
+    if (text.length <= MAX_TEXT) return text;
+    const n = Math.max(text.lastIndexOf('\n', MAX_TEXT), 0) || Math.max(text.lastIndexOf(' ', MAX_TEXT), 0) || MAX_TEXT;
+    return text.slice(0, n);
+  }
+  /** Lines that take no cue: headings, notes, and a name above its dialogue (with a cue after it, it would be read as speech). */
+  const noCue = line => !line.trim() || K.isHeading(line) || TAGGED.test(line) || !!K.isName(line) || K.isLabel(line) || K.isNoteLine(line);
 
-  /** What the scan would put in: [{ start, end, text, kind, label, line }]. 'note': a direction becomes a cue that plays in the author's own words, or keeps
-      its place with a cue after it when those words say more than the sound. 'add': a new cue after a sentence.
-      Nothing is applied here. */
+  /** What the scan would put in: [{ start, end, text, kind, label, line }]. 'note': a direction becomes a cue that plays, in the author's own words.
+      Only a text that can be nothing else is replaced so: in brackets, at the start of a sentence, a few words that name the sound. Any other stays,
+      and gets its cue after it. 'add': a new cue after a sentence. Nothing is applied here. */
   function scan(text) {
-    text = String(text).slice(0, MAX_TEXT);
+    text = head(text);
     const out = [], have = K.parseCues(text), used = new Map(), far = -Infinity; let pos = 0, count = 0, h = 0;
     const steady = new Set(have.filter(c => c.kind !== 'pause').map(c => soundOf(c.label)).filter(id => (SOUNDS.find(s => s.id === id) || {}).on));
+    const mark = s => { used.set(s.id, count); if (s.on) steady.add(s.id); };
     for (const line of text.split('\n')) {
       const at = pos, mine = []; pos += line.length + 1;
       while (h < have.length && have[h].start < pos) { mine.push(have[h]); h++; }
       for (const c of mine) if (c.kind !== 'pause') used.set(soundOf(c.label), count);
-      if (!line.trim() || K.isHeading(line)) continue;
-      if (TAGGED.test(line) || (line.match(/\[[^\[\]]*\]/g) || []).length - mine.length >= 3) continue;
-      let hidden = line; const hide = (a, b) => { hidden = hidden.slice(0, a) + ' '.repeat(b - a) + hidden.slice(b); };
-      for (const c of mine) hide(Math.max(0, c.start - at), Math.min(line.length, c.end - at));
-      const who = K.speakerOf(line), name = who && who.par ? (/^[^:()]*\([^()]*\)\s*[:\uff1a]/.exec(line) || [''])[0].length : 0; // "WREN (softly):" says how it is said
-      hide(0, name);
+      if (noCue(line) || /^\s*tags?\s*:/i.test(line) || (line.match(/\[[^\[\]]*\]/g) || []).length - mine.length >= 2) continue; // a line of tags
+      const who = K.speakerOf(line), name = who && who.par ? (/^[^:：()（）]*[(（][^()（）]*[)）][\s*]*[:：]/.exec(line) || [line])[0].length : 0; // "WREN (softly):" says how it is said
+      const gaps = [[0, name], ...mine.map(c => [Math.max(0, c.start - at), Math.min(line.length, c.end - at)])]; const whole = line.trim().length; let mi = 0;
       for (const m of line.matchAll(NOTE)) {
-        const a = m.index, b = a + m[0].length, inner = (m[1] || m[2] || m[3] || m[4]).trim();
-        if (a < name || mine.some(c => c.start < at + b && c.end > at + a)) continue;
+        const a = m.index, b = a + m[0].length, inner = (m[1] || m[2] || m[3] || m[4]).trim(), star = m[4] != null;
+        while (mi < mine.length && mine[mi].end <= at + a) mi++;
+        if (a < name || (mi < mine.length && mine[mi].start < at + b)) continue;
+        const alone = m[0].length === whole, before = line.slice(Math.max(name, a - 40), a), first = !before.trim() || /[.!?…:：)\]}"”’*]["”’*]*\s*$/.test(before);
         const q = QUIET.exec(inner);
-        if (q) { out.push({ start: at + a, end: at + b, text: '[PAUSE ' + (/long/i.test(q[1] || '') ? 4 : q[1] ? 1 : 2) + 's]', kind: 'note', label: 'Pause', line: inner }); hide(a, b); continue; }
-        if (m[4] != null && wordsIn(inner) < 2 && line.trim() !== m[0]) continue; // one word in stars inside a sentence is stressed, not a sound
-        hide(a, b);
-        if (wordsIn(inner) > 12) continue;
-        const s = SOUNDS.find(x => x.note.test(inner));
+        if (q) {
+          if (/pause/i.test(q[2]) ? star && !first : star ? !alone : !first) continue; // "my heart skipped a *beat*"
+          if (!name && !line.slice(0, a).trim() && K.speakerOf(line.slice(b))) { gaps.push([a, b]); continue; } // "(pause) Okay: …" would make Okay a name
+          out.push({ start: at + a, end: at + b, text: '[PAUSE ' + (/long/i.test(q[1] || '') ? 4 : q[1] ? 1 : 2) + 's]', kind: 'note', label: 'Pause', line: inner }); gaps.push([a, b]); continue;
+        }
+        if (APPARATUS.test(inner) || (m[2] != null && line[b] === '(') || (m[1] != null && line[a - 1] === ']') || OVER.test(inner)) { gaps.push([a, b]); continue; }
+        if (star ? PROSE.test(inner) || (!first && wordsIn(inner) < 2) : !first) continue; // "I *love* the *rain*": stressed // words that are said: the sentences below look at them
+        if (!star && TITLE.test(inner)) { gaps.push([a, b]); continue; }
+        const s = wordsIn(inner) <= 12 && SOUNDS.find(x => x.note.test(inner));
+        gaps.push([a, b]);
         if (!s) continue;
-        const own = inner.replace(/^(?:sfx|fx|sounds?(?: effects?)?(?: of)?)\b\s*[:\-–]?\s*/i, '').replace(/[.…]+$/, '').trim(), itself = wordsIn(own) <= 6 && !/[\[\]]/.test(own) && soundOf(own) === s.id, label = itself ? own : s.cue;
-        out.push({ start: at + (itself ? a : b), end: at + b, text: (itself ? '' : ' ') + '[SFX: ' + label + ']', kind: 'note', label, line: inner }); used.set(s.id, count); if (s.on) steady.add(s.id);
+        // taken out only when it can be nothing else; and not before "Listen: …", which would then be read as a name
+        const sure = star ? alone && !/^\p{Lu}|[.!?…]$/u.test(inner) : !/[.!?…]$/.test(inner) && !(!name && !line.slice(0, a).trim() && K.speakerOf(line.slice(b)));
+        const own = inner.replace(/^(?:sfx|fx|sounds?(?: effects?)?(?: of)?)\b\s*[:\-–]?\s*/i, '').replace(/[.…]+$/, '').trim(), itself = sure && !PROSE.test(inner) && wordsIn(own) <= 6 && !/[\[\]]/.test(own) && soundOf(own) === s.id, label = itself ? own : s.cue;
+        if (!itself && (s.on ? steady.has(s.id) : count - (used.has(s.id) ? used.get(s.id) : far) < APART)) continue; // *knock* *knock* *knock*: one
+        out.push({ start: at + (itself ? a : b), end: at + b, text: (itself ? '' : ' ') + '[SFX: ' + label + ']', kind: 'note', label, line: inner }); mark(s);
       }
-      // what is spoken, sentence by sentence
-      for (const m of hidden.matchAll(/[^.!?…]+(?:[.!?…]+["”’')\]]*|$)/g)) {
-        const said = m[0];
-        if (!said.trim()) continue;
-        const s = SOUNDS.find(x => x.said.test(said) && !(x.on ? steady.has(x.id) : count - (used.has(x.id) ? used.get(x.id) : far) < APART));
+      // what is spoken, sentence by sentence; what was dealt with above is blanked, so every place stays the same
+      let hidden = '', k = 0; for (const [a, b] of gaps.sort((x, y) => x[0] - y[0])) { if (b <= k) continue; hidden += line.slice(k, Math.max(k, a)) + ' '.repeat(b - Math.max(k, a)); k = b; } hidden += line.slice(k);
+      const stops = [...hidden.matchAll(ENDS)].filter(m => !(m[0][0] === '.' && SHORT.test(hidden.slice(Math.max(0, m.index - 6), m.index)))).map(m => m.index + m[0].length), full = hidden.trimEnd().length;
+      if (full && stops[stops.length - 1] !== full) stops.push(full);
+      let from = 0, open = 0, stars = 0, quote = 0;
+      for (const end of stops) {
+        const said = hidden.slice(from, end); from = end;
+        for (const c of said) if (c === '(' || c === '[' || c === '{') open++; else if (c === ')' || c === ']' || c === '}') open = Math.max(0, open - 1); else if (c === '*') stars++; else if (c === '“') quote++; else if (c === '”') quote = Math.max(0, quote - 1); else if (c === '"') quote = quote ? 0 : 1;
+        const s = said.trim() && !open && !quote && stars % 2 === 0 && !/\b(?:stopped|ceased|no (?:sound|rain|wind|footsteps|birds))\b/i.test(said) && SOUNDS.find(x => x.said.test(said) && !(x.on ? steady.has(x.id) : count - (used.has(x.id) ? used.get(x.id) : far) < APART)); // never inside a bracket or a stressed passage
         count += wordsIn(said);
-        if (!s) continue;
-        const end = at + m.index + said.trimEnd().length;
-        out.push({ start: end, end, text: ' [SFX: ' + s.cue + ']', kind: 'add', label: s.cue, line: said.trim().slice(-140) }); used.set(s.id, count); if (s.on) steady.add(s.id);
+        if (s) { out.push({ start: at + end, end: at + end, text: ' [SFX: ' + s.cue + ']', kind: 'add', label: s.cue, line: said.trim().slice(-140) }); mark(s); }
       }
     }
     return out.sort((a, b) => a.start - b.start || a.end - b.end);
   }
   /** Where quiet belongs when a text has no pauses: after each paragraph but the last. Empty when it has some. */
   function pauses(text) {
-    text = String(text).slice(0, MAX_TEXT);
+    text = head(text);
     if (K.parseCues(text).some(c => c.kind === 'pause')) return [];
     const all = text.split('\n'), last = all.reduce((n, l, i) => (l.trim() ? i : n), -1), blocks = all.some((l, i) => !l.trim() && i < last), out = []; let pos = 0;
     all.forEach((l, i) => {
@@ -172,13 +201,13 @@
     const seen = new Set(), edits = [];
     for (const raw of String(out || '').split('\n')) {
       const m = /^\s*\[?(\d{1,6})\]?\s*[:.)\-]?\s*\[\s*SFX\s*:\s*([^\[\]\n]{2,80})\]\s*$/i.exec(raw), n = m ? Number(m[1]) : 0, l = n ? all[n - 1] : '';
-      if (!l || !l.trim() || K.isHeading(l) || TAGGED.test(l) || seen.has(n) || K.parseCues(l).some(c => c.kind !== 'pause')) continue;
+      if (!l || noCue(l) || seen.has(n) || K.parseCues(l).some(c => c.kind !== 'pause')) continue;
       const label = m[2].replace(/\s+/g, ' ').trim(); if (!label) continue;
       seen.add(n); edits.push({ start: at[n - 1], end: at[n - 1], text: ' [SFX: ' + label + ']', kind: 'ai', label, line: l.trim().slice(-140) });
       if (edits.length >= 80) break;
     }
     return edits;
   }
-  const api = { VOICES, SITES, SOUNDS, MAX_TEXT, links, find, get, fromWiki, terms, adult, titleOf, scan, pauses, apply, prompt, parse };
+  const api = { VOICES, SITES, SOUNDS, MAX_TEXT, head, links, find, get, fromWiki, terms, adult, titleOf, scan, pauses, apply, prompt, parse };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.ScriptSearch = api;
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -177,7 +177,7 @@ function normalizeProject(p) {
 function cleanOrigin(o) {
   if (!o || typeof o !== 'object') return null;
   const s = (k, n) => (typeof o[k] === 'string' ? o[k].trim().slice(0, n) : ''), url = s('url', 2000);
-  return { title: s('title', 200), author: s('author', 120), url: /^https?:\/\/[^\s]+$/i.test(url) ? url : '', licence: s('licence', 200), terms: (Array.isArray(o.terms) ? o.terms : []).filter(x => typeof x === 'string').slice(0, 8).map(x => x.slice(0, 300)) };
+  return { title: s('title', 200), author: s('author', 120), url: /^https?:\/\/[^\s]+$/i.test(url) ? url : '', licence: s('licence', 700), terms: (Array.isArray(o.terms) ? o.terms : []).filter(x => typeof x === 'string').slice(0, 8).map(x => x.slice(0, 300)) };
 }
 function welcomeProject() {
   const p = newProject('youtube');
@@ -1485,7 +1485,7 @@ function renderSettings() {
     '<div class="card"><h3>' + ic('file') + 'Defaults</h3><div class="field"><label>Script type for new projects</label><select class="input" data-bind="S:defaultType">' + typeOptions(s.defaultType) + '</select></div>' +
       '<div class="hint">Tip: the brief keeps a separate speaking rate (WPM) per project, so you can match your own delivery.</div></div>' +
     '<div class="card"><h3>' + ic('key') + 'Privacy & data</h3><div class="hint">Projects, settings and your sound library are stored on this computer:</div><code>' + esc(state.info.dataDir) + '</code>' +
-      '<div class="hint">API keys are ' + (state.info.encryption ? 'encrypted with Windows DPAPI (tied to your Windows account)' : 'stored obfuscated because OS encryption is unavailable') + '. Scripts are only sent to the AI providers you choose. Finding sound clips sends only that cue’s words to Openverse.</div>' +
+      '<div class="hint">API keys are ' + (state.info.encryption ? 'encrypted with Windows DPAPI (tied to your Windows account)' : 'stored obfuscated because OS encryption is unavailable') + '. Scripts are only sent to the AI providers you choose. Finding sound clips sends only that cue’s words to Openverse, and Find scripts sends only your search words to Wikisource (or, when you press one of the sites, to that site in your browser).</div>' +
       '<div class="row gap"><button class="btn sm" data-action="open-data">' + ic('folder') + 'Open data folder</button></div></div>' +
     '<div class="card"><h3>' + ic('info') + 'About</h3><div class="row gap"><svg viewBox="0 0 64 64" width="44" height="44">' + $('.logo').innerHTML + '</svg><div><b>Scripty ' + esc(state.info.version) + '</b><div class="hint">AI Script Studio — write, revise and perform scripts with Claude, ChatGPT, Gemini, Ollama and more.</div></div></div>' +
       '<button class="btn sm ghost" data-action="shortcuts">' + ic('keyboard') + 'Keyboard shortcuts</button></div>';
@@ -3225,6 +3225,7 @@ window.__scripty = {
     if (v === 'lab-design') { await setView('lab'); $('#lab-design-out').scrollIntoView({ block: 'center' }); return; }
     if (v === 'light') { state.settings.theme = 'light'; applySettings(); await setView('studio'); setEditorMode('edit'); setTool('length'); return; }
     if (v === 'studio') { await setView('studio'); setEditorMode('edit'); setTool('assist'); return; }
+    if (v === 'scripts') { await setView('scripts'); lookAt({ title: 'The lamp by the window', author: 'Wren', text: 'Free to use, please credit me.\n\n(door opens)\nOh, you are soaked. Come in, sit by the fire.\n\nLet me pour you some tea. Listen to the rain for a moment.\n\n(long pause)\n\nNow I will brush your hair, slowly.' }); return; }
     if (v === 'models') {
       await setView('providers');
       state.providers.openai.models = ['gpt-4o', 'gpt-4o-mini', 'gpt-4.1', 'gpt-4.1-mini', 'gpt-5', 'gpt-5-mini', 'o3', 'o4-mini', 'chatgpt-4o-latest', 'gpt-4-turbo', 'gpt-3.5-turbo'];
