@@ -65,6 +65,20 @@ test('listener: new text is reported once, a silence begins a new stretch, and a
     bad = true; hear({ type: 'open', dir: 'm' }); assert.deepEqual(out, [{ type: 'error', text: 'no model' }]);
   } finally { delete process.parentPort; if (was) require.cache[id] = was; else delete require.cache[id]; }
 });
+test('following: a word heard split in two, or two heard as one, still moves the place', () => {
+  const split = F.createFollower('Sleep well, my friend. Goodnight.'.split(' ')); split.seek(0);
+  speak(split, 1, 'sleep well my friend good night'); split.settle();
+  assert.equal(split.k, 4, 'Goodnight heard as good night: ' + split.k);
+  const joined = F.createFollower('Sleep well, my friend. Good night.'.split(' ')); joined.seek(0);
+  speak(joined, 1, 'sleep well my friend goodnight'); joined.settle();
+  assert.equal(joined.k, 5, 'good night heard as goodnight: ' + joined.k);
+  const plain = F.createFollower('I am good. Night falls.'.split(' ')); plain.seek(0);
+  speak(plain, 1, 'i am good night falls'); plain.settle();
+  assert.equal(plain.k, 4, 'two words that are two words in the script stay two: ' + plain.k);
+  const blank = F.createFollower('Hello, ____. Sleep well tonight.'.split(' ')); blank.seek(0); // a word with no letters, such as a blank to fill in
+  assert.doesNotThrow(() => { speak(blank, 1, 'hello sleep well tonight'); blank.settle(); }, 'a blank in the script does not stop the following');
+  assert.equal(blank.k, 4, 'and the reading gets past it: ' + blank.k);
+});
 test('following: an empty script and odd input are harmless', () => {
   const f = F.createFollower([]); f.seek(0); assert.equal(f.hear(1, 'anything at all'), null); assert.equal(F.createFollower(['...']).hear(1, '... !'), null);
 });

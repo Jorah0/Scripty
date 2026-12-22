@@ -54,3 +54,4 @@ Approved by: <name, when adopted>
 | [0011](0011-an-override-answers-for-what-it-replaces.md) | An override answers for everything it replaces | test (test/branding.test.js) | proposed |
 | [0012](0012-a-limit-on-reading-is-a-limit-on-adding.md) | A limit on reading is a limit on adding | test (app self-check, test/phrases.test.js) | proposed |
 | [0013](0013-check-a-promise-with-what-it-promises.md) | Check a promise with what it promises | test (test/scriptsearch.test.js) | proposed |
+| [0014](0014-measure-the-follower-on-audio.md) | Measure voice following on audio, not only on word lists | test (test/performing.test.js), benchmark (scripts/follow-bench.js) | proposed |

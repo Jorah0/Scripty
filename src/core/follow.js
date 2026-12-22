@@ -62,7 +62,11 @@
       at = r.top - 1;
       return { k: at, jump };
     };
-    const commit = w => { const h = norm(w); if (!h) return null; const r = step(score, h); score = r.score; stray = r.hit ? 0 : stray + 1; return move(r); };
+    const commit = w => {
+      const h = norm(w); if (!h) return null;
+      // "goodnight" heard for the script's "good night": both words were said. ponytail: only the next word is checked, a split after a jump is not found
+      if (at + 2 < n && words[at + 1] && words[at + 2] && h !== words[at + 1] && h === words[at + 1] + words[at + 2]) { const [a, b] = [words[at + 1], words[at + 2]]; return merge(commit(a), commit(b)); }
+      const r = step(score, h); score = r.score; stray = r.hit ? 0 : stray + 1; return move(r); };
     const merge = (a, b) => (b ? { k: b.k, jump: b.jump || !!(a && a.jump) } : a);
     seek(-1);
     return {
@@ -79,7 +83,10 @@
         const take = w => { moved = merge(moved, commit(w)); };
         if (segment !== seg) { if (tail) take(tail); seg = segment; done = 0; tail = ''; }
         const all = String(text).split(/\s+/).filter(Boolean);
-        for (; done < all.length - 1; done++) take(all[done]);
+        for (; done < all.length - 1; done++) {
+          const two = norm(all[done]) + norm(all[done + 1]); // "good night" heard for the script's "goodnight": one word. ponytail: the second may still grow ("in to" -> "in today"); then it is one word early, and the next words put it right
+          if (two && two === words[at + 1] && norm(all[done]) !== words[at + 1]) { take(two); done++; } else take(all[done]);
+        }
         tail = all.length > done ? all[done] : '';
         // The last word may still grow ("light" -> "lighthouse"), so it is only looked at: when it is exactly the next word, nobody has to wait for the one after it.
         const h = tail && norm(tail);

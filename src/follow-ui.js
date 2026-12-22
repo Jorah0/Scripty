@@ -55,7 +55,7 @@ async function followBegin(live) {
     if (el) for (const r of wordRanges(el)) { words.push(r.toString()); at.push(i); }
   });
   base.push(words.length);
-  const f = Follow.createFollower(words), me = following = { text: '', lag: 0, to: null, slow: 0, ready: false, at: Infinity, part: -1, since: 0 }; // at: when the last new word came
+  const f = Follow.createFollower(words), me = following = { text: '', heard: [], seg: null, lag: 0, to: null, slow: 0, ready: false, at: Infinity, part: -1, since: 0 }; // at: when the last new word came
   let k = -1; // the last word that was said: f.k, or the one after it as soon as it is recognised
   const seek = n => { f.seek(n); k = n - 1; me.at = Infinity; };
   followShow();
@@ -65,7 +65,8 @@ async function followBegin(live) {
     went(f.hear(m.seg, m.text));
     clearTimeout(me.quiet); me.quiet = setTimeout(() => { if (following === me) went(f.settle()); }, 500);
     if (m.text && m.text !== me.text) me.at = performance.now();
-    me.text = m.text; me.lag = m.lag;
+    if (m.seg !== me.seg && me.text) me.heard = [...me.heard, me.text].slice(-8); // a finished stretch stays on show
+    me.seg = m.seg; me.text = m.text; me.lag = m.lag;
     if (m.lag > 1500 && ++me.slow === 5) toast('This PC is too busy to follow your voice in time: it is ' + (m.lag / 1000).toFixed(1) + ' s behind. Closing a game or another AI program helps.', 'err');
     followShow();
   }, why => { if (following === me) { readerPause(); toast(why, 'err'); } });
@@ -105,10 +106,21 @@ function followShow() {
   const el = $('#follow-state'), me = following, on = followOn();
   if ($('#follow-on').checked !== on) $('#follow-on').checked = on;
   el.classList.toggle('hidden', !me);
+  showHeard(me);
   if (!me) return;
   const quiet = me.hearing && me.hearing.quiet > 16000 * 4;
-  const text = !me.ready ? 'Getting ready to listen…' : quiet ? 'No sound from the microphone' : me.lag > 1500 ? 'Listening, ' + (me.lag / 1000).toFixed(1) + ' s behind' : me.text ? '“' + me.text.trim().split(/\s+/).slice(-5).join(' ') + '”' : 'Listening. Start reading.';
+  const text = !me.ready ? 'Getting ready to listen…' : quiet ? 'No sound from the microphone' : me.lag > 1500 ? 'Listening, ' + (me.lag / 1000).toFixed(1) + ' s behind' : me.text || me.heard.length ? 'Listening' : 'Listening. Start reading.';
   if (el.textContent !== text) el.textContent = text;
+}
+/** What is being said, written out as the recognizer hears it: earlier stretches dimmed, the newest words always in view. */
+function showHeard(me) {
+  const strip = $('#follow-heard'), on = !!(me && me.ready);
+  strip.classList.toggle('hidden', !on);
+  if (!on) { strip.querySelector('.txt').textContent = ''; return; } // what was heard is not kept once the reading is over
+  const words = t => String(t).trim().split(/\s+/).filter(Boolean), now = words(me.text), room = Math.max(0, 40 - now.length), old = room ? words(me.heard.join(' ')).slice(-room) : [];
+  const html = !now.length && !old.length ? '<span class="old">Say the first line…</span>' : '<span class="old">' + esc(old.join(' ')) + '</span> <span class="now">' + esc(now.join(' ')) + '</span>';
+  const box = strip.querySelector('.txt');
+  if (box.innerHTML !== html) box.innerHTML = html;
 }
 async function setFollow(on) {
   if (on && !packReady('speech')) { followShow(); return followModal(); }

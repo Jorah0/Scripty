@@ -8,7 +8,7 @@ function answerApp(what, a) {
   if (what === 'open') return { id: p ? p.id : null };
   if (!here) return { open: false };
   if (what === 'read') return { open: true, id: p.id, title: $('#project-title').value.trim() || 'Untitled script', type: brief().type, content: editor().value };
-  if (what === 'brief') { const b = buildBriefForAI(true), q = K.buildPrompt(b); return { open: true, id: p.id, title: $('#project-title').value.trim() || 'Untitled script', content: editor().value, instructions: q.system + '\n\n' + q.user }; }
+  if (what === 'brief') { const b = { ...buildBriefForAI(true), refs: [] } /* reference scripts are settings: never an AI app's */, q = K.buildPrompt(b); return { open: true, id: p.id, title: $('#project-title').value.trim() || 'Untitled script', content: editor().value, instructions: q.system + '\n\n' + q.user }; }
   if (what === 'draft') return { open: true, dropped: takeDrafts([a.run]) };
   return { open: false };
 }

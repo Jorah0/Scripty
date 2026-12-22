@@ -65,7 +65,8 @@ function renderFound(s, out) {
       '<div class="meta"><b>' + name + '</b><span title="' + esc(e.line) + '">' + (e.kind === 'note' ? 'the author’s direction: ' : 'after: ') + '“' + esc(e.line) + '”</span></div>' + (found ? '' : '<span class="badge" title="Use Find or Takes for it once the script is open">no sound yet</span>') + '</div>';
   };
   out.innerHTML = '<div class="row gap wrap" style="margin-bottom:10px"><button class="btn sm ghost" data-action="ss-back">' + (s.project ? 'Cancel' : ss.list ? 'Back to the results' : 'Back') + '</button>' +
-    (s.url ? '<button class="btn sm ghost" data-action="open-url" data-url="' + esc(s.url) + '">' + ic('external') + 'Its page</button>' : '') + '<button class="btn primary" style="margin-left:auto" data-action="ss-use">' + ic('check') + (s.project ? 'Put these in my script' : 'Use this script') + '</button></div>' +
+    (s.url ? '<button class="btn sm ghost" data-action="open-url" data-url="' + esc(s.url) + '">' + ic('external') + 'Its page</button>' : '') +
+    (s.project ? '' : '<button class="btn sm" data-action="ss-ref" title="The AI takes the style, layout and pacing of new ASMR scripts from it, never its lines">' + ic('book') + 'Keep as a style reference</button>') + '<button class="btn primary" style="margin-left:auto" data-action="ss-use">' + ic('check') + (s.project ? 'Put these in my script' : 'Use this script') + '</button></div>' +
     '<div class="card" style="padding:12px 14px"><b>' + esc(s.title || 'Untitled script') + '</b>' + (s.author ? ' <span class="muted">by ' + esc(s.author) + '</span>' : '') + '<div class="hint" id="ss-size"></div>' +
     (!s.project && SS.adult(s.title + '\n' + s.text) ? '<div class="hint" style="color:var(--warn)">This looks like a script for adults.</div>' : '') +
     (s.project ? '' : '<div class="hint">' + (s.licence ? esc(s.licence) : terms.length ? 'What the text says about using it:' : 'The text does not say how it may be used. Look on its page, or ask the author, before you publish a reading.') + '</div>') +
@@ -149,6 +150,24 @@ Object.assign(ACTIONS, {
     renderScripts();
     toast(failed || (more.length ? more.length + (more.length === 1 ? ' more sound' : ' more sounds') + ' to choose from.' : 'No new sounds came back.'), failed ? 'err' : '');
   },
+  // the author's own text, as found: its layout is what the writer learns from (see K.buildPrompt)
+  'ss-ref': () => {
+    const s = ss.sel, refs = state.settings.styleRefs;
+    if (!s || s.project) return;
+    if (refs.some(r => r.text === s.text.slice(0, 20000))) return toast('This script is already one of your reference scripts.');
+    if (refs.length >= MAX_REFS) return toast('You have ' + MAX_REFS + ' reference scripts. Remove one in the brief (Reference scripts) first.', 'err');
+    const r = { id: uid(), title: (s.title || 'Reference script').slice(0, 200), text: s.text.slice(0, 20000), on: true };
+    refs.push(r); saveSettings(); renderBrief();
+    toast('Kept as a style reference. New ASMR scripts the AI writes will follow its style.', 'ok', { label: 'Undo', fn: () => { const i = refs.indexOf(r); if (i >= 0) { refs.splice(i, 1); saveSettings(); renderBrief(); } } });
+  },
+  'go-scripts': () => setView('scripts'),
+  'baseline-on': el => { const r = state.settings.styleRefs.find(x => x.id === el.dataset.id); if (r) { r.on = el.checked; saveSettings(); renderBrief(); } },
+  'baseline-rm': el => {
+    const refs = state.settings.styleRefs, i = refs.findIndex(x => x.id === el.dataset.id);
+    if (i < 0) return;
+    const [r] = refs.splice(i, 1); saveSettings(); renderBrief();
+    toast('Removed “' + r.title + '”.', 'ok', { label: 'Undo', fn: () => { if (refs.length >= MAX_REFS) return toast('You have ' + MAX_REFS + ' reference scripts again, so it was not put back.', 'err'); refs.splice(Math.min(i, refs.length), 0, r); saveSettings(); renderBrief(); } });
+  },
   'ss-use': async () => {
     const s = ss.sel;
     if (!s || s.saving) return;
@@ -176,7 +195,7 @@ Object.assign(ACTIONS, {
 /** Self-check: the search, the browser and the AI are stand-ins. */
 async function scriptsCheck() {
   const errs = [], ok = (c, m) => { if (!c) errs.push(m); };
-  const was = state.project, keep = { api: scriptApi, call: callAI, text: editor().value, engine: JSON.parse(JSON.stringify(state.settings.engine)), ready: state.providers.ollama.ready, toasts: $('#toasts').innerHTML, safe: state.settings.scriptsSafe, tool: state.tool, snaps: [...was.snapshots] };
+  const was = state.project, keep = { api: scriptApi, call: callAI, text: editor().value, engine: JSON.parse(JSON.stringify(state.settings.engine)), ready: state.providers.ollama.ready, toasts: $('#toasts').innerHTML, safe: state.settings.scriptsSafe, refs: [...state.settings.styleRefs], tool: state.tool, snaps: [...was.snapshots] };
   const click = q => $(q).click(), until = async f => { for (let i = 0; i < 100 && !f(); i++) await sleep(20); return f(); }, opened = []; let made = null;
   try {
     const page = '<div class="ws-header"><span class="contributor-text">by <span class="fn">Nathaniel <b>H</b></span></span></div><p>Listen to the rain<span class="pagenum">12</span> on the roof of this old house, and come a little closer to me now, my dear friend, for the night is long.</p><p>(thunder rolls)</p><p>He knocked on the door. &lt;img src=x onerror="window.__ss=1"&gt;</p><div class="licenseContainer"><style>x{}</style>Creative Commons  Attribution 3.0</div><script>window.__ss = 1</scr' + 'ipt>';
@@ -209,8 +228,15 @@ async function scriptsCheck() {
     // pasted
     await setView('scripts'); $('#ss-text').value = '[F4A] A quiet night [Comfort]\nFree to use with credit to me.\n(door opens)\nHello.'; $('#ss-url').value = 'file:///c:/x'; click('[data-action="ss-paste"]'); ok(!ss.sel, 'a link that is not a web page is refused');
     $('#ss-url').value = ''; click('[data-action="ss-paste"]'); ok(ss.sel && ss.sel.title === 'A quiet night' && /credit to me/.test($('#ss-out .card').textContent) && ss.sel.edits.length === 1, 'a pasted script shows what its author asks'); click('[data-action="ss-back"]'); ok(!ss.sel && $('#ss-text').value, 'Back keeps what was pasted');
+    // a style reference: kept once, the author's own text, and it goes with an ASMR request only while switched on
+    state.settings.styleRefs = []; click('[data-action="ss-paste"]'); const pasted = ss.sel.text; click('[data-action="ss-ref"]'); click('[data-action="ss-ref"]');
+    const refs = state.settings.styleRefs, sentRef = () => K.buildPrompt(buildBriefForAI(true)).user.includes('<reference_script title="A quiet night">'), mode = brief().mode; brief().mode = 'create';
+    ok(refs.length === 1 && refs[0].text === pasted && refs[0].on, 'a script is kept once as a style reference: ' + JSON.stringify(refs));
+    ok(brief().type === 'asmr' && sentRef(), 'it goes with an ASMR request'); ok(!JSON.stringify(answerApp('brief', { id: state.project.id })).includes('reference_script'), 'an AI app never gets it: it is kept in the settings'); renderBrief(); ok(/A quiet night/.test($('#brief-body').textContent) && /1 of 1 in use/.test($('#brief-body').textContent), 'the brief lists it');
+    $('#brief-body [data-action="baseline-on"]').click(); ok(!refs[0].on && !sentRef(), 'switched off, it stays home');
+    $('#brief-body [data-action="baseline-rm"]').click(); ok(!state.settings.styleRefs.length, 'it can be removed'); [...$$('#toasts button')].pop().click(); ok(state.settings.styleRefs.length === 1, 'and put back'); brief().mode = mode;
   } catch (e) { errs.push('threw ' + (e.stack || e)); } finally {
-    scriptApi = keep.api; callAI = keep.call; state.providers.ollama.ready = keep.ready; state.settings.engine = keep.engine; state.settings.scriptsSafe = keep.safe;
+    scriptApi = keep.api; callAI = keep.call; state.providers.ollama.ready = keep.ready; state.settings.engine = keep.engine; state.settings.scriptsSafe = keep.safe; state.settings.styleRefs = keep.refs; renderBrief();
     Object.assign(ss, { q: '', voice: '', list: null, sel: null, busy: '' }); $('#ss-form').innerHTML = '';
     if (state.project !== was) { await openProjectObj(was); if (made) await api.deleteProject(made.id).catch(() => {}); }
     await setView('studio'); editor().value = keep.text; was.snapshots = keep.snaps; markDirty(); refreshAnalysis(); setTool(keep.tool); $('#toasts').innerHTML = keep.toasts; saveSettings();

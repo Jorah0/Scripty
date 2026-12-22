@@ -127,12 +127,16 @@ function defaultEngine() {
     relay: { outline: { provider: 'gemini', model: '' }, draft: { provider: 'anthropic', model: '' }, critique: { provider: 'openai', model: '' }, polish: { provider: 'anthropic', model: '' } },
   };
 }
+const MAX_REFS = 6; // ponytail: the prompt shares K.REF_BUDGET among at most this many
 function withDefaults(s) {
   const e = defaultEngine();
   s.engine = { ...e, ...(s.engine || {}), relay: { ...e.relay, ...((s.engine || {}).relay || {}) } };
   if (s.autoApply == null) s.autoApply = true;
   if (s.sfxVary == null) s.sfxVary = 0.5;
   if (s.followLead == null) s.followLead = 1;
+  // ASMR scripts kept as a style baseline for the writer (Find scripts > Keep as a style reference)
+  s.styleRefs = (Array.isArray(s.styleRefs) ? s.styleRefs : []).filter(r => r && /^[\w-]{1,64}$/.test(r.id) && typeof r.text === 'string' && r.text.trim()).slice(0, MAX_REFS)
+    .map(r => ({ id: r.id, title: String(r.title || 'Reference script').slice(0, 200), text: r.text.slice(0, 20000), on: r.on !== false }));
   const taken = Object.values(s.hotkeys || {}).includes('F7');
   s.hotkeys = { next: 'F9', source: taken ? '' : 'F7', replay: 'F8', stop: 'F10', aivoice: '', music: '', follow: '', global: false, ...(s.hotkeys || {}) };
   return s;
@@ -433,6 +437,17 @@ function sceneCard() {
     area('context', 'Context & backstory', 4, 'When is it? What just happened? Who is the listener to the speaker, and why are they here?') +
     '<div class="hint">Fill in as much or as little as you like. The AI works from it and invents the rest to fit. Each character’s lore goes under <b>Cast</b>.</div></div></details>';
 }
+/** ASMR scripts the writer takes its style from: switched on ones go with every ASMR request. */
+function refsCard() {
+  const refs = state.settings.styleRefs, on = refs.filter(r => r.on).length;
+  return '<details class="card"' + (refs.length ? ' open' : '') + '><summary>' + ic('book') + 'Reference scripts<span class="sum-meta">' + (refs.length ? on + ' of ' + refs.length + ' in use' : '') + '</span></summary><div class="card-body">' +
+    (refs.length ? refs.map(r => '<div class="list-row"><input type="checkbox" data-action="baseline-on" data-id="' + r.id + '"' + (r.on ? ' checked' : '') + ' aria-label="Use ' + esc(r.title) + ' as a reference">' +
+      '<div class="meta"><b title="' + esc(r.title) + '">' + esc(r.title) + '</b><span>' + K.countWords(r.text).toLocaleString() + ' words</span></div>' +
+      '<button class="icon-btn" data-action="baseline-rm" data-id="' + r.id + '" title="Remove this reference" aria-label="Remove ' + esc(r.title) + '">' + ic('trash') + '</button></div>').join('') : '') +
+    '<div class="hint">' + (refs.length ? 'The AI copies their style, layout and pacing, never their lines. ' : 'Give the AI ASMR scripts to take its style, layout and pacing from. ') +
+    'Search or paste one in Find scripts, then press Keep as a style reference (up to ' + MAX_REFS + ').</div>' +
+    '<button class="btn sm" data-action="go-scripts">' + ic('search') + 'Find scripts</button></div></details>';
+}
 function renderBrief() {
   const b = brief(), t = K.typeOf(b.type);
   const scroll = $('#brief-body').scrollTop;
@@ -472,6 +487,7 @@ function renderBrief() {
     '<details class="card" open><summary>' + ic('list') + 'Format & elements<span class="sum-meta"></span></summary><div class="card-body">' +
       '<div class="field"><label>' + esc(t.label) + ' elements</label><div class="chips">' + t.options.map(o => '<span class="chip ' + (b.options.includes(o) ? 'on' : '') + '" data-action="toggle-option" data-v="' + esc(o) + '">' + esc(o) + '</span>').join('') + '</div></div>' +
       includes.map(([k, l, h]) => '<div class="switch-row"><div><div>' + l + '</div><div class="hint">' + esc(h) + '</div></div><label class="switch"><input type="checkbox" data-bind="brief.include.' + k + '" data-type="bool"' + (b.include[k] ? ' checked' : '') + '><span></span></label></div>').join('') + '</div></details>' +
+    (b.type === 'asmr' ? refsCard() : '') +
     '<details class="card"' + (b.extra ? ' open' : '') + '><summary>' + ic('msg') + 'Extra instructions<span class="sum-meta"></span></summary><div class="card-body"><textarea class="input" rows="4" data-bind="brief.extra" placeholder="Must-include lines, things to avoid, references, style notes…">' + esc(b.extra) + '</textarea></div></details>';
   $('#brief-body').scrollTop = scroll;
   renderLengthCalc();
@@ -1094,6 +1110,7 @@ function buildBriefForAI(silent) {
   const b = JSON.parse(JSON.stringify(brief()));
   b.characters = (b.characters || []).slice(0, b.people);
   b.wpm = Number(b.wpm) || 0;
+  b.refs = b.type === 'asmr' ? state.settings.styleRefs.filter(r => r.on).map(r => ({ title: r.title, text: r.text })) : [];
   if (b.mode !== 'create') {
     b.source = b.useEditorAsSource ? editor().value : b.source;
     if (!String(b.source || '').trim() && !silent) {
@@ -2420,7 +2437,7 @@ const lanePrompts = new Map(); // laneId -> prompt; session-only so saved projec
 function learn(r, lane) {
   const p = lanePrompts.get(lane.id);
   if (!p || !lane.text || fromPlan(r)) return false;
-  api.labAddExample({ system: p.system, user: p.user, output: cleanOutput(lane.text), label: r.title, provider: lane.provider, model: lane.model })
+  api.labAddExample({ system: p.system, user: p.user.replace(/\n*<style_references>[\s\S]*?<\/style_references>/, '') /* someone else's scripts are not training text */, output: cleanOutput(lane.text), label: r.title, provider: lane.provider, model: lane.model })
     .then(ex => { if (ex && lab.examples) lab.examples.push(ex); }).catch(() => {});
   return true;
 }
@@ -3123,13 +3140,14 @@ window.__scripty = {
       ok(reader.i === 0 && reader.w === 0 && !plays.length, 'nothing moves before a word is said: ' + [reader.i, reader.w, plays]);
       say('the old harbour'); ok(await until(() => reader.w === 3), 'three words on: ' + reader.w); ok(!plays.length, 'no sound too early');
       say('the old harbour was quiet tonight'); ok(await until(() => plays.length === 1 && reader.i === 2), 'the sound plays when its place is reached: ' + [plays, reader.i]);
-      ok(/quiet tonight/.test($('#follow-state').textContent), 'what was heard is shown: ' + $('#follow-state').textContent);
+      const heard = () => $('#follow-heard').textContent; ok(!$('#follow-heard').classList.contains('hidden') && /the old harbour was quiet tonight/.test(heard()) && $('#follow-heard .now').textContent === 'the old harbour was quiet tonight', 'what is said is written out as it is heard: ' + heard());
+      gotHeard({ seg, text: '<b>x</b>', lag: 100 }); ok(!$('#follow-heard b') && /<b>x<\/b>/.test(heard()), 'as text'); say('the old harbour was quiet tonight');
       // off and on again while reading: the place is kept and the sounds are not cut
       let cut = 0; const stop0 = Sound.stopAll; Sound.stopAll = (...a) => { cut++; return stop0.apply(Sound, a); };
       const was = opened; await setFollow(false); await run; ok(await until(() => reader.token && closed === was) && !following && !$('#follow-on').checked, 'off: the microphone closes and the reading goes on');
       ok(await until(() => reader.w > 1), 'off: it moves by the clock'); await setFollow(true); ok(await until(() => following && following.ready) && opened === was + 1, 'on again'); ok(reader.token && reader.i >= 2 && !cut, 'the place and the sounds are kept: ' + [reader.i, cut]); Sound.stopAll = stop0;
       const knocks = plays.length; seg++; say('the old harbour was quiet tonight and'); ok(await until(() => plays.length > knocks), 'going back is followed, and its sound plays again: ' + reader.i);
-      const before = plays.filter(x => x === 'rain').length; seg++; say('somebody must be standing outside there then we should'); ok(await until(() => reader.i >= 4), 'going ahead is followed: ' + reader.i); ok(plays.filter(x => x === 'rain').length <= before + 1, 'a sound plays once');
+      const before = plays.filter(x => x === 'rain').length; seg++; say('somebody must be standing outside there then we should'); ok(await until(() => reader.i >= 4), 'going ahead is followed: ' + reader.i); ok(plays.filter(x => x === 'rain').length <= before + 1, 'a sound plays once'); ok(/quiet tonight and somebody must/.test(heard()) && $('#follow-heard .now').textContent.startsWith('somebody'), 'an earlier stretch stays, dimmed: ' + heard());
       hearing.onLost('gone'); ok(!reader.token && reader.paused && !following, 'a lost microphone pauses and keeps the place'); readerStop();
       // the last words of a part are often misheard (a year, a name): the silence after them counts, and the script ends
       editor().value = 'ALEX: It was built in 1995.\n[SFX: door knock]\n(beat)\nSAM: Nobody lives there now.'; refreshAnalysis(); plays.length = 0; run = readerStart(0); await until(() => following && following.ready);
