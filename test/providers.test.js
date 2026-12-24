@@ -44,6 +44,21 @@ test('a cloud provider key never goes to a stored or supplied base URL', () => {
   assert.equal(P.buildRequest('ollama', { model: 'm', baseUrl: 'http://box:11434/v1' }, msgs, {}).url, 'http://box:11434/api/chat');
 });
 
+test('an address from the environment is taken only when it is a plain one on this PC', () => {
+  for (const host of ['127.0.0.1', 'localhost', '[::1]']) for (const port of ['', ':1', ':11434', ':65535']) for (const path of ['', '/v1'])
+    assert.equal(P.localUrl('http://' + host + port + path), 'http://' + host + port + '/v1');
+  const bad = ['https://127.0.0.1/v1', 'HTTP://127.0.0.1', 'ftp://127.0.0.1', '//127.0.0.1/v1', '127.0.0.1:11434', 'http:127.0.0.1', 'http:/127.0.0.1', 'http:\\\\127.0.0.1\\v1',
+    'http://192.168.1.5:11434/v1', 'http://0.0.0.0', 'http://127.0.0.2', 'http://127.1', 'http://2130706433', 'http://0x7f.0.0.1', 'http://127。0。0。1', 'http://::1', 'http://[::]', 'http://[::ffff:127.0.0.1]', 'http://[0:0:0:0:0:0:0:1]',
+    'http://localhost.', 'http://localhost.evil.example', 'http://127.0.0.1.evil.example/v1', 'http://evil.example/127.0.0.1', 'http://evil.example#http://127.0.0.1', 'http://xlocalhost', 'http://127x0.0.1', 'http://lòcalhost',
+    'http://u@127.0.0.1/v1', 'http://u:p@127.0.0.1/v1', 'http://127.0.0.1@evil.example/v1', 'http://127.0.0.1:80@evil.example', 'http://@127.0.0.1',
+    'http://127.0.0.1:/v1', 'http://127.0.0.1:0', 'http://127.0.0.1:0080', 'http://127.0.0.1:65536', 'http://127.0.0.1:99999', 'http://127.0.0.1:123456', 'http://127.0.0.1:1e3', 'http://127.0.0.1:-1', 'http://127.0.0.1:１１',
+    'http://127.0.0.1/', 'http://127.0.0.1/v1/', 'http://127.0.0.1//v1', 'http://127.0.0.1/v2', 'http://127.0.0.1/v1/x', 'http://127.0.0.1/./v1', 'http://127.0.0.1/%761', 'http://127.0.0.1/V1', 'http://127.0.0.1/api',
+    'http://127.0.0.1?x', 'http://127.0.0.1/v1?x=1', 'http://127.0.0.1/v1?', 'http://127.0.0.1/v1#x', 'http://127.0.0.1/v1#',
+    ' http://127.0.0.1/v1', 'http://127.0.0.1/v1 ', 'http://127.0.0.1/v1\n', '\nhttp://127.0.0.1/v1', 'x\nhttp://127.0.0.1/v1\ny', 'http://127.0.0.1\t/v1', 'http://127.0.0.1/v1\0', 'http://127.0.0.1,http://evil.example',
+    '', ' ', undefined, null, 5, {}, ['http://127.0.0.1'], { toString: () => 'http://127.0.0.1' }];
+  for (const u of bad) assert.equal(P.localUrl(u), '', JSON.stringify(u));
+});
+
 test('stream parser extracts text deltas across chunk boundaries', () => {
   const a = P.createStreamParser('anthropic');
   const ev = 'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Hel"}}\n\n';

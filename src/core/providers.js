@@ -31,6 +31,12 @@ const PROVIDERS = {
     defaultModel: '', models: [], keyUrl: '' },
 };
 
+/** A local server's address given by the environment: the text itself must be a plain http address on this PC, anything else is ''. */
+function localUrl(v) {
+  const m = typeof v === 'string' && /^(http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::([1-9]\d{0,4}))?)(?:\/v1)?$/.exec(v);
+  return m && !(m[2] > 65535) ? m[1] + '/v1' : '';
+}
+
 function baseOf(id, cfg) {
   const p = PROVIDERS[id];
   if (!p) throw new Error('Unknown provider: ' + id);
@@ -246,4 +252,4 @@ function parseReply(kind, j) {
   return { text: (c.message && c.message.content) || '', stop: stopReason(c.finish_reason) };
 }
 
-module.exports = { PROVIDERS, buildRequest, modelsRequest, parseModels, createStreamParser, parseReply, cleanAI, dropRejected, PARAMS };
+module.exports = { PROVIDERS, localUrl, buildRequest, modelsRequest, parseModels, createStreamParser, parseReply, cleanAI, dropRejected, PARAMS };

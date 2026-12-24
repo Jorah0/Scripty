@@ -4,6 +4,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { aiTurn } = require('./ai-turn.js');
 
 const LIMITS = { sounds: [0.5, 30], music: [10, 120] }; // seconds
 const MODEL = { sounds: 'small-sfx', music: 'small-music' };
@@ -23,7 +24,7 @@ function createSoundMaker({ packs, run }) {
     if (!packs.ready(pack)) throw new Error('Install it first.');
     const cwd = packs.path(pack), out = 'out-' + crypto.randomUUID() + '.wav', seed = crypto.randomInt(1, 2 ** 31);
     try {
-      await run(path.join(cwd, 'sa3-generate.exe'), argsFor({ pack, prompt, seconds, seed, out }), { cwd, timeout: 600000 })
+      await aiTurn(() => run(path.join(cwd, 'sa3-generate.exe'), argsFor({ pack, prompt, seconds, seed, out }), { cwd, timeout: 600000 }))
         .catch(e => { throw new Error('The sound could not be made on this PC. ' + (/memory/i.test(e.stderr || '') ? 'There is not enough free graphics memory: close a game or another AI program and try again.' : clean(String(e.stderr || e.message).split('\n').filter(l => /error|fail/i.test(l)).pop()).slice(0, 200))); });
       return { data: await fs.promises.readFile(path.join(cwd, out)), seed };
     } finally { fs.rmSync(path.join(cwd, out), { force: true }); }

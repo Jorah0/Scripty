@@ -49,7 +49,8 @@ VISUAL: B-roll of the city at night     ← visual note (not counted as spoken)
 
 - **Use the app:** run `dist\Scripty Setup 1.1.1.exe` (installer with Start-menu and desktop shortcuts) or `dist\Scripty-Portable-1.1.1.exe` (no install).
 - **Connect an AI:** open the **AI** page (left rail), paste an API key, then press **Models** and **Test**. Keys are encrypted with Windows DPAPI. Keys in environment variables such as `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY` are picked up automatically.
-- **Free and local:** install [Ollama](https://ollama.com), run `ollama pull llama3.2`, and choose Ollama.
+- **Free and local:** install [Ollama](https://ollama.com), run `ollama pull llama3.2`, and choose Ollama. A program that starts Scripty can say where the server is with `SCRIPTY_OLLAMA_URL` or `SCRIPTY_LMSTUDIO_URL` (for example `http://127.0.0.1:11434/v1`; this PC only). It counts for that start, is never saved, and a *Server URL* you saved wins. No key is sent there.
+- **Started by another program** (such as Denwright): `SCRIPTY_AI_PROVIDER` (for example `ollama`) and `SCRIPTY_AI_MODEL` choose the AI that writes, for that start only. The AI engine card says so. Your own choice stays saved: *Use my own choice* on that card brings it back. `Scripty.exe --quit` closes the Scripty that is running, after saving, and opens none. If your writing cannot be saved, Scripty stays open and asks you. If `DENWRIGHT_LOGINS` names a file, Scripty writes there which services it has a key or sign-in of its own for: only `saved` or `none`, never a key, a name or an address.
 
 ## Remote Link (control Scripty from your phone)
 

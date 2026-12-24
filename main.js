@@ -24,6 +24,7 @@ const { createChatGPT } = require('./src/core/chatgpt.js');
 const QRCode = require('qrcode');
 
 const SMOKE = process.argv.includes('--smoke');
+const QUIT = '--quit'; // a start with this closes the Scripty that is running, and opens none
 const SHOT_DIR = (process.argv.find(a => a.startsWith('--shot=')) || '').slice(7);
 if (SMOKE) app.setPath('userData', fs.mkdtempSync(path.join(os.tmpdir(), 'scripty-smoke-')));
 app.setName('Scripty');
@@ -59,13 +60,27 @@ function loadConfig() {
     remote: { enabled: false, port: 47830, devices: [], ...(c.remote || {}) } };
 }
 let config;
-const saveConfig = () => writeJSON(CONFIG(), config);
+const saveConfig = () => { writeJSON(CONFIG(), config); tellLogins(); };
 
 // ---------- API keys: encrypted with the OS keystore (DPAPI on Windows); never sent to the renderer ----------
 const ENV_KEYS = { anthropic: ['ANTHROPIC_API_KEY'], openai: ['OPENAI_API_KEY'], gemini: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
   openrouter: ['OPENROUTER_API_KEY'], groq: ['GROQ_API_KEY'], mistral: ['MISTRAL_API_KEY'], deepseek: ['DEEPSEEK_API_KEY'],
   xai: ['XAI_API_KEY'], together: ['TOGETHER_API_KEY'], elevenlabs: ['ELEVENLABS_API_KEY'] };
 function envKey(id) { for (const k of ENV_KEYS[id] || []) if (process.env[k]) return process.env[k]; return ''; }
+// Where a local server is, for this start only: set by the program that started Scripty, used until the user saves an address, never stored.
+const ENV_URLS = { ollama: 'SCRIPTY_OLLAMA_URL', lmstudio: 'SCRIPTY_LMSTUDIO_URL' };
+const envUrl = id => (!SMOKE && Object.hasOwn(ENV_URLS, id) ? P.localUrl(process.env[ENV_URLS[id]]) : '');
+/** A failed run is stored with its script: its error says which address was meant, not the address. */
+function dropEnvUrls(runs) {
+  for (const r of Array.isArray(runs) ? runs : []) for (const l of (r && Array.isArray(r.lanes) && r.lanes) || []) if (l && typeof l.error === 'string')
+    for (const [id, name] of Object.entries(ENV_URLS)) if (envUrl(id)) for (const u of [envUrl(id), envUrl(id).slice(0, -3)]) l.error = l.error.replaceAll(u, 'the address in ' + name);
+}
+/** Who writes, for this start only: chosen in the program that started Scripty. The window keeps it beside the settings, so it is never stored. */
+function envWriter() {
+  if (SMOKE) return { provider: 'ollama', model: 'from-outside:1' }; // the self-check looks whether it reaches the window
+  const id = process.env.SCRIPTY_AI_PROVIDER, model = process.env.SCRIPTY_AI_MODEL || '';
+  return id && Object.hasOwn(P.PROVIDERS, id) ? { provider: id, model: /^\w[\w.:/@+-]{0,199}$/.test(model) ? model : '' } : null;
+}
 function encKey(k) {
   if (safeStorage.isEncryptionAvailable()) return { enc: true, data: safeStorage.encryptString(k).toString('base64') };
   return { enc: false, data: Buffer.from(k).toString('base64') };
@@ -75,8 +90,8 @@ function decKey(e) {
   try { return e.enc ? safeStorage.decryptString(Buffer.from(e.data, 'base64')) : Buffer.from(e.data, 'base64').toString(); } catch { return ''; }
 }
 function providerCfg(id, override) {
-  const saved = config.providers[id] || {};
-  return { ...saved, ...(override || {}), apiKey: decKey(config.keys[id]) || envKey(id) };
+  const cfg = { ...(config.providers[id] || {}), ...(override || {}) }, url = cfg.baseUrl ? '' : envUrl(id);
+  return { ...cfg, ...(url ? { baseUrl: url } : {}), apiKey: url ? '' : decKey(config.keys[id]) || envKey(id) }; // no key goes to an address the user did not save
 }
 function publicProviders() {
   const out = {};
@@ -84,11 +99,25 @@ function publicProviders() {
     const saved = config.providers[id] || {};
     const keyStatus = config.keys[id] ? 'saved' : envKey(id) ? 'env' : 'none';
     out[id] = { id, label: p.label, vendor: p.vendor, kind: p.kind, color: p.color, params: P.PARAMS[id], local: !!p.local, needsKey: p.needsKey, keyUrl: p.keyUrl,
-      defaultBaseUrl: p.baseUrl, baseUrl: saved.baseUrl || '', model: saved.model || p.defaultModel, models: saved.models || p.models,
+      defaultBaseUrl: envUrl(id) || p.baseUrl, baseUrl: saved.baseUrl || '', model: saved.model || p.defaultModel, models: saved.models || p.models,
       enabled: saved.enabled != null ? saved.enabled : false, keyStatus,
       plan: !!p.plan, ready: p.plan ? chatgpt.status().plan : !p.needsKey || keyStatus !== 'none' };
   }
   return out;
+}
+
+/** For the program that started Scripty, in the file it named: which logins Scripty has of its own (a key from the environment is not one). States only, never a key or who it is. */
+let told = '';
+function tellLogins() {
+  const file = process.env.DENWRIGHT_LOGINS;
+  if (SMOKE || !file || !path.isAbsolute(file) || !chatgpt || !voice) return;
+  try {
+    const has = Object.values(publicProviders()).filter(p => p.needsKey).map(p => [p.id, p.keyStatus === 'saved']);
+    has.push(['elevenlabs', voiceStatus().key === 'saved'], ['chatgpt', chatgpt.status().plan]);
+    const logins = Object.fromEntries(has.map(([id, own]) => [id, { state: own ? 'saved' : 'none' }])), now = JSON.stringify([file, logins]);
+    if (now === told) return;
+    writeJSON(file, { v: 1, at: new Date().toISOString(), logins }); told = now;
+  } catch { /* tried again at the next change; never in the user's way */ }
 }
 
 // ---------- AI streaming ----------
@@ -338,14 +367,23 @@ function createWindow() {
   });
   win.loadFile(path.join(__dirname, 'src', 'index.html'));
   let closing = false;
-  win.on('close', (e) => {
-    if (closing || SMOKE) return;
+  win.on('close', async (e) => {
+    if (SMOKE) return;
+    if (closing) return e.preventDefault(); // asked again while it saves: that must not cut it short
     // ponytail: X minimizes to the taskbar; closing it again while minimized (taskbar "Close window") really quits.
     if (config.settings.minimizeOnClose && !quitting && !win.isMinimized()) { e.preventDefault(); win.minimize(); return; }
     e.preventDefault(); closing = true;
-    const done = () => { if (!win.isDestroyed()) win.destroy(); };
-    setTimeout(done, 2500);
-    win.webContents.executeJavaScript('window.__scripty && window.__scripty.flush()').catch(() => {}).finally(done);
+    // It goes once its text is saved, when its page has crashed (nothing left to save), or when a person says so. Never by itself: --quit may come with nobody watching.
+    const page = win.webContents, gone = new Promise(r => page.once('render-process-gone', () => r(true)));
+    const saved = page.isCrashed() ? Promise.resolve(true) : Promise.race([gone, page.executeJavaScript('window.__scripty ? window.__scripty.flush() : true').catch(() => false)]);
+    if (await Promise.race([saved, new Promise(r => setTimeout(r, 2500))]) !== true) {
+      const late = new AbortController(); saved.then(ok => { if (ok === true) late.abort(); }); // saved after all: the question goes away
+      if (win.isMinimized()) win.restore();
+      const r = await dialog.showMessageBox(win, { type: 'warning', buttons: ['Keep Scripty open', 'Close without saving'], defaultId: 0, cancelId: 0, signal: late.signal,
+        message: 'Your latest writing is not saved yet', detail: 'Scripty could not save this script, or is still busy. Closing now loses what you wrote since the last save.' });
+      if (r.response !== 1 && !late.signal.aborted) { closing = quitting = false; return; }
+    }
+    if (!win.isDestroyed()) win.destroy();
   });
   win.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:\/\//.test(url)) shell.openExternal(url); return { action: 'deny' }; });
   win.webContents.on('will-navigate', (e) => e.preventDefault());
@@ -843,7 +881,7 @@ let chatgpt = null;
 const planFetch = (u, o) => (SMOKE ? fakeOpenAI(u, o) : fetch(u, o));
 function initChatGPT() {
   chatgpt = createChatGPT({ load: () => config.remote.chatgpt, save: c => { config.remote.chatgpt = c; saveConfig(); }, encrypt: k => (safeStorage.isEncryptionAvailable() ? encKey(k) : null), decrypt: e => (e && e.enc ? decKey(e) : ''),
-    openBrowser: SMOKE ? fakeBrowser : u => shell.openExternal(u), fetchFn: planFetch, onChange: () => { if (chatgpt && win && !win.isDestroyed()) win.webContents.send('plan:status', planStatus()); } });
+    openBrowser: SMOKE ? fakeBrowser : u => shell.openExternal(u), fetchFn: planFetch, onChange: () => { if (chatgpt && win && !win.isDestroyed()) win.webContents.send('plan:status', planStatus()); tellLogins(); } });
 }
 const planStatus = () => ({ status: chatgpt.status(), provider: publicProviders().chatgpt });
 // The self-check's stand-ins for OpenAI and for the browser.
@@ -877,7 +915,7 @@ function handle(ch, fn) { ipcMain.handle(ch, async (e, ...a) => fn(e, ...a)); }
 
 function registerIPC() {
   handle('app:info', () => ({ version: app.getVersion(), dataDir: app.getPath('userData'), encryption: safeStorage.isEncryptionAvailable(), smoke: SMOKE }));
-  handle('config:get', () => ({ settings: config.settings, providers: publicProviders(), encryption: safeStorage.isEncryptionAvailable() }));
+  handle('config:get', () => ({ settings: config.settings, providers: publicProviders(), writer: envWriter(), encryption: safeStorage.isEncryptionAvailable() }));
   handle('config:setSettings', (e, s) => {
     const was = config.settings.openAtLogin;
     config.settings = { ...config.settings, ...(s || {}) }; saveConfig();
@@ -941,10 +979,11 @@ function registerIPC() {
   handle('projects:load', (e, id) => { if (!SAFE_ID.test(id)) throw new Error('Bad id'); const p = readJSON(path.join(PROJECTS(), id + '.json'), null); aiApps.loaded(id); return p; });
   handle('projects:save', (e, proj) => {
     if (!proj || !SAFE_ID.test(proj.id)) throw new Error('Bad project');
+    dropEnvUrls(proj.runs);
     writeJSON(path.join(PROJECTS(), proj.id + '.json'), aiApps.saving(proj)); // with any draft that arrived since the window read it
     return true;
   });
-  handle('projects:addRun', (e, id, run) => aiApps.addRun(String(id), run));
+  handle('projects:addRun', (e, id, run) => { dropEnvUrls([run]); return aiApps.addRun(String(id), run); });
   handle('projects:delete', (e, id) => { if (!SAFE_ID.test(id)) throw new Error('Bad id'); fs.rmSync(path.join(PROJECTS(), id + '.json'), { force: true }); return true; });
 
   handle('file:import', async () => {
@@ -1242,10 +1281,11 @@ function registerIPC() {
   ipcMain.on('remote:state', (e, s) => remote.setState(s));
 }
 
-if (!SMOKE && !app.requestSingleInstanceLock()) app.quit();
+if (!SMOKE && (!app.requestSingleInstanceLock() || process.argv.includes(QUIT))) app.quit();
 else {
   // Clicking Scripty again always brings a usable window forward: restores, un-hides, or recreates it.
-  app.on('second-instance', () => {
+  app.on('second-instance', (e, argv) => {
+    if (argv.includes(QUIT)) return app.quit(); // saves first, like every quit; stays open while that fails
     if (!config) return;
     if (!win || win.isDestroyed()) return createWindow();
     if (win.isMinimized()) win.restore();
@@ -1260,6 +1300,7 @@ else {
     initRouting();
     initAiApps();
     initChatGPT();
+    tellLogins();
     Menu.setApplicationMenu(null);
     registerIPC();
     createWindow();
@@ -1267,7 +1308,7 @@ else {
     routing.sync();
     aiApps.sync();
   });
-  app.on('before-quit', () => { quitting = true; if (remote) remote.stop(); });
-  app.on('will-quit', () => { globalShortcut.unregisterAll(); earStop(); });
+  app.on('before-quit', () => { quitting = true; });
+  app.on('will-quit', () => { if (remote) remote.stop(); globalShortcut.unregisterAll(); earStop(); });
   app.on('window-all-closed', () => app.quit());
 }

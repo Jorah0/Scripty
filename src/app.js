@@ -106,7 +106,7 @@ const state = {
   get sfxLib() { return this.sounds; },
   set sfxLib(all) { this.sounds = all.filter(s => !s.waiting && !s.music); this.takes = all.filter(s => s.waiting); this.tracks = all.filter(s => s.music); },
   sounds: [], takes: [], tracks: [],
-  settings: null, providers: {}, info: {}, project: null, view: 'studio', editorMode: 'edit', tool: 'runs',
+  settings: null, given: null, providers: {}, info: {}, project: null, view: 'studio', editorMode: 'edit', tool: 'runs',
   analysis: K.analyzeScript('', 150), liveRuns: new Set(), genRun: null, readSeq: [], reading: false, readToken: null, voices: [], dirty: false,
 };
 const brief = () => state.project.brief;
@@ -118,6 +118,8 @@ const targetPlan = () => K.lengthPlan({ type: brief().type, value: brief().lengt
 const pname = id => (state.providers[id] && state.providers[id].label) || id;
 const pcolor = id => (state.providers[id] && state.providers[id].color) || '#888';
 const defModel = id => (state.providers[id] && state.providers[id].model) || '';
+/** Who writes now: an AI that the program which started Scripty chose (state.given, this start only, never saved), else the user's own choice. */
+const engineNow = () => (state.given ? { ...state.settings.engine, mode: 'single', single: state.given } : state.settings.engine);
 
 function defaultEngine() {
   return {
@@ -310,6 +312,10 @@ function onBind(el) {
   if (el.dataset.type === 'optnum') { if (!el.validity.valid) { el.reportValidity(); return; } v = v === '' ? null : Number(v); }
   if (el.dataset.type === 'number') v = v === '' ? 0 : Number(v);
   if (el.dataset.type === 'bool') v = !!v;
+  if (isS && state.given && p.startsWith('engine.single.')) { // changed here: from now on it is the user's own choice
+    Object.assign(state.settings.engine, { mode: 'single', single: state.given }); state.given = null;
+    $('#given-note').remove();
+  }
   setPath(target, p, v);
   if (p.endsWith('.provider')) setPath(target, p.replace(/\.provider$/, '.model'), '');
   if (isS) saveSettings(); else markDirty();
@@ -399,9 +405,10 @@ function memberRow(path, m, role, removeIdx) {
     (removeIdx != null && state.settings.engine.room.length > 1 ? '<button class="icon-btn" data-action="room-rm" data-i="' + removeIdx + '" title="Remove writer">' + ic('x') + '</button>' : '<span></span>') + warn + planNote(m.provider) + '</div>';
 }
 function engineCard() {
-  const e = state.settings.engine, room = e.mode === 'room';
+  const e = engineNow(), room = e.mode === 'room';
   let body;
-  if (!room) body = memberRow('S:engine.single', e.single) + '<div class="hint">One AI writes everything. Fastest and cheapest.</div>';
+  if (!room) body = memberRow('S:engine.single', e.single) + (state.given ? '<div class="hint" id="given-note">The program that started Scripty chose this AI, for this start only. <a href="#" data-action="engine-own">Use my own choice</a></div>' : '') +
+    '<div class="hint">One AI writes everything. Fastest and cheapest.</div>';
   else {
     body = '<div class="field"><label>Strategy</label><select class="input" data-bind="S:engine.strategy" data-rerender>' +
       Object.entries(STRATEGIES).map(([k, [l]]) => '<option value="' + k + '"' + (e.strategy === k ? ' selected' : '') + '>' + l + '</option>').join('') + '</select></div>' +
@@ -495,7 +502,7 @@ function renderTitleBadge() { $('#type-badge').textContent = K.typeOf(brief().ty
 function updateGenerateBtn() {
   const btn = $('#generate-btn');
   if (state.genRun) { btn.className = 'btn stop grow'; btn.innerHTML = ic('stop') + '<span>Stop</span>'; return; }
-  const e = state.settings.engine;
+  const e = engineNow();
   const n = e.mode === 'room' ? (e.strategy === 'relay' ? 4 : e.room.length + 1) : 1;
   btn.className = 'btn primary grow';
   btn.innerHTML = ic(e.mode === 'room' ? 'users' : 'sparkles') + '<span>' + GEN_LABEL[brief().mode] + (n > 1 ? ' · ' + n + ' AI steps' : '') + '</span>';
@@ -1008,7 +1015,7 @@ async function callAI(member, system, user, onChunk, reqId, o) {
     throw e;
   } finally { off(); }
 }
-function primaryMember() { const e = state.settings.engine; return e.mode === 'room' ? e.lead : e.single; }
+function primaryMember() { const e = engineNow(); return e.mode === 'room' ? e.lead : e.single; }
 function checkReady(members) {
   for (const m of members) {
     const p = state.providers[m.provider];
@@ -1109,7 +1116,7 @@ async function generate(customPrompt) {
   const b = buildBriefForAI();
   if (!b) return;
   b.angle = anAngle(); // a new lean for each draft: the same brief twice must not come back alike
-  const e = state.settings.engine;
+  const e = engineNow();
   const title = K.MODES[b.mode].label + ' · ' + K.typeOf(b.type).label;
   const proj = state.project, startText = editor().value;
   let r;
@@ -1258,11 +1265,37 @@ async function freshCheck() {
   }
   return errs.join('; ');
 }
+/** Self-check: an AI chosen by the program that started Scripty writes, what is saved stays the user's own choice, and any choice made here is the user's again. */
+async function writerCheck(first) {
+  const errs = [], ok = (c, m) => { if (!c) errs.push(m); }, own = { mode: 'room', strategy: 'judge', single: { provider: 'gemini', model: 'mine' } };
+  const keep = { call: callAI, engine: JSON.parse(JSON.stringify(state.settings.engine)), mode: brief().mode, runs: state.project.runs.slice(), toasts: $('#toasts').innerHTML };
+  const start = () => { Object.assign(state.settings.engine, JSON.parse(JSON.stringify(own))); state.given = { provider: 'ollama', model: 'from-outside:1' }; renderBrief(); };
+  const box = n => $('[data-bind="S:engine.single.' + n + '"]'), put = (n, v) => { box(n).value = v; box(n).dispatchEvent(new Event('input', { bubbles: true })); };
+  const saved = async () => { const e = (await api.setSettings(state.settings)).engine; return e.mode + ' ' + e.single.provider + ' ' + e.single.model; };
+  try {
+    ok(first && first.provider === 'ollama' && first.model === 'from-outside:1', 'the start hands it to the window: ' + JSON.stringify(first));
+    await setView('studio'); start();
+    ok(box('provider') && box('provider').value === 'ollama' && box('model').value === 'from-outside:1' && $('#given-note'), 'the card shows it and says where it is from');
+    ok(await saved() === 'room gemini mine', 'saving keeps the own choice: ' + await saved());
+    const asked = []; callAI = async m => { asked.push(m.provider + ' ' + m.model); throw new Error('stand-in'); }; brief().mode = 'create';
+    await generate(); await brainstorm(); ok(asked.join() === 'ollama from-outside:1,ollama from-outside:1', 'it writes, not the room: ' + asked.join());
+    $('[data-action="engine-mode"][data-mode="single"]').click(); ok(state.given, 'the button that is already on changes nothing');
+    put('model', 'picked'); ok(!state.given && !$('#given-note') && await saved() === 'single ollama picked', 'a model typed here is the own choice: ' + await saved());
+    start(); put('provider', 'openai'); ok(!state.given && await saved() === 'single openai ', 'and so is another provider: ' + await saved());
+    start(); $('[data-action="engine-mode"][data-mode="room"]').click(); ok(!state.given && await saved() === 'room gemini mine', 'and the Writers\' Room: ' + await saved());
+    start(); $('[data-action="engine-own"]').click(); ok(!state.given && !$('#given-note') && await saved() === 'room gemini mine', 'back to the own choice: ' + await saved());
+    const lama = state.providers.ollama; start(); await ACTIONS['lab-use']({ dataset: { name: 'from-lab:1' } }); ok(!state.given && await saved() === 'single ollama from-lab:1', 'the Model Lab\'s Use: ' + await saved());
+    state.providers.ollama = { ...lama, ...(await api.setProvider('ollama', { model: lama.model, enabled: lama.enabled })) };
+  } catch (e) { errs.push('threw ' + (e.stack || e)); } finally {
+    callAI = keep.call; state.given = null; state.settings.engine = keep.engine; brief().mode = keep.mode; state.project.runs = keep.runs; await api.setSettings(state.settings); renderBrief(); $('#toasts').innerHTML = keep.toasts;
+  }
+  return errs.join('; ');
+}
 function previewPrompt() {
   const b = buildBriefForAI(true);
   const p = K.buildPrompt(b);
   const tokens = Math.round((p.system.length + p.user.length) / 4);
-  const room = state.settings.engine.mode === 'room';
+  const room = engineNow().mode === 'room';
   openModal({
     title: 'Prompt preview', wide: true,
     body: '<div class="hint">This is what Scripty sends' + (room ? ' to each writer (the Writers\' Room adds its merge, judge or relay steps afterwards)' : '') +
@@ -1681,7 +1714,8 @@ const ACTIONS = {
   },
   'remote-port': async () => { state.remote = await api.remotePort(Number($('#remote-port').value)); lastRemoteJSON = ''; renderRemote(); },
   // brief
-  'engine-mode': el => { state.settings.engine.mode = el.dataset.mode; saveSettings(); renderBrief(); },
+  'engine-own': (el, e) => { e.preventDefault(); state.given = null; renderBrief(); },
+  'engine-mode': el => { if (state.given && el.dataset.mode === 'single') return; state.given = null; state.settings.engine.mode = el.dataset.mode; saveSettings(); renderBrief(); },
   'room-add': () => { const used = state.settings.engine.room.map(m => m.provider); const next = Object.values(state.providers).find(p => p.ready && !used.includes(p.id)) || Object.values(state.providers)[0];
     state.settings.engine.room.push({ provider: next.id, model: '' }); saveSettings(); renderBrief(); },
   'room-rm': el => { state.settings.engine.room.splice(+el.dataset.i, 1); saveSettings(); renderBrief(); },
@@ -2435,7 +2469,7 @@ Object.assign(ACTIONS, {
   'lab-use': async el => {
     const name = el.dataset.name;
     state.providers.ollama = { ...state.providers.ollama, ...(await api.setProvider('ollama', { model: name, enabled: true })) };
-    state.settings.engine.mode = 'single'; state.settings.engine.single = { provider: 'ollama', model: name };
+    state.given = null; state.settings.engine.mode = 'single'; state.settings.engine.single = { provider: 'ollama', model: name };
     saveSettings(); renderBrief(); renderDatalists();
     toast('Scripty now writes with ' + name + (el.dataset.fit === 'incompatible' ? ' — it may not fit your GPU, so expect slow CPU offload.' : '.'), el.dataset.fit === 'incompatible' ? 'err' : 'ok');
   },
@@ -2553,7 +2587,7 @@ function remoteSnapshot() {
     generating: !!state.genRun, busy: state.liveRuns.size > 0,
     live: live ? { name: live.name, words: K.countWords(live.text), tail: live.text.slice(-1500) } : null,
     toolResult: toolLane ? { title: tool.title, text: toolLane.text.slice(0, 6000) } : null,
-    engine: state.settings.engine.mode === 'room' ? 'Writers\' Room · ' + STRATEGIES[state.settings.engine.strategy][0] : pname(state.settings.engine.single.provider),
+    engine: engineNow().mode === 'room' ? 'Writers\' Room · ' + STRATEGIES[engineNow().strategy][0] : pname(engineNow().single.provider),
     projects: state.remoteProjects || [],
     assist: Object.entries(K.ASSIST_ACTIONS).map(([k, x]) => ({ k, label: x.label })),
     tools: Object.entries(K.TOOL_ACTIONS).filter(([k]) => k !== 'ideas').map(([k, x]) => ({ k, label: x.label })),
@@ -2614,6 +2648,7 @@ async function init() {
   const cfg = await api.getConfig();
   state.settings = withDefaults(cfg.settings);
   state.providers = cfg.providers;
+  state.given = cfg.writer;
   state.info = await api.info();
   state.lab = withLabDefaults(await api.labGet());
   api.onLab(d => { if (lab.pull && d.name === lab.pull.name) { lab.pull.status = d.status; if (d.total) lab.pull.pct = Math.round(100 * (d.completed || 0) / d.total); renderLabPull(); } });
@@ -2646,12 +2681,14 @@ async function init() {
 
 // Hooks used by the --smoke self-check and screenshot run.
 window.__scripty = {
-  async flush() { await saveNow(); await api.setSettings(state.settings); return true; },
+  /** Asked when the window is closed: false while something written here is not in its file. */
+  async flush() { await api.setSettings(state.settings).catch(() => {}); return saveAll(); },
   async selfTest() {
     const errs = [];
     const ok = (c, m) => { if (!c) errs.push(m); };
     for (let i = 0; i < 50 && !state.project; i++) await sleep(100);
     ok(state.project, 'project loaded');
+    const given = state.given; state.given = null; renderBrief(); // only for writerCheck: the rest runs on the own choice
     ok(Sound.selfTest() === K.BUILTIN_SOUNDS.length, 'one synth recipe per built-in sound');
     for (const s of K.BUILTIN_SOUNDS) ok(Sound.has(s.id), 'recipe for ' + s.id);
     ok(state.analysis.words > 0 && Object.keys(state.analysis.speakers).length === 2, 'welcome script analysed');
@@ -2690,6 +2727,7 @@ window.__scripty = {
     $('#mm-list [data-model="claude-opus-5-5"]').click();
     ok(state.settings.engine.single.model === 'claude-opus-5-5' && !$('#mm-list'), 'model picker saves the pick and closes');
     state.settings.engine.single.model = ''; renderBrief();
+    const writerErr = await writerCheck(given); ok(!writerErr, 'an AI chosen from outside: ' + writerErr);
     // ASMR scene & lore: typed in the brief, sent in the prompt, and never lost when the cast shrinks
     const keepBrief = JSON.parse(JSON.stringify(brief())), type = (sel, v) => { const el = $(sel); el.value = v; el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); };
     ok(!$('[data-bind="brief.scene.location"]') && !$('.char-lore'), 'scene card only for ASMR');
@@ -2722,6 +2760,8 @@ window.__scripty = {
       await openProjectObj(normalizeProject(t1)); replaceEditor('AI TEXT', 'Before x'); const undo = undoFor(''); await openProjectObj(normalizeProject(t2)); undo();
       ok(editor().value === 'TWO', 'Undo belongs to the script it was made in: ' + editor().value);
       saver = async () => { throw new Error('disk full'); }; editor().value = 'UNSAVED'; markDirty(); const stays = state.project; await openProjectObj(normalizeProject(t1)); ok(state.project === stays && editor().value === 'UNSAVED', 'a script that cannot be saved is not left');
+      ok(await window.__scripty.flush() === false, 'a window whose text is not saved says so when it is closed');
+      { let n = 0; saver = async p => { if (!n++) { editor().value += ' more'; markDirty(); } return keepSave(p); }; ok(await window.__scripty.flush() === true && (await api.loadProject(state.project.id)).content === 'UNSAVED more', 'and what is typed while it saves is saved too'); editor().value = 'UNSAVED'; }
       const wrote = []; saver = async p => { wrote.push(p); return keepSave(p); }; await saveNow();
       const addLate = r => addLane(r, { provider: 'ollama' }), old = state.project, run = newRun('assist', 'late'); const lane = addLate(run); lane.text = 'LATE'; lane.status = 'done'; run.final = lane.id;
       await openProjectObj(normalizeProject(t1)); await openProjectObj(normalizeProject(await api.loadProject(old.id))); editor().value = 'NEWER'; await saveNow(); wrote.length = 0; finishRun(run, old);
