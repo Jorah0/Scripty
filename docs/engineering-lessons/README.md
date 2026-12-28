@@ -55,3 +55,6 @@ Approved by: <name, when adopted>
 | [0012](0012-a-limit-on-reading-is-a-limit-on-adding.md) | A limit on reading is a limit on adding | test (app self-check, test/phrases.test.js) | proposed |
 | [0013](0013-check-a-promise-with-what-it-promises.md) | Check a promise with what it promises | test (test/scriptsearch.test.js) | proposed |
 | [0014](0014-measure-the-follower-on-audio.md) | Measure voice following on audio, not only on word lists | test (test/performing.test.js), benchmark (scripts/follow-bench.js) | proposed |
+| [0015](0015-an-idle-pc-throttles-the-self-check.md) | An idle PC hides the window and throttles the self-check | self-check (main.js runSmoke, selfTest), test (test/main.test.js) | proposed |
+| [0016](0016-a-failed-read-is-not-an-empty-file.md) | A failed read is not an empty file | test (test/main.test.js) | proposed |
+| [0017](0017-wait-for-the-event-not-for-the-time.md) | Wait for the event, not for the time | test (test/live.test.js, test/loop.test.js), self-check | proposed |
