@@ -61,7 +61,7 @@ function zip(files) {
   return Buffer.concat([...parts, d, Buffer.from('PK\x05\x06', 'latin1'), end]);
 }
 
-/** store: the scripts on disk { list, read, write }. ask(what, args): the window (open, read, brief, draft). late(id, runs): drafts the window has not seen. */
+/** store: the scripts on disk { rows, read, write }; rows() is the list the Projects page shows, which reads only what changed. ask(what, args): the window (open, read, brief, draft). late(id, runs): drafts the window has not seen. */
 function createAiApps({ load, save, store, ask, late = () => {}, encrypt = () => null, decrypt = () => '', version, port: forced, onStatus = () => {}, now = Date.now, askMs = 10000, bodyMs = 10000 }) {
   const raw = load(), c = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}, okPort = p => Number.isSafeInteger(p) && p >= 1024 && p <= 65535;
   const cfg = { on: c.on === true, port: okPort(c.port) ? c.port : 20000 + crypto.randomInt(27000), // its own on every PC: nobody can be waiting on a well-known one
@@ -88,7 +88,7 @@ function createAiApps({ load, save, store, ask, late = () => {}, encrypt = () =>
   const DO = {
     async list_scripts() {
       const open = ((await window('open')) || {}).id, out = [];
-      for (const i of store.list().slice(0, 2000)) { const p = onDisk(i); if (!p) continue; const s = i === open ? await current(i) : { title: String(p.title || ''), type: String((p.brief && p.brief.type) || ''), text: p.content }; out.push({ id: i, title: s.title, type: s.type, words: words(s.text), open: i === open }); }
+      for (const r of store.rows().slice(0, 2000)) { const s = r.id === open ? await current(r.id) : null; out.push({ id: r.id, title: s ? s.title : String(r.title || ''), type: s ? s.type : String(r.type || ''), words: s ? words(s.text) : r.words, open: !!s }); }
       return { text: out.length ? out.map(s => s.id + (s.open ? ' (open)' : '') + ': ' + s.title + ', ' + s.type + ', ' + s.words + ' words').join('\n') : 'There are no scripts yet.', data: { scripts: out } };
     },
     async read_script(a) { const s = await current(a.script_id !== undefined ? a.script_id : await openId()), v = versionOf(s.text); return { text: 'Script ' + s.script_id + ' “' + s.title + '”, version ' + v + ':\n\n' + s.text, data: { ...s, version: v } }; },
@@ -226,7 +226,8 @@ function createAiApps({ load, save, store, ask, late = () => {}, encrypt = () =>
       try { m = JSON.parse(text); } catch { return bad(-32700, 'Parse error'); }
       if (!m || typeof m !== 'object' || Array.isArray(m) || m.jsonrpc !== '2.0' || typeof m.method !== 'string' || ('id' in m && typeof m.id !== 'string' && !Number.isSafeInteger(m.id))) return bad(-32600, 'Invalid request');
       if (!cfg.apps.includes(app)) return send(res, 401); // disconnected while it was sending
-      used.set(app.kind, now());
+      const first = !used.has(app.kind); used.set(app.kind, now());
+      if (first) onStatus(); // the page the user set it up on says so at once
       if (!('id' in m)) return /^notifications\//.test(m.method) ? send(res, 202) : send(res, 400);
       const [status, body] = await answer(m, req.headers, app.kind);
       send(res, status, { jsonrpc: '2.0', id: m.id, ...body });

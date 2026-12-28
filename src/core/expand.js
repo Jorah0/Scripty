@@ -56,9 +56,10 @@
     return { ops: ops.filter(o => o.text.length), whole };
   }
   const labels = s => K.parseCues(s).map(c => c.kind + ':' + (c.label || c.seconds)).sort().join('|');
-  /** One part into the document. Returns what was refused, and why, in `refused`; a document where nothing was added is returned as it was. */
+  /** One part into the document. Returns what was refused, and why, in `refused`; a document where nothing was added is returned as it was.
+      `moved` leads from each adjusted line to the one now in its place, for whoever remembers a line. */
   function apply(doc, ops, range) {
-    const L = doc.lines, part = doc.part + 1, refused = [], adds = new Map(), changes = new Map(), known = new Set(L.map(l => said(l.text)).filter(t => t.length > 20)), near = new Set();
+    const L = doc.lines, part = doc.part + 1, refused = [], adds = new Map(), changes = new Map(), known = new Set(L.map(l => said(l.text)).filter(t => t.length > 20)), near = new Set(), moved = new Map();
     const next = k => { while (k < L.length && !full(L[k])) k++; return k; };
     for (const o of ops.filter(x => x.kind === 'AFTER')) {
       if (o.line < (range ? range[0] : 0) || o.line > (range ? range[1] : L.length)) { refused.push('an addition outside the place you chose'); continue; }
@@ -76,7 +77,7 @@
       if (labels(text) !== labels(l.text) || who(text) !== who(l.text)) { refused.push('a change that lost a cue or a speaker'); continue; }
       if (text !== l.text.trim()) changes.set(o.line - 1, text);
     }
-    if (!adds.size) return { doc, added: 0, refused };
+    if (!adds.size) return { doc, added: 0, refused, moved };
     const lines = []; let g = 0;
     const put = n => { for (const b of adds.get(n) || []) {
       const group = 'p' + part + '-' + (++g);
@@ -86,10 +87,10 @@
     } };
     put(0);
     L.forEach((l, k) => {
-      if (changes.has(k)) { l = l.group && l.was == null ? { ...l, text: changes.get(k) } : { text: changes.get(k), was: l.was == null ? l.text : l.was, group: l.group || 'p' + part + '-r' + k }; }
+      if (changes.has(k)) { l = l.group && l.was == null ? { ...l, text: changes.get(k) } : { text: changes.get(k), was: l.was == null ? l.text : l.was, group: l.group || 'p' + part + '-r' + k }; moved.set(L[k], l); }
       lines.push(l); put(k + 1);
     });
-    return { doc: { lines, part }, added: [...adds.values()].flat(2).reduce((s, t) => s + K.spokenWords(t).length, 0), refused };
+    return { doc: { lines, part }, added: [...adds.values()].flat(2).reduce((s, t) => s + K.spokenWords(t).length, 0), refused, moved };
   }
   /** The script with every change whose group is not in `skip`. */
   const result = (doc, skip = new Set()) => doc.lines.filter(l => !(l.group && l.was == null && skip.has(l.group))).map(l => (l.was != null && skip.has(l.group) ? l.was : l.text)).join('\n');

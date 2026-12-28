@@ -15,6 +15,7 @@ const F = require('./src/core/scriptfile.js');
 const { execFile } = require('child_process');
 const { createRouting, cleanEvent } = require('./src/core/routing.js');
 const { createRouteLink } = require('./src/core/routelink.js');
+const { createTether } = require('./src/core/tether.js');
 const { createRemote, apkFor } = require('./src/core/remote.js');
 const { createVoice } = require('./src/core/voice.js');
 const { createPacks } = require('./src/core/packs.js');
@@ -39,8 +40,31 @@ function readJSON(p, def) { try { return JSON.parse(fs.readFileSync(p, 'utf8'));
 function writeJSON(p, v) {
   fs.mkdirSync(path.dirname(p), { recursive: true });
   const tmp = p + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(v, null, 2));
+  fs.writeFileSync(tmp, JSON.stringify(v, null, 2), { flush: true }); // on the disk before the rename is: a power cut never leaves an empty file in its place
   fs.renameSync(tmp, p); // atomic replace: a crash mid-write never corrupts the original
+}
+/** The user's work. A file that is there but cannot be read is an error, never an empty answer that the next save would write over it. Not there: undefined. */
+function readKept(p, what, ok) {
+  try { const v = JSON.parse(fs.readFileSync(p, 'utf8')); if (!ok(v)) throw new Error('not what belongs in it'); return v; }
+  catch (e) { if (e.code === 'ENOENT') return undefined; throw new Error('Could not read ' + what + ' (' + (e.code || 'invalid JSON') + '). Nothing was changed.' + (fs.existsSync(p + '.bak') ? ' A backup is in ' + path.basename(p) + '.bak.' : '')); }
+}
+const isObject = v => !!v && typeof v === 'object' && !Array.isArray(v);
+/** Settings: without them Scripty starts with the usual ones, but what could not be read is copied before the first save writes over it. */
+const unread = new Set();
+function readSettings(p) {
+  for (let tries = 0; ; tries++) {
+    try { const v = JSON.parse(fs.readFileSync(p, 'utf8')); if (isObject(v)) return v; }
+    catch (e) {
+      if (e.code === 'ENOENT') return {};
+      if (e.code && tries < 10) { for (const t = Date.now(); Date.now() - t < 50;); continue; } // another program holds it for a moment
+    }
+    unread.add(p); return {};
+  }
+}
+function writeSettings(p, v) {
+  if (unread.has(p) && fs.existsSync(p)) fs.copyFileSync(p, p + '.bad-' + Date.now()); // no copy, no save
+  unread.delete(p);
+  writeJSON(p, v);
 }
 
 const DEFAULT_SETTINGS = {
@@ -54,12 +78,12 @@ function applyLoginItem() {
   app.setLoginItemSettings({ openAtLogin: !!config.settings.openAtLogin, path: process.env.PORTABLE_EXECUTABLE_FILE || process.execPath, args: ['--autostart'] });
 }
 function loadConfig() {
-  const c = readJSON(CONFIG(), {});
+  const c = readSettings(CONFIG());
   return { settings: { ...DEFAULT_SETTINGS, ...(c.settings || {}) }, providers: c.providers || {}, keys: c.keys || {}, voice: c.voice || null,
     remote: { enabled: false, port: 47830, devices: [], ...(c.remote || {}) } };
 }
 let config;
-const saveConfig = () => writeJSON(CONFIG(), config);
+const saveConfig = () => writeSettings(CONFIG(), config);
 
 // ---------- API keys: encrypted with the OS keystore (DPAPI on Windows); never sent to the renderer ----------
 const ENV_KEYS = { anthropic: ['ANTHROPIC_API_KEY'], openai: ['OPENAI_API_KEY'], gemini: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
@@ -67,22 +91,25 @@ const ENV_KEYS = { anthropic: ['ANTHROPIC_API_KEY'], openai: ['OPENAI_API_KEY'],
   xai: ['XAI_API_KEY'], together: ['TOGETHER_API_KEY'], elevenlabs: ['ELEVENLABS_API_KEY'] };
 function envKey(id) { for (const k of ENV_KEYS[id] || []) if (process.env[k]) return process.env[k]; return ''; }
 function encKey(k) {
-  if (safeStorage.isEncryptionAvailable()) return { enc: true, data: safeStorage.encryptString(k).toString('base64') };
-  return { enc: false, data: Buffer.from(k).toString('base64') };
+  if (!safeStorage.isEncryptionAvailable()) throw new Error('This PC cannot encrypt the key, so Scripty does not keep it.');
+  return { enc: true, data: safeStorage.encryptString(k).toString('base64') };
 }
-function decKey(e) {
+const encOrNull = k => (safeStorage.isEncryptionAvailable() ? encKey(k) : null); // for the modules that say it in their own words
+function decKey(e) { // enc: false was written by older versions
   if (!e) return '';
   try { return e.enc ? safeStorage.decryptString(Buffer.from(e.data, 'base64')) : Buffer.from(e.data, 'base64').toString(); } catch { return ''; }
 }
 function providerCfg(id, override) {
-  const saved = config.providers[id] || {};
-  return { ...saved, ...(override || {}), apiKey: decKey(config.keys[id]) || envKey(id) };
+  const saved = config.providers[id] || {}, apiKey = (decKey(config.keys[id]) || envKey(id)).trim();
+  // Said here, without the key: fetch would put the whole of it in its own error, and that is shown and stored.
+  if (/[^\x20-\x7e]/.test(apiKey)) throw new Error((P.PROVIDERS[id] || { label: id }).label + ': the API key contains characters that cannot be part of a key. Paste it again on the Providers page, or correct the environment variable.');
+  return { ...saved, ...(override || {}), apiKey };
 }
 function publicProviders() {
   const out = {};
   for (const [id, p] of Object.entries(P.PROVIDERS)) {
     const saved = config.providers[id] || {};
-    const keyStatus = config.keys[id] ? 'saved' : envKey(id) ? 'env' : 'none';
+    const keyStatus = decKey(config.keys[id]) ? 'saved' /* one that cannot be decrypted any more is no key */ : envKey(id) ? 'env' : 'none';
     out[id] = { id, label: p.label, vendor: p.vendor, kind: p.kind, color: p.color, params: P.PARAMS[id], local: !!p.local, needsKey: p.needsKey, keyUrl: p.keyUrl,
       defaultBaseUrl: p.baseUrl, baseUrl: saved.baseUrl || '', model: saved.model || p.defaultModel, models: saved.models || p.models,
       enabled: saved.enabled != null ? saved.enabled : false, keyStatus,
@@ -96,16 +123,30 @@ function publicProviders() {
 const urlOverridable = id => !!(Object.hasOwn(P.PROVIDERS, id) && (P.PROVIDERS[id].local || id === 'custom'));
 const running = new Map();
 function friendlyError(id, err, status, bodyText) {
-  const p = P.PROVIDERS[id] || { label: id };
+  const p = P.PROVIDERS[id] || { label: id }, code = err && err.cause && err.cause.code;
+  if (code === 'UND_ERR_HEADERS_TIMEOUT' || code === 'UND_ERR_BODY_TIMEOUT') return p.label + ': no answer for 5 minutes, so the connection was closed. Try a smaller model or a shorter script.';
   if (p.plan) return status ? chatgpt.explain(status, bodyText) : err && err.code ? chatgpt.explain(0, '', err.code) : 'ChatGPT plan: ' + String((err && err.message) || 'the request failed.').slice(0, 300);
   let msg = bodyText || (err && err.message) || 'Request failed';
   try { const j = JSON.parse(bodyText); msg = (j.error && (j.error.message || j.error)) || j.message || msg; } catch { /* not JSON */ }
-  if (status === 401 || status === 403) return p.label + ': the API key was rejected (' + status + '). Check it on the Providers page.';
+  const { apiKey } = providerCfg(id);
+  if (apiKey) msg = String(msg).split(apiKey).join('[key]');
+  if (status === 401) return p.label + ': the API key was rejected (401). Check it on the Providers page.';
+  if (status === 403) return p.label + ': not allowed (403). ' + String(msg).slice(0, 400) + (apiKey ? ' (If that does not explain it, check the API key on the Providers page.)' : ''); // also moderation, no credits, a country
   if (status === 404) return p.label + ': not found (404). The model name may be wrong — use "Load models". ' + msg;
   if (status === 429) return p.label + ': rate limited or out of credit (429). ' + msg;
-  const code = err && err.cause && err.cause.code;
   if (code === 'ECONNREFUSED' || code === 'ENOTFOUND') return p.label + ': cannot reach ' + ((urlOverridable(id) && providerCfg(id).baseUrl) || p.baseUrl) + (p.local ? ' — is it running?' : ' — check your connection.');
   return p.label + (status ? ' (' + status + ')' : '') + ': ' + String(msg).slice(0, 400);
+}
+/** A vendor's own address never sends us elsewhere: a redirect would take the key and the script along. A server the user typed may. */
+const stayPut = id => (urlOverridable(id) ? {} : { redirect: 'error' });
+/** Node ends a request after five minutes without a byte. A model on the user's own PC may need longer for its first word, and Stop is always there. */
+let noLimit = null;
+function patient(id) {
+  if (!urlOverridable(id)) return {};
+  void Response; // loads Node's fetch, which brings the class with it: it cannot be required
+  const usual = globalThis[Symbol.for('undici.globalDispatcher.1')];
+  noLimit = noLimit || (usual && usual.constructor.name === 'Agent' && new usual.constructor({ headersTimeout: 0, bodyTimeout: 0 }));
+  return noLimit ? { dispatcher: noLimit } : {};
 }
 
 async function streamAI(sender, req) {
@@ -138,7 +179,7 @@ async function streamAI(sender, req) {
     for (;;) {
       let errText;
       try {
-        res = await (p.plan ? planFetch : fetch)(r.url, { method: 'POST', headers: r.headers, body: JSON.stringify(r.body), signal: ctrl.signal, ...(p.plan ? { redirect: 'error' } : {}) });
+        res = await (p.plan ? planFetch : fetch)(r.url, { method: 'POST', headers: r.headers, body: JSON.stringify(r.body), signal: ctrl.signal, ...stayPut(provider), ...patient(provider) });
         if (res.ok) break;
         errText = await res.text();
       } catch (e) { if (ctrl.signal.aborted) return stopped(full); throw new Error(friendlyError(provider, e)); }
@@ -150,7 +191,8 @@ async function streamAI(sender, req) {
     }
     const send = (text) => { full += text; if (!sender.isDestroyed()) sender.send('ai:event', { reqId, type: 'chunk', text }); };
     if ((res.headers.get('content-type') || '').includes('application/json')) {
-      const j = await res.json(); // server ignored stream:true
+      let j; // server ignored stream:true
+      try { j = await res.json(); } catch (e) { if (ctrl.signal.aborted) return stopped(full); throw new Error(friendlyError(provider, e)); }
       const reply = P.parseReply(r.stream, j);
       if (p.plan && j.status !== 'completed' && reply.stop !== 'length') throw new Error(j.error ? chatgpt.explain(0, JSON.stringify(j), String(j.error.code || '')) : 'ChatGPT plan: the reply ended before it was complete.');
       send(reply.text);
@@ -168,15 +210,15 @@ async function streamAI(sender, req) {
       throw new Error(friendlyError(provider, e));
     }
     if (p.plan && !parse.done) throw new Error('ChatGPT plan: the reply ended before it was complete.');
-    return done(parse.stop);
+    return done(parse.done ? parse.stop : 'cut'); // the stream just stopped. Not an error: some servers never say that they are done
   } finally { running.delete(reqId); }
 }
 
-async function fetchJSON(url, headers, ms) {
+async function fetchJSON(url, headers, ms, more) {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), ms || 15000);
   try {
-    const res = await fetch(url, { headers, signal: ctrl.signal });
+    const res = await fetch(url, { headers, signal: ctrl.signal, ...more });
     const text = await res.text();
     if (!res.ok) { const e = new Error(text); e.status = res.status; throw e; }
     return JSON.parse(text);
@@ -186,11 +228,7 @@ async function fetchJSON(url, headers, ms) {
 // ---------- Model Lab: hardware probe, catalog, learning examples, training kits ----------
 const LAB = () => dataPath('lab.json');
 const EXAMPLES = () => dataPath('lab-examples.json');
-// Unlike readJSON, a locked or corrupt file is an error: falling back to [] would let the next write wipe every example.
-function readList(p, what) {
-  try { const l = JSON.parse(fs.readFileSync(p, 'utf8')); if (!Array.isArray(l)) throw new Error('not a list'); return l; }
-  catch (e) { if (e.code === 'ENOENT') return []; throw new Error('Could not read your ' + what + ' (' + (e.code || 'invalid JSON') + '). Nothing was changed. A backup is in ' + path.basename(p) + '.bak.'); }
-}
+const readList = (p, what) => readKept(p, 'your ' + what, Array.isArray) || [];
 function writeList(p, list) {
   if (fs.existsSync(p)) fs.copyFileSync(p, p + '.bak');
   writeJSON(p, list);
@@ -200,21 +238,34 @@ const writeExamples = list => writeList(EXAMPLES(), list);
 // ponytail: one file, rewritten for each generation; a line per generation if thousands of them ever feel slow
 const PHRASES = () => dataPath('phrases.json');
 const readPhrases = () => readList(PHRASES(), 'phrases');
+// The sound library. Everything that changes it reads it with readLib, so that a file edited by hand with a typo is never replaced.
+let soundFiles = null; // id -> file name, for soundFile()
+const readLib = () => readList(SFX_INDEX(), 'sound library');
+const writeLib = list => { soundFiles = null; writeList(SFX_INDEX(), list); };
+/** An offer asks for hundreds of sounds in one go: the library is read once for all of them, then forgotten, so it is never an old one. */
+function soundFile(id) {
+  if (!soundFiles) {
+    const l = readJSON(SFX_INDEX(), []);
+    soundFiles = new Map((Array.isArray(l) ? l : []).filter(s => s && s.file).map(s => [s.id, s.file]));
+    setImmediate(() => { soundFiles = null; });
+  }
+  return soundFiles.get(id);
+}
 const LAB_KEYS = ['profile', 'workload', 'route', 'design', 'base', 'loraRank', 'tokenizer', 'name', 'epochs', 'teacher', 'autoLearn', 'filters'];
 const str = (v, n) => String(v == null ? '' : v).slice(0, n);
 
 function probeHardware() {
   const cpus = os.cpus();
-  const hw = { host: os.hostname(), cpu: (cpus[0] || {}).model || '', cores: cpus.length, ramGiB: os.totalmem() / ML.GiB, ramFreeGiB: os.freemem() / ML.GiB,
+  const hw = { host: os.hostname(), cpu: (cpus[0] || {}).model || '', cores: cpus.length, ramGiB: os.totalmem() / ML.GiB,
     diskFreeGiB: null, gpus: [], telemetry: 'nvidia-smi', at: Date.now() };
   try { const s = fs.statfsSync(app.getPath('userData')); hw.diskFreeGiB = s.bavail * s.bsize / ML.GiB; } catch { /* unsupported FS */ }
   return new Promise(resolve => {
     // ponytail: NVIDIA only (nvidia-smi ships with the driver); AMD/Intel/Apple fall back to a manual profile.
-    execFile('nvidia-smi', ['--query-gpu=name,memory.total,memory.free,memory.used,driver_version', '--format=csv,noheader,nounits'], { timeout: 5000, windowsHide: true }, (err, out) => {
+    execFile('nvidia-smi', ['--query-gpu=name,memory.total,memory.free,driver_version', '--format=csv,noheader,nounits'], { timeout: 5000, windowsHide: true }, (err, out) => {
       if (err) { hw.telemetry = 'unavailable'; return resolve(hw); }
       hw.gpus = String(out).trim().split(/\r?\n/).filter(Boolean).map(l => {
-        const [name, total, free, used, driver] = l.split(',').map(s => s.trim());
-        return { name, totalGiB: Number(total) / 1024, freeGiB: Number(free) / 1024, usedGiB: Number(used) / 1024, driver };
+        const [name, total, free, driver] = l.split(',').map(s => s.trim());
+        return { name, totalGiB: Number(total) / 1024, freeGiB: Number(free) / 1024, driver };
       });
       resolve(hw);
     });
@@ -306,7 +357,7 @@ function applyHotkeys(hk) {
     const acc = String(hk[a] || '');
     if (!acc) continue;
     let ok = false;
-    try { ok = globalShortcut.register(acc, () => { if (win && !win.isDestroyed()) win.webContents.send('hotkey', a); }); } catch { /* invalid accelerator */ }
+    try { ok = globalShortcut.register(acc, () => tell('hotkey', a)); } catch { /* invalid accelerator */ }
     if (!ok) failed.push(acc); // taken by another app, or not a valid key
   }
   return { failed };
@@ -316,7 +367,8 @@ function applyHotkeys(hk) {
 let win, quitting = false, awake = null;
 /** Reading aloud means minutes without input, often with a recorder covering the window: keep the screen on and the timers exact. */
 function setAwake(on, wc) {
-  if (wc) wc.setBackgroundThrottling(!on);
+  // The self-check never throttles: minutes without input let Windows count the window as hidden, and every timer would wait a second.
+  if (wc) wc.setBackgroundThrottling(!on && !SMOKE);
   if (on && awake == null) awake = powerSaveBlocker.start('prevent-display-sleep');
   if (!on && awake != null) { powerSaveBlocker.stop(awake); awake = null; }
 }
@@ -334,7 +386,7 @@ function createWindow() {
     width: 1480, height: 920, minWidth: 1100, minHeight: 680, show: true, title: 'Scripty',
     backgroundColor: barFor(theme).color, icon: path.join(__dirname, 'assets', 'icon.png'),
     titleBarStyle: 'hidden', titleBarOverlay: barFor(theme),
-    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true, spellcheck: true },
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true, spellcheck: true, backgroundThrottling: !SMOKE },
   });
   win.loadFile(path.join(__dirname, 'src', 'index.html'));
   let closing = false;
@@ -344,12 +396,29 @@ function createWindow() {
     if (config.settings.minimizeOnClose && !quitting && !win.isMinimized()) { e.preventDefault(); win.minimize(); return; }
     e.preventDefault(); closing = true;
     const done = () => { if (!win.isDestroyed()) win.destroy(); };
-    setTimeout(done, 2500);
-    win.webContents.executeJavaScript('window.__scripty && window.__scripty.flush()').catch(() => {}).finally(done);
+    const timer = setTimeout(done, 2500);
+    win.webContents.executeJavaScript('window.__scripty && window.__scripty.flush()').catch(() => {}).then(async saved => {
+      if (saved !== false) return done(); // also a broken window, which could never be closed otherwise
+      clearTimeout(timer); closing = quitting = false; // X means what it did before
+      if (win.isMinimized()) win.restore();
+      const r = await dialog.showMessageBox(win, { type: 'warning', buttons: ['Keep open', 'Quit anyway'], defaultId: 0, cancelId: 0, noLink: true, message: 'The script could not be saved', detail: 'If you quit now, what you wrote since the last save is lost. The disk may be full, or another program may be holding the file.' });
+      if (r.response === 1) done();
+    });
   });
   win.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:\/\//.test(url)) shell.openExternal(url); return { action: 'deny' }; });
   win.webContents.on('will-navigate', (e) => e.preventDefault());
-  for (const ev of ['render-process-gone', 'did-start-loading']) win.webContents.on(ev, () => { setAwake(false); if (routing) routing.silence(); }); // a reload or crash cannot say it stopped
+  let crashed = 0;
+  /** A window whose page died stays blank for good: load it again, from the last autosave. Dying again within a minute is not tried for ever. */
+  const revive = async why => {
+    if (SMOKE || closing || !why || why.reason === 'clean-exit') return;
+    const again = Date.now() - crashed < 60000; crashed = Date.now();
+    if (again) {
+      const r = await dialog.showMessageBox(win, { type: 'error', buttons: ['Try again', 'Quit'], defaultId: 0, cancelId: 0, noLink: true, message: 'Scripty stopped working twice', detail: 'Your script is as it was at the last autosave.' });
+      if (r.response === 1) { if (!win.isDestroyed()) win.destroy(); return; }
+    }
+    setImmediate(() => { if (!win.isDestroyed()) win.webContents.reload(); }); // not from inside the event itself
+  };
+  for (const ev of ['render-process-gone', 'did-start-loading']) win.webContents.on(ev, (e, why) => { setAwake(false); if (routing) routing.silence(); if (ev === 'render-process-gone') revive(why); }); // a reload or crash cannot say it stopped
   win.on('closed', () => setAwake(false));
   win.webContents.on('context-menu', (e, params) => {
     const items = [];
@@ -363,37 +432,40 @@ function createWindow() {
   else if (process.argv.includes('--autostart')) win.minimize(); // launched at login: sit in the taskbar
 }
 
+/** For the self-checks: waits for what should happen, however busy the PC is; false when it did not in time. */
+const until = async (f, ms = 5000) => { for (const t = Date.now(); Date.now() - t < ms; await new Promise(r => setTimeout(r, 30))) if (await f()) return true; return false; };
 function runSmoke() {
-  const errors = [];
+  const errors = [], ms = {}; let result = null, over = false;
+  const finish = () => { if (over) return; over = true; console.log('SMOKE ' + JSON.stringify({ result, errors, ms })); app.exit(result === true && !errors.length ? 0 : 1); };
+  setTimeout(() => { errors.push('self-check: not finished after 8 minutes'); finish(); }, 8 * 60000); // before verify.py gives up, which could not say how far it came
   win.webContents.on('console-message', (e) => { if (e.level === 'error') errors.push(e.message + ' @' + e.sourceId + ':' + e.lineNumber); });
   win.webContents.on('preload-error', (e, p, err) => errors.push('preload: ' + err));
-  win.webContents.on('render-process-gone', (e, d) => errors.push('renderer gone: ' + d.reason));
+  win.webContents.on('render-process-gone', (e, d) => { errors.push('renderer gone: ' + d.reason); finish(); }); // nothing it was asked is answered any more
   const seen = []; for (const ev of ['show', 'hide', 'minimize', 'restore', 'ready-to-show']) win.on(ev, () => seen.push(ev + ' ' + Math.round(performance.now()))); // seen a few times, never reproduced: leave evidence
   win.setAlwaysOnTop(true); // covered windows stop painting, which would make screenshots show stale frames
-  win.webContents.once('did-finish-load', async () => {
+  const check = async () => {
     await new Promise(r => setTimeout(r, 1500));
     // The window must be visible without relying on 'ready-to-show'. Asked now: later, whoever sits here may have minimised it.
-    if (!win.isVisible()) errors.push('window: not visible after load: ' + JSON.stringify({ seen, minimized: win.isMinimized(), focused: win.isFocused(), bounds: win.getBounds() }));
+    if (!(await until(() => win.isVisible()))) errors.push('window: not visible after load: ' + JSON.stringify({ seen, minimized: win.isMinimized(), focused: win.isFocused(), bounds: win.getBounds() }));
+    await win.webContents.executeJavaScript('until(() => { const f = Sound.onRouted(null); Sound.onRouted(f); return !!f || /Startup error/.test(document.getElementById("toasts").textContent); }, 15000)');
     const began = await win.webContents.executeJavaScript('({ toast: document.getElementById("toasts").textContent, routed: (() => { const f = Sound.onRouted(null); Sound.onRouted(f); return !!f; })() })');
     if (/Startup error/.test(began.toast) || !began.routed) errors.push('startup: ' + JSON.stringify(began));
-    let result = null;
+    let lap = performance.now(); const took = k => { const n = performance.now(); ms[k] = Math.round(n - lap); lap = n; }; // where a slow self-check spends its time
     try { result = await win.webContents.executeJavaScript('window.__scripty.selfTest()'); } catch (e) { errors.push('selfTest threw: ' + e.message); }
+    took('selfTest'); ms.inSelfTest = await win.webContents.executeJavaScript('window.__laps').catch(() => null);
     // and a second launch must bring a hidden one back
-    win.hide();
+    win.hide(); win.webContents.setBackgroundThrottling(true); // hidden and throttled as in real use: the reader must unthrottle it itself
     try { const r = await win.webContents.executeJavaScript('window.__scripty.readerHidden()'); if (r !== true) errors.push('reader while hidden: ' + r); } catch (e) { errors.push('reader while hidden: ' + e.message); }
-    await win.webContents.executeJavaScript('(async () => { const t = editor().value; setEditorMode("perform"); editor().value = "[PAUSE 3s]"; refreshAnalysis(); tableRead(0); await sleep(50); window.__t = t; return true; })()');
-    if (awake == null) errors.push('table read: slow timers while another window covers Scripty');
-    await win.webContents.executeJavaScript('stopRead(); editor().value = window.__t; refreshAnalysis(); setEditorMode("edit"); sleep(50)');
-    if (awake != null) errors.push('table read: the screen is kept on after it stopped');
+    await until(() => awake == null); // the reader's own has ended
+    await win.webContents.executeJavaScript('(async () => { const t = editor().value; setEditorMode("perform"); editor().value = "[PAUSE 3s]"; refreshAnalysis(); tableRead(0); window.__t = t; return true; })()');
+    if (!(await until(() => awake != null))) errors.push('table read: slow timers while another window covers Scripty');
+    await win.webContents.executeJavaScript('stopRead(); editor().value = window.__t; refreshAnalysis(); setEditorMode("edit"); true');
+    if (!(await until(() => awake == null))) errors.push('table read: the screen is kept on after it stopped');
     app.emit('second-instance', {}, [], process.cwd());
     if (!win.isVisible()) errors.push('window: second launch did not bring the hidden window back');
     if (SHOT_DIR) fs.mkdirSync(SHOT_DIR, { recursive: true });
-    await smokeRemote(errors);
-    await smokeRouting(errors);
-    await smokeVoice(errors);
-    await smokePerforming(errors);
-    await smokeLink(errors);
-    await smokeAiApps(errors);
+    took('hidden');
+    for (const f of [smokeRemote, smokeRouting, smokeVoice, smokePerforming, smokeLink, smokeAiApps]) { await f(errors); took(f.name.slice(5)); }
     if (SHOT_DIR) {
       for (const view of ['studio', 'scene', 'reader', 'perform', 'writers', 'providers', 'sounds', 'projects', 'scripts', 'settings', 'remote', 'lab', 'lab-design', 'models', 'light']) {
         try { await win.webContents.executeJavaScript('window.__scripty.show(' + JSON.stringify(view) + ')'); } catch (e) { errors.push('show ' + view + ': ' + e.message); }
@@ -401,15 +473,13 @@ function runSmoke() {
         fs.writeFileSync(path.join(SHOT_DIR, view + '.png'), (await win.webContents.capturePage()).toPNG());
       }
     }
-    console.log('SMOKE ' + JSON.stringify({ result, errors }));
-    app.exit(result === true && !errors.length ? 0 : 1);
-  });
+  };
+  win.webContents.once('did-finish-load', () => check().catch(e => errors.push('self-check: ' + e.message)).finally(finish)); // whatever breaks, it ends and says why
 }
 
 /** End-to-end routing check: the real page that OBS opens, in a hidden window that makes no sound, fed by the real reader. */
 async function smokeRouting(errors) {
   const wait = ms => new Promise(r => setTimeout(r, ms)), js = c => win.webContents.executeJavaScript(c);
-  
   let obs;
   try {
     await js('routeAdd("here")'); let row = routing.status().rows[0];
@@ -422,21 +492,20 @@ async function smokeRouting(errors) {
     obs.webContents.setAudioMuted(true);
     obs.webContents.on('console-message', (e) => { if (e.level === 'error') errors.push('routing page: ' + e.message); });
     await obs.loadURL(link);
-    const on = c => obs.webContents.executeJavaScript(c), until = async (f, ms) => { for (const t = Date.now(); Date.now() - t < ms; await wait(30)) if (await f()) return true; return false; };
+    const on = c => obs.webContents.executeJavaScript(c);
     await on('window.__got = []; for (const k of ["playAs", "stopReceived"]) { const f = Sound[k]; Sound[k] = function (...a) { window.__got.push([k, a[0] && a[0].id, a[0] && a[0].blob ? a[0].blob.size : 0, a[3]]); return f.apply(this, a); }; } true');
     if (!(await until(() => routing.status().rows[0].online, 5000))) return errors.push('routing: the page did not connect');
     // a real library file, a built-in sound and a stop, through the real reader
     const id = await js('(async () => { const x = Float32Array.from({ length: 48000 }, (_, i) => 0.5 * Math.sin(i / 8)); state.sfxLib = await api.clipTest(Wav.encode([x], 48000)); const s = state.sfxLib.at(-1); await setView("studio"); editor().value = "[SFX: routing test tone]\\nALEX: one two\\n[SFX: door knock]"; refreshAnalysis(); state.settings.readSfx = true; setEditorMode("perform"); return s.id; })()');
     if (!(await until(() => routing.status().rows[0].ready === 1, 5000))) errors.push('routing: the page did not fetch the sound: ' + JSON.stringify(routing.status().rows[0]));
     await js('(async () => { brief().wpm = 300; await readerStart(0); })()');
-    await wait(400);
-    let got = await on('window.__got');
+    let got; await until(async () => { got = await on('window.__got'); return got.some(g => g[1] === 'knock'); });
     if (!(got[0] && got[0][0] === 'playAs' && got[0][1] === id && got[0][2] > 100000 && got.some(g => g[1] === 'knock'))) errors.push('routing: the page played ' + JSON.stringify(got));
     // how far behind this PC it starts
     await on('window.__got = []; window.__t = 0; { const f = Sound.playAs; Sound.playAs = function (...a) { window.__t = performance.timeOrigin + performance.now(); return f.apply(this, a); }; } true');
     const sent = await js('(() => { playCueLabel("door knock"); return performance.timeOrigin + performance.now(); })()');
     await until(() => on('window.__t > 0'), 2000); const behind = (await on('window.__t')) - sent;
-    if (!(behind < 250)) errors.push('routing: started ' + Math.round(behind) + ' ms behind');
+    if (!(behind > -1000 && behind < 500)) errors.push('routing: started ' + Math.round(behind) + ' ms behind'); // far below 0: it never started. 500 ms: as late as the page still plays a cue
     await js('Sound.stopAll(true)'); if (!(await until(() => on('window.__got.some(g => g[0] === "stopReceived")'), 2000))) errors.push('routing: Stop did not reach the page');
     // trying a sound stays here; a missing sound is reported by name
     await on('window.__got = []; true'); await js('playCueLabel("door knock", null, 1, true)'); await wait(200);
@@ -445,11 +514,11 @@ async function smokeRouting(errors) {
     if (!(await until(() => js('/missed: .*Vanished sound/.test(document.getElementById("routing-body").textContent)'), 3000))) errors.push('routing: a missed sound is not named on the page: ' + (await js('document.getElementById("routing-body").textContent')).slice(0, 300));
     await js('state.sfxLib.pop(); api.routeEvent({ type: "stop", n: 1e9 + 1 }); setView("studio")');
     // a real library file, from disk, through the mixer
-    const peak = await js('(async () => { await Sound.route({ live: true }); const t = Sound.tap(); await t.ctx.setSinkId({ type: "none" }).catch(() => {}); await t.ctx.resume(); Sound.setVolume(1); Sound.setVariation(0); const done = Sound.play(state.sfxLib.find(s => s.id === ' + JSON.stringify(id) + '), 2, true); await sleep(700); const x = new Float32Array(16384); t.feed.getFloatTimeDomainData(x); await done; await t.ctx.setSinkId("").catch(() => {}); await Sound.route({}); Sound.setVariation(state.settings.sfxVary); return x.reduce((m, v) => Math.max(m, Math.abs(v)), 0); })()');
+    const peak = await js('(async () => { await Sound.route({ live: true }); const t = Sound.tap(); await t.ctx.setSinkId({ type: "none" }).catch(() => {}); await t.ctx.resume(); Sound.setVolume(1); Sound.setVariation(0); let top = 0, over = false; const x = new Float32Array(16384), level = () => { t.feed.getFloatTimeDomainData(x); return x.reduce((m, v) => Math.max(m, Math.abs(v)), 0); }; Sound.stopAll(true); await until(() => level() < 0.01); Sound.play(state.sfxLib.find(s => s.id === ' + JSON.stringify(id) + '), 2, true).then(() => { over = true; }); await until(() => { top = Math.max(top, level()); return over && top > 0.45; }, 5000); await t.ctx.setSinkId("").catch(() => {}); await Sound.route({}); Sound.setVariation(state.settings.sfxVary); return top; })()');
     if (Math.abs(peak - 0.5) > 0.05) errors.push('routing: a library file reached the mixer at ' + peak);
     // the same link open twice
     await on('window.__lost = 0; { const f = player.lost; player.lost = function (...a) { window.__lost++; return f.apply(this, a); }; } true');
-    const twin = new BrowserWindow({ show: false, webPreferences: { sandbox: true, backgroundThrottling: false } }); twin.webContents.setAudioMuted(true); await twin.loadURL(link); await wait(6000);
+    const twin = new BrowserWindow({ show: false, webPreferences: { sandbox: true, backgroundThrottling: false } }); twin.webContents.setAudioMuted(true); await twin.loadURL(link); await until(() => on('window.__lost > 0'), 10000); await wait(6000);
     const lost = await on('window.__lost'); if (lost !== 1) errors.push('routing: two pages with one link fought over it: ' + lost);
     twin.destroy(); await until(() => !routing.status().rows[0].online, 5000); if (!(await until(() => routing.status().rows[0].online, 9000))) errors.push('routing: the first page did not come back');
     await on('window.__got = []; true'); await until(() => on('player.clock.ready'), 3000);
@@ -460,9 +529,10 @@ async function smokeRouting(errors) {
     else {
       if (!(await js('/Live/.test(document.querySelector("[data-route=\\"' + row.id + '\\"] .meta span").textContent)'))) errors.push('live: the row does not say so');
       await js('(async () => { const t = Sound.tap(); await t.ctx.setSinkId({ type: "none" }).catch(() => {}); await t.ctx.resume(); return true; })()');
-      await on('(async () => { window.__c = new AudioContext({ sampleRate: 48000 }); await __c.setSinkId({ type: "none" }).catch(() => {}); await __c.resume(); window.__an = __c.createAnalyser(); __an.fftSize = 16384; __c.createMediaStreamSource(liveOut.stream).connect(__an); window.__peak = async ms => { let m = 0; const x = new Float32Array(16384); for (const t = performance.now(); performance.now() - t < ms; await new Promise(r => setTimeout(r, 40))) { __an.getFloatTimeDomainData(x); m = x.reduce((a, v) => Math.max(a, Math.abs(v)), m); } return m; }; return true; })()');
-      const hear = async (code, ms) => { await wait(600); const p = on('__peak(' + ms + ')'); await wait(100); await js(code); return p; };
-      const tone = '(() => { Sound.play(state.sfxLib.find(s => s.id === ' + JSON.stringify(id) + '), 2, true); return true; })()', quiet = await hear('true', 500), loud = await hear(tone, 1500);
+      await on('(async () => { window.__c = new AudioContext({ sampleRate: 48000 }); await __c.setSinkId({ type: "none" }).catch(() => {}); await __c.resume(); window.__an = __c.createAnalyser(); __an.fftSize = 16384; __c.createMediaStreamSource(liveOut.stream).connect(__an); window.__peak = async (ms, want = 0) => { let m = 0; const x = new Float32Array(16384); for (const t = performance.now(); performance.now() - t < (m < want ? 5000 : ms); await new Promise(r => setTimeout(r, 40))) { __an.getFloatTimeDomainData(x); m = x.reduce((a, v) => Math.max(a, Math.abs(v)), m); } return m; }; return true; })()');
+      // calm: what was played before has died away. want: listen longer than ms while nothing this loud has arrived.
+      const calm = () => until(async () => await on('__peak(1)') < 0.01), hear = async (code, ms, want = 0) => { await wait(600); await calm(); const p = on('__peak(' + ms + ', ' + want + ')'); await wait(100); await js(code); return p; };
+      const tone = '(() => { Sound.play(state.sfxLib.find(s => s.id === ' + JSON.stringify(id) + '), 2, true); return true; })()', quiet = await hear('true', 500), loud = await hear(tone, 1500, 0.35);
       if (!(quiet < 0.01 && loud > 0.35 && loud < 0.65)) errors.push('live: heard ' + loud + ' for a 0.5 tone, and ' + quiet + ' for silence');
       const tried = await hear('(() => { playCueLabel("routing test tone", null, 1, true); return true; })()', 1200); if (tried > 0.01) errors.push('live: trying a sound reached the receiver: ' + tried);
       await js(tone); await wait(250); await js('Sound.stopAll(true)'); await wait(500); const after = await on('__peak(400)'); if (after > 0.02) errors.push('live: Stop did not reach the receiver: ' + after);
@@ -470,8 +540,8 @@ async function smokeRouting(errors) {
       const bits = await on('(async () => { const s = [...(await live.pc.getStats()).values()]; return { servers: live.pc.getConfiguration().iceServers.length, pair: s.filter(x => x.type === "candidate-pair" && x.state === "succeeded").length, hosts: [...new Set(s.filter(x => /candidate$/.test(x.type)).map(x => x.candidateType))].join() }; })()'); if (bits.servers || !bits.pair) errors.push('live: ' + JSON.stringify(bits));
       // left stays left
       const sid = await js('(async () => { const x = Float32Array.from({ length: 48000 }, (_, i) => 0.5 * Math.sin(i / 8)); state.sfxLib = await api.clipTest(Wav.encode([x, new Float32Array(48000)], 48000)); return state.sfxLib.at(-1).id; })()');
-      await on('(() => { const s = __c.createChannelSplitter(2); __c.createMediaStreamSource(liveOut.stream).connect(s); window.__lr = [0, 1].map(i => { const a = __c.createAnalyser(); a.fftSize = 16384; s.connect(a, i); return a; }); return true; })()'); await js('Sound.play(state.sfxLib.find(s => s.id === ' + JSON.stringify(sid) + '), 2, true), true'); await wait(700);
-      const lr = await on('__lr.map(a => { const x = new Float32Array(16384); a.getFloatTimeDomainData(x); return x.reduce((m, v) => Math.max(m, Math.abs(v)), 0); })'); if (!(lr[0] > 0.35 && lr[1] < 0.05)) errors.push('live: left-only arrived as ' + lr.join(' / ')); await js('Sound.stopAll(true)');
+      await on('(() => { const s = __c.createChannelSplitter(2); __c.createMediaStreamSource(liveOut.stream).connect(s); window.__lr = [0, 1].map(i => { const a = __c.createAnalyser(); a.fftSize = 16384; s.connect(a, i); return a; }); return true; })()'); await calm(); await js('Sound.play(state.sfxLib.find(s => s.id === ' + JSON.stringify(sid) + '), 2, true), true');
+      let lr; await until(async () => { lr = await on('__lr.map(a => { const x = new Float32Array(16384); a.getFloatTimeDomainData(x); return x.reduce((m, v) => Math.max(m, Math.abs(v)), 0); })'); return lr[0] > 0.35; }); if (!(lr[0] > 0.35 && lr[1] < 0.05)) errors.push('live: left-only arrived as ' + lr.join(' / ')); await js('Sound.stopAll(true)');
       // the same link in a second page: it gets Live at once, not after a timeout
       { const two = new BrowserWindow({ show: false, webPreferences: { sandbox: true, backgroundThrottling: false, autoplayPolicy: 'no-user-gesture-required' } }); two.webContents.setAudioMuted(true); await two.loadURL(link); const t0 = Date.now();
         if (!(await until(() => two.webContents.executeJavaScript('!!liveOut && live.pc && live.pc.connectionState === "connected"'), 8000))) errors.push('live: a second page with the link got no Live in ' + (Date.now() - t0) + ' ms'); two.destroy();
@@ -494,7 +564,7 @@ async function smokeRouting(errors) {
 
 /** End-to-end check of linking: a second Scripty server in this process plays the other PC. Both directions, through the real window. */
 async function smokeLink(errors) {
-  const wait = ms => new Promise(r => setTimeout(r, ms)), js = c => win.webContents.executeJavaScript(c), until = async (f, ms) => { for (const t = Date.now(); Date.now() - t < ms; await wait(30)) if (await f()) return true; return false; };
+  const wait = ms => new Promise(r => setTimeout(r, ms)), js = c => win.webContents.executeJavaScript(c);
   const wav = Buffer.from(W.encode([Float32Array.from({ length: 48000 }, (_, i) => 0.5 * Math.sin(i / 8))], 48000)), f = dataPath('other.wav'); fs.writeFileSync(f, wav);
   let saved = null; const pressed = [], heardSdp = [];
   const other = createRouting({ staticDir: path.join(__dirname, 'src'), load: () => saved, save: r => { saved = r; }, soundInfo: id => (id === 'other-snd-1' ? { ver: '1', size: wav.length } : null), soundFile: () => f, onSignal: (id, s) => heardSdp.push(s), encrypt: k => ({ k }), decrypt: o => o.k, onCommand: t => pressed.push(t), port: 0, findPort: SMOKE_FIND, pcName: 'OTHER-PC <b id=evil5>' });
@@ -514,14 +584,14 @@ async function smokeLink(errors) {
     if (!(await until(() => js('window.__rx.some(x => x[0] === "playAs" && x[2] === ' + wav.length + ' && Math.abs(x[3] - 0.5) < 0.001)'), 3000))) errors.push('link: the sound did not play here: ' + JSON.stringify(await js('window.__rx')));
     if (routing.status().rows.length) errors.push('link: a received sound made a row'); other.send({ type: 'stop', n: 2 }); if (!(await until(() => js('window.__rx.some(x => x[0] === "stopReceived")'), 2000))) errors.push('link: Stop did not arrive');
     // messages are taken in the order they came, however long the clock takes
-    const order = await js('(async () => { const log = [], was = rxClock; let k = 0; rxClock = () => sleep(k++ ? 1 : 120); rxPlayers.set("t", { clock: { ready: false }, config: { on: false }, message: m => { log.push(m.k); }, lost() { log.push("lost"); } }); rxEvent("t", { type: "config", k: 1 }); rxEvent("t", { type: "config", k: 2 }); rxEvent("t", { type: "stop", k: 3 }); rxEvent("t", { type: "lost" }); await sleep(500); rxClock = was; rxPlayers.delete("t"); return log.join(); })()');
+    const order = await js('(async () => { const log = [], was = rxClock; let k = 0; rxClock = () => sleep(k++ ? 1 : 120); rxPlayers.set("t", { clock: { ready: false }, config: { on: false }, message: m => { log.push(m.k); }, lost() { log.push("lost"); } }); rxEvent("t", { type: "config", k: 1 }); rxEvent("t", { type: "config", k: 2 }); rxEvent("t", { type: "stop", k: 3 }); rxEvent("t", { type: "lost" }); await until(() => log.length >= 4, 5000); rxClock = was; rxPlayers.delete("t"); return log.join(); })()');
     if (order !== '1,2,3,lost') errors.push('link: messages were taken out of order: ' + order);
     // Live from the other PC: an oscillator in this window plays its mixer, everything between is real
     { const rid = other.status().rows[0].id; await other.set(rid, { method: 'live' }); await until(() => js('rxPlayer(rxState.links[0].id).config.method === "live"'), 3000);
       await js('window.__sig = []; window.__lc = new AudioContext({ sampleRate: 48000 }); (async () => { await __lc.setSinkId({ type: "none" }).catch(() => {}); await __lc.resume(); const o = __lc.createOscillator(), d = __lc.createMediaStreamDestination(); o.connect(d); o.start(); window.__ls = new LiveSender({ RTC: RTCPeerConnection, stream: d.stream, send: s => { window.__offer = s; }, onState: s => window.__sig.push(s) }); await __ls.start(); return true; })()');
       await until(() => js('!!window.__offer'), 4000); other.signal(rid, await js('window.__offer'), 1); if (!(await until(() => heardSdp.length, 5000))) errors.push('live: no answer from the linked window'); else await js('__ls.answer(' + JSON.stringify(heardSdp[0]) + ', 1)');
       if (!(await until(() => js('window.__sig.includes("on") && !!rxLive.get(rxState.links[0].id).out'), 9000))) errors.push('live: the linked window did not connect: ' + await js('JSON.stringify(window.__sig)'));
-      else { const v = await js('rxLive.get(rxState.links[0].id).out.el.volume'); if (Math.abs(v - 0.5) > 0.01) errors.push('live: the link volume was not used: ' + v); await js('Sound.stopAll(true)'); if (!(await until(() => js('rxLive.get(rxState.links[0].id).out.el.muted'), 1000))) errors.push('live: Stop here does not silence it'); }
+      else { const v = await js('rxLive.get(rxState.links[0].id).out.el.volume'); if (Math.abs(v - 0.5) > 0.01) errors.push('live: the link volume was not used: ' + v); await js('Sound.stopAll(true)'); if (!(await until(() => js('rxLive.get(rxState.links[0].id).out.el.muted'), 3000))) errors.push('live: Stop here does not silence it'); }
       await other.set(rid, { method: 'there' }); if (!(await until(() => js('!rxLive.get(rxState.links[0].id).pc'), 3000))) errors.push('live: changing the method there left it running here'); await js('__ls.stop(); __lc.close(); true'); }
     // a received sound is never sent on
     await js('window.__out = 0; { const was = Sound.onRouted(null); Sound.onRouted(m => { if (m.type === "play") window.__out++; was && was(m); }); } true'); other.send(cleanEvent({ type: 'play', n: 3, id: 'rain', v: { pitch: 1, gain: 1, offset: 0 }, volume: 1, max: 0 }));
@@ -568,10 +638,9 @@ async function smokeRemote(errors) {
     phone = new BrowserWindow({ width: 390, height: 844, x: 40, y: 40, title: 'Scripty Remote (smoke)', alwaysOnTop: true, webPreferences: { sandbox: true } });
     phone.webContents.on('console-message', (e) => { if (e.level === 'error') errors.push('phone: ' + e.message); });
     await phone.loadURL(base + '?pair=' + encodeURIComponent(st.pairToken));
-    await wait(1500);
-    const linked = await phone.webContents.executeJavaScript('!!localStorage.getItem("scripty.token") && !document.getElementById("app").classList.contains("hidden")');
-    if (!linked) errors.push('remote: phone did not link from the QR URL');
-    const title = await phone.webContents.executeJavaScript('document.getElementById("h-title").textContent');
+    const linked = () => phone.webContents.executeJavaScript('!!localStorage.getItem("scripty.token") && !document.getElementById("app").classList.contains("hidden")');
+    if (!(await until(linked, 10000))) errors.push('remote: phone did not link from the QR URL');
+    let title; await until(async () => /Welcome/.test(title = await phone.webContents.executeJavaScript('document.getElementById("h-title").textContent')));
     if (!/Welcome/.test(title)) errors.push('remote: desktop state not mirrored to phone (title=' + title + ')');
     await phone.webContents.executeJavaScript('document.getElementById("b-mode").click()');
     for (let i = 0; i < 50 && !/Write/.test(await phone.webContents.executeJavaScript('document.getElementById("b-mode").textContent')); i++) await wait(100);
@@ -585,7 +654,7 @@ async function smokeRemote(errors) {
       await phone.webContents.executeJavaScript('window.__upd = []; window.ScriptyApp = { versionCode: () => 1, update: (s, c) => window.__upd.push([s, c]) }; true');
       const dev = remote.status().devices[remote.status().devices.length - 1];
       if (remote.pushUpdate(dev.id) !== 1) errors.push('remote update: push did not reach the connected phone');
-      await wait(700);
+      await until(() => phone.webContents.executeJavaScript('window.__upd.length > 0')); await wait(200); // and not twice
       const got = JSON.parse(await phone.webContents.executeJavaScript('JSON.stringify(window.__upd)'));
       if (!(got.length === 1 && got[0][0] === v.sha256 && got[0][1] === v.versionCode)) errors.push('remote update: phone bridge got ' + JSON.stringify(got));
       if (await phone.webContents.executeJavaScript('document.getElementById("upd").classList.contains("hidden")')) errors.push('remote update: progress overlay not shown');
@@ -594,6 +663,7 @@ async function smokeRemote(errors) {
       if (shown !== 'Downloading the update from your PC…|62%') errors.push('remote update: progress not rendered (' + shown + ')');
       await wait(400);
       if (SHOT_DIR) fs.writeFileSync(path.join(SHOT_DIR, 'phone-update.png'), (await phone.webContents.capturePage()).toPNG());
+      if (!(await phone.webContents.executeJavaScript('window.onAppUpdate({ state: "permission", message: "x", percent: 0 }); (() => { const b = document.getElementById("upd-close"), shown = !b.classList.contains("hidden"); b.click(); return shown && document.getElementById("upd").classList.contains("hidden"); })()'))) errors.push('remote update: the message cannot be closed while it waits for the user');
       await phone.webContents.executeJavaScript('document.getElementById("upd").classList.add("hidden"); delete window.ScriptyApp; true');
     } else errors.push('remote update: not exercised, no app package');
     if (SHOT_DIR) {
@@ -604,13 +674,19 @@ async function smokeRemote(errors) {
       }
     }
     await win.webContents.executeJavaScript('setEditorMode("edit")');
+    // a script that is too long to be sent whole: the phone says so, and only then
+    const desk = s => win.webContents.executeJavaScript(s), told = want => phone.webContents.executeJavaScript('(async () => { for (let i = 0; i < 50; i++) { if (document.getElementById("sc-text").textContent.includes("only on the desktop") === ' + want + ') return true; await new Promise(r => setTimeout(r, 100)); } return false; })()');
+    await phone.webContents.executeJavaScript('document.querySelector(\'[data-tab="script"]\').click()');
+    await desk('window.__long = editor().value; editor().value = "word ".repeat(18000); refreshAnalysis(); true'); if (!(await told(true))) errors.push('remote: the phone does not say that a long script was shortened');
+    await desk('editor().value = window.__long; refreshAnalysis(); true'); if (!(await told(false))) errors.push('remote: the phone says that a short script was shortened');
+    if (!(await desk('until(() => (state.remoteProjects || []).length > 0)'))) errors.push('remote: a linked phone does not get the list of scripts');
     // Android recreates the app while a scanned link is being answered, and opens the same link again.
-    const on = async () => { for (let i = 0; i < 30; i++) { if (await page('!!token && !document.getElementById("app").classList.contains("hidden")')) return true; await wait(100); } return false; };
+    const on = () => until(() => page('!!token && !document.getElementById("app").classList.contains("hidden")'), 10000);
     const page = s => phone.webContents.executeJavaScript(s), used = st.pairToken, n = () => remote.status().devices.length, code = remote.status().code;
     for (let i = 0; i < 6; i++) { await phone.loadURL(base + '?pair=' + encodeURIComponent(used)); if (!(await on())) errors.push('remote: a linked phone that opens its old link again is not linked any more'); }
     if (remote.status().code !== code || n() !== 1) errors.push('remote: opening an old link again counted as guessing codes, or linked the phone twice');
     await page('window.__sent = null; window.fetch = (u, o) => { if (u !== "/api/pair") return Promise.resolve({ ok: false, status: 401 }); window.__sent = [JSON.parse(o.body).token, store.get("scripty.pending")]; return new Promise(() => {}); }; token = null; store.del("scripty.token"); pair({ code: "000000" }); true');
-    const [sent, kept] = (await page('window.__sent')) || []; if (!/^[\w-]{43}$/.test(sent || '') || kept !== sent) errors.push('remote: the phone does not keep its key before it sends it');
+    await until(() => page('!!window.__sent')); const [sent, kept] = (await page('window.__sent')) || []; if (!/^[\w-]{43}$/.test(sent || '') || kept !== sent) errors.push('remote: the phone does not keep its key before it sends it');
     const again = remote.status().pairToken; await fetch(base + 'api/pair', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ pairToken: again, name: 'Phone', token: sent }) });
     const code2 = remote.status().code; await phone.loadURL(base + '?pair=' + encodeURIComponent(again)); // the answer never came
     if (!(await on()) || await page('token') !== sent || await page('store.get("scripty.pending")') !== null || remote.status().code !== code2) errors.push('remote: a phone that missed the answer to its link is not linked');
@@ -629,7 +705,7 @@ async function smokeRemote(errors) {
     await phone.loadURL(base + '?pair=' + encodeURIComponent(remote.status().pairToken)); if (!(await on())) errors.push('remote: a fresh link does not link');
     const spent = await page('store.get("scripty.link")'); remote.revoke(remote.status().devices.pop().id); await page('store.del("scripty.token")'); const code3 = remote.status().code, off = () => page('!token && document.getElementById("app").classList.contains("hidden")');
     for (let i = 0; i < 6; i++) { await phone.loadURL(base + '?pair=' + encodeURIComponent(spent)); await wait(150); }
-    if (!spent || remote.status().code !== code3 || !(await off())) errors.push('remote: the used link of an unlinked phone counts as guessing codes');
+    if (!spent || remote.status().code !== code3 || !(await until(off))) errors.push('remote: the used link of an unlinked phone counts as guessing codes');
     await page('store.set("scripty.pending", "p".repeat(43)); document.getElementById("unlink") ? 0 : (tab = "projects", showTab("projects")); document.getElementById("unlink").click(); true');
     if (await page('store.get("scripty.pending")') !== null) errors.push('remote: Unlink on the phone can undo itself');
     if (await page('/class="hd"/.test(renderScript("SCENE 4")) && /class="hd"/.test(renderScript("FADE OUT.")) && !/class="hd"/.test(renderScript("ALEX: hi"))') !== true) errors.push('remote: headings on the phone');
@@ -645,9 +721,11 @@ async function smokeAiApps(errors) {
   const made = [];
   try {
     ok(!aiApps.status().running, 'listening before it was switched on');
-    await js('setView("aiapps")'); await js('document.getElementById("apps-on").click(); sleep(300)');
-    ok(aiApps.status().running, 'the switch does not start it');
-    await js('document.querySelector("[data-app=codex] [data-action=app-connect]").click(); sleep(300)');
+    await js('setView("aiapps")'); await js('document.getElementById("apps-on").click(); true');
+    ok(await until(() => aiApps.status().running), 'the switch does not start it');
+    ok(await js('until(() => document.querySelector("[data-app=codex] [data-action=app-connect]"), 5000)'), 'nothing to connect with');
+    await js('document.querySelector("[data-app=codex] [data-action=app-connect]").click(); true'); await until(() => copied.startsWith('[mcp_servers.scripty]'));
+    ok(await js('until(() => document.querySelector("[data-app=codex] [data-action=app-disconnect]"), 5000)'), 'the page does not show the connection');
     const toml = copied, secret = (/Bearer ([\w-]{43})"/.exec(toml) || [])[1]; ok(!!secret && toml.startsWith('[mcp_servers.scripty]'), 'setup text: ' + toml.replace(/Bearer [\w-]+/, 'Bearer ...'));
     ok(!(await js('document.body.innerHTML + JSON.stringify(appsInfo)')).includes(secret), 'the secret reached the window');
     ok(!fs.readFileSync(CONFIG(), 'utf8').includes(secret), 'the secret is in the settings');
@@ -661,9 +739,9 @@ async function smokeAiApps(errors) {
     const sent = await call('send_draft', { script_id: open, text: 'DRAFT <img src=x onerror="window.__xss=1">', title: '<b>T</b>' }); ok(!sent.isError, 'draft: ' + JSON.stringify(sent));
     ok(await js('JSON.stringify([state.view, state.tool, state.editorMode, editor().value, document.activeElement.id])') === before, 'a draft changed the editor, the view or the focus');
     ok(await js('setTool("runs"); state.project.runs.length === 1 && document.querySelector(".lane-body").textContent.includes("<img") && !document.querySelector(".lane-body img") && !document.querySelector(".run-head b b")'), 'it is shown as text in AI Runs');
-    await js('state.settings.autoApply = true; document.querySelector("[data-action=lane-use]").click(); sleep(50)'); ok((await js('editor().value')).startsWith('DRAFT'), 'Use applies it'); ok(!(await js('window.__xss')), 'and runs nothing');
+    await js('state.settings.autoApply = true; document.querySelector("[data-action=lane-use]").click(); true'); ok(await js('until(() => editor().value.startsWith("DRAFT")).then(async y => { await sleep(50); return y; })'), 'Use applies it'); ok(!(await js('window.__xss')), 'and runs nothing');
     ok(!(await js('!!document.querySelector("[data-action=lane-teach]")')), 'it is never offered to the Model Lab');
-    await js('[...document.querySelectorAll("#toasts .toast button")].pop().click(); sleep(50)'); ok(await js('editor().value') === 'ON SCREEN, NOT SAVED', 'and Undo takes it back');
+    await js('[...document.querySelectorAll("#toasts .toast button")].pop().click(); true'); ok(await js('until(() => editor().value === "ON SCREEN, NOT SAVED")'), 'and Undo takes it back');
     for (let i = 0; i < 11; i++) await call('send_draft', { script_id: open, text: 'd' + i }); ok(await js('state.project.runs.filter(r => r.app).length') === 10, 'at most ten');
     // one that is not open
     const other = await js('(async () => { const p = newProject("asmr"); p.title = "Closed one"; p.content = "CLOSED"; await api.saveProject(p); return p.id; })()'); made.push(other);
@@ -672,13 +750,14 @@ async function smokeAiApps(errors) {
     await js('(async () => { window.__p = state.project; await openProjectObj(normalizeProject(await api.loadProject(' + JSON.stringify(other) + '))); return true; })()'); ok(await js('editor().value === "CLOSED" && state.project.runs.length === 1 && state.project.runs[0].lanes[0].text === "for the closed one"'), 'and is there when it is opened');
     // it arrives while that script is being opened
     const race = await js('(async () => { const p = await api.loadProject(window.__p.id); return p.id; })()'); ok(!(await call('send_draft', { script_id: race, text: 'IN BETWEEN' })).isError, 'a draft in between');
-    await js('(async () => { await openProjectObj(window.__p); await sleep(100); return true; })()'); ok(await js('state.project.runs.some(r => r.lanes[0].text === "IN BETWEEN")'), 'is not lost when the window saves what it had read');
+    await js('(async () => { await openProjectObj(window.__p); return true; })()'); ok(await js('until(() => state.project.runs.some(r => r.lanes[0].text === "IN BETWEEN"))'), 'is not lost when the window saves what it had read');
     const fresh = (await call('new_script', { title: 'Made by an app', type: 'asmr', text: 'HELLO' })).structuredContent; made.push(fresh.script_id); ok(await js('state.project.id') === open, 'a new script does not open');
     await js('(async () => { await openProjectObj(normalizeProject(await api.loadProject(' + JSON.stringify(fresh.script_id) + '))); return true; })()'); ok(await js('editor().value === "HELLO" && brief().type === "asmr" && $("#project-title").value === "Made by an app"'), 'and opens like any other');
     await js('(async () => { await openProjectObj(window.__p); editor().value = window.__a; state.project.runs = window.__runs; refreshAnalysis(); await saveNow(); document.getElementById("toasts").innerHTML = ""; return true; })()');
-    await js('setView("aiapps")'); await js('document.querySelector("[data-app=codex] [data-action=app-disconnect]").click(); sleep(200)'); ok((await call('list_scripts')).content[0].text === 'HTTP 401', 'Disconnect ends it at once');
-    await js('document.querySelector("[data-app=claude-desktop] [data-action=app-connect]").click(); sleep(300)'); ok(fs.existsSync(dataPath('Scripty.mcpb')) && fs.statSync(dataPath('Scripty.mcpb')).size > 1000, 'the extension is saved');
-    await js('document.getElementById("apps-on").click(); sleep(300)'); ok(!aiApps.status().running, 'and off means off');
+    await js('setView("aiapps")'); ok(await js('until(() => /Used /.test(document.querySelector("[data-app=codex]").textContent))'), 'the page does not show that the app used the connection');
+    await js('document.querySelector("[data-app=codex] [data-action=app-disconnect]").click(); true'); ok(await until(async () => (await call('list_scripts')).content[0].text === 'HTTP 401', 3000), 'Disconnect ends it at once');
+    await js('document.querySelector("[data-app=claude-desktop] [data-action=app-connect]").click(); true'); ok(await until(() => fs.existsSync(dataPath('Scripty.mcpb')) && fs.statSync(dataPath('Scripty.mcpb')).size > 1000), 'the extension is saved');
+    await js('document.getElementById("apps-on").click(); true'); ok(await until(() => !aiApps.status().running), 'and off means off');
     await js('setView("studio")');
   } catch (e) { errors.push('ai apps threw: ' + e.message); } finally { for (const i of made) if (SAFE_ID.test(i)) fs.rmSync(path.join(PROJECTS(), i + '.json'), { force: true }); }
 }
@@ -688,7 +767,7 @@ function initRemote() {
     // Android companion app: bundled in resources\android when packaged, android\dist during development
     apkPath: apkFor({ packaged: app.isPackaged, smoke: SMOKE, dir: dataPath('android'),
       real: app.isPackaged ? path.join(process.resourcesPath, 'android', 'Scripty-Remote.apk') : path.join(__dirname, 'android', 'dist', 'Scripty-Remote.apk') }),
-    onCommand: (cmd) => { if (win && !win.isDestroyed()) win.webContents.send('remote:command', cmd); },
+    onCommand: cmd => tell('remote:command', cmd),
     loadDevices: () => config.remote.devices,
     saveDevices: (d) => { config.remote.devices = d; saveConfig(); },
   });
@@ -698,11 +777,15 @@ async function startRemote() {
   try { await remote.start(config.remote.port); }
   catch (e) { remoteError = e.code === 'EADDRINUSE' ? 'Port ' + config.remote.port + ' is already in use. Pick another port.' : e.message; }
 }
+let qrKept = new Map();
 async function remoteStatus() {
   const s = remote.status();
   // One QR per address (the pair token is single-use, so whichever one gets scanned first wins).
-  const qrs = await Promise.all(s.urls.map(u => QRCode.toDataURL(u + '?pair=' + encodeURIComponent(s.pairToken), { margin: 1, width: 240, color: { dark: '#111827', light: '#ffffff' } })));
-  const apkQrs = s.apk ? await Promise.all(s.urls.map(u => QRCode.toDataURL(u + 'scripty-remote.apk', { margin: 1, width: 200, color: { dark: '#111827', light: '#ffffff' } }))) : [];
+  // The window asks every few seconds: a picture is made again only when its text changed.
+  const next = new Map(), qr = async (text, width) => { const v = qrKept.get(text) || await QRCode.toDataURL(text, { margin: 1, width, color: { dark: '#111827', light: '#ffffff' } }); next.set(text, v); return v; };
+  const qrs = await Promise.all(s.urls.map(u => qr(u + '?pair=' + encodeURIComponent(s.pairToken), 240)));
+  const apkQrs = s.apk ? await Promise.all(s.urls.map(u => qr(u + 'scripty-remote.apk', 200))) : [];
+  qrKept = next;
   return { ...s, pairToken: undefined, enabled: config.remote.enabled, configuredPort: config.remote.port, error: remoteError, qrs, apkQrs };
 }
 
@@ -712,20 +795,20 @@ const SMOKE_FIND = 41000 + Math.floor(Math.random() * 6000); // a self-check nev
 const copyText = t => { if (SMOKE) copied = t; else clipboard.writeText(t); }; // a self-check leaves the user's clipboard alone
 /** config.remote.routing: older versions keep what is inside config.remote and never read it. */
 function initRouting() {
-  const file = id => { const line = voice.file(id); if (line) return line; const s = readJSON(SFX_INDEX(), []).find(x => x.id === id && x.file); return s && /^[\w-]+\.wav$/i.test(s.file) ? path.join(SFX_DIR(), s.file) : null; };
+  const file = id => { const line = voice.file(id); if (line) return line; const f = soundFile(id); return f && /^[\w-]+\.wav$/i.test(f) ? path.join(SFX_DIR(), f) : null; };
   routing = createRouting({
     staticDir: path.join(__dirname, 'src'), load: () => config.remote.routing, save: r => { config.remote.routing = r; saveConfig(); },
     soundInfo: id => { try { const s = fs.statSync(file(id)); return { ver: s.mtimeMs.toString(36) + '-' + s.size.toString(36), size: s.size }; } catch { return null; } },
     soundFile: file,
-    onStatus: () => { if (win && !win.isDestroyed()) win.webContents.send('route:status', routing.status()); },
-    encrypt: k => (safeStorage.isEncryptionAvailable() ? encKey(k) : null), decrypt: decKey,
-    onSignal: (id, sdp, k) => { if (win && !win.isDestroyed()) win.webContents.send('route:answer', id, sdp, k); },
-    onCommand: type => { if (win && !win.isDestroyed()) win.webContents.send('remote:command', { type }); },
+    onStatus: () => tell('route:status', routing.status()),
+    encrypt: encOrNull, decrypt: decKey,
+    onSignal: (id, sdp, k) => tell('route:answer', id, sdp, k),
+    onCommand: type => tell('remote:command', { type }),
     ...(SMOKE ? { port: 0, findPort: SMOKE_FIND } : {}),
   });
   routeLink = createRouteLink({
     load: () => config.remote.routeLinks, save: l => { config.remote.routeLinks = l; saveConfig(); },
-    encrypt: k => (safeStorage.isEncryptionAvailable() ? encKey(k) : null), decrypt: decKey,
+    encrypt: encOrNull, decrypt: decKey,
     onEvent: (id, m) => tell('rx:event', id, m), onStatus: () => tell('rx:status', routeLink.status()), onSearch: n => routing.ignore(n),
     ...(SMOKE ? { findPort: SMOKE_FIND, targets: () => ['127.0.0.1'], findMs: 400 } : {}),
   });
@@ -734,10 +817,9 @@ function initRouting() {
 // ---------- AI voices (ElevenLabs) ----------
 let voice = null;
 const spoken = []; // self-check only: what would have been sent
-/** A spoken line reaches the page that OBS opens, as a file, like any other sound. */
 /** The new performing tools in the window, then background music at the mixer and on the page that OBS opens. */
 async function smokePerforming(errors) {
-  const js = c => win.webContents.executeJavaScript(c), wait = ms => new Promise(r => setTimeout(r, ms)), until = async (f, ms) => { for (const t = Date.now(); Date.now() - t < ms; await wait(50)) if (await f()) return true; return false; }; let obs, row;
+  const js = c => win.webContents.executeJavaScript(c); let obs, row;
   try {
     const bad = await js('window.__scripty.performing()'); if (bad) errors.push('performing: ' + bad);
     await js('routeAdd("here")'); row = routing.status().rows.at(-1); await js('routeRowSet(' + JSON.stringify(row.id) + ', { on: true })'); await js('routeCopy(' + JSON.stringify(row.id) + ')');
@@ -747,13 +829,14 @@ async function smokePerforming(errors) {
     obs = await page(); const on = c => obs.webContents.executeJavaScript(c), hook = 'window.__m = []; { const f = Sound.musicAs; Sound.musicAs = function (...a) { window.__m.push(a[0] ? [a[0].id, a[0].blob.size, a[1]] : null); return f.apply(this, a); }; } true'; await on(hook);
     await js('Sound.setVolume(1); musicToggle(); true'); if (!(await until(() => on('window.__m.some(m => m && m[0] === ' + JSON.stringify(id) + ' && m[1] > 100000 && Math.abs(m[2] - 0.5) < 0.01)'), 6000))) errors.push('music: not on the page: ' + JSON.stringify(await on('window.__m')) + JSON.stringify(routing.status().rows.at(-1)));
     if (!(await js('$("#music-btn").getAttribute("aria-pressed") === "true"'))) errors.push('music: the button does not say that it is on');
-    const peak = await js('(async () => { await Sound.route({ live: true }); const t = Sound.tap(); await t.ctx.setSinkId({ type: "none" }).catch(() => {}); await t.ctx.resume(); const top = async () => { const x = new Float32Array(16384); let lo = 9, hi = 0; for (let i = 0; i < 12; i++) { await sleep(250); t.feed.getFloatTimeDomainData(x); const p = x.reduce((m, v) => Math.max(m, Math.abs(v)), 0); lo = Math.min(lo, p); hi = Math.max(hi, p); } return [lo, hi]; }; await sleep(800); const going = await top(); Sound.stopAll(true); const after = await top(); musicToggle(); await sleep(1200); const off = await top(); await t.ctx.setSinkId("").catch(() => {}); await Sound.route({}); return { going, after, off }; })()');
+    const peak = await js('(async () => { await Sound.route({ live: true }); const t = Sound.tap(); await t.ctx.setSinkId({ type: "none" }).catch(() => {}); await t.ctx.resume(); const x = new Float32Array(16384), level = () => { t.feed.getFloatTimeDomainData(x); return x.reduce((m, v) => Math.max(m, Math.abs(v)), 0); }; const top = async () => { let lo = 9, hi = 0; for (let i = 0; i < 12; i++) { await sleep(250); const p = level(); lo = Math.min(lo, p); hi = Math.max(hi, p); } return [lo, hi]; }; await until(() => level() > 0.1, 8000); await sleep(500); const going = await top(); Sound.stopAll(true); const after = await top(); musicToggle(); await until(() => level() < 0.01, 5000); const off = await top(); await t.ctx.setSinkId("").catch(() => {}); await Sound.route({}); return { going, after, off }; })()');
     if (!(peak.going[0] > 0.1 && peak.going[1] < 0.5 && peak.after[0] > 0.1 && peak.off[1] < 0.01)) errors.push('music: levels at the mixer over the loop points, after Stop, and off: ' + JSON.stringify(peak));
     if (!(await until(() => on('window.__m.at(-1) === null'), 3000))) errors.push('music: still on the page after it was turned off');
     await js('musicToggle(); true'); obs.destroy(); obs = await page(); if (!(await until(() => on('player.playing === true'), 8000))) errors.push('music: a page that opens later does not join in');
     await js('(async () => { musicOff(); state.sfxLib = await api.sfxRemove(' + JSON.stringify(id) + '); state.project.music.id = ""; return true; })()');
   } catch (e) { errors.push('performing: ' + e.message); } finally { if (obs && !obs.isDestroyed()) obs.destroy(); if (row) await js('routeRemove(' + JSON.stringify(row.id) + ')').catch(() => {}); }
 }
+/** A spoken line reaches the page that OBS opens, as a file, like any other sound. */
 async function smokeVoice(errors) {
   const js = c => win.webContents.executeJavaScript(c); let obs;
   try {
@@ -762,7 +845,6 @@ async function smokeVoice(errors) {
     obs = new BrowserWindow({ show: false, webPreferences: { sandbox: true, backgroundThrottling: false, autoplayPolicy: 'no-user-gesture-required' } }); obs.webContents.setAudioMuted(true); await obs.loadURL(copied);
     await on('window.__got = []; { const f = Sound.playAs; Sound.playAs = function (...a) { window.__got.push([a[0].id, a[0].blob ? a[0].blob.size : 0, a[2].pitch]); return f.apply(this, a); }; } true');
     const id = await js('(async () => { window.__t = editor().value; window.__ai = state.project.aiVoices; gotVoice(await api.voiceSetKey("smoke-key")); state.settings.aiVoice = true; state.project.aiVoices = { SAM: { id: "smokeVoice0001", name: "x" } }; await setView("studio"); setEditorMode("perform"); editor().value = "SAM: A line for the receiver."; refreshAnalysis(); const l = lineOf(state.readSeq[0]); await api.setSettings(state.settings); await api.voiceCost([l]); const c = await makeLine(l); await voicesReady(); offerSounds(); return c.id; })()');
-    const until = async (f, ms) => { for (const t = Date.now(); Date.now() - t < ms; await new Promise(r => setTimeout(r, 50))) if (await f()) return true; return false; };
     if (!(await until(() => routing.status().rows.at(-1).ready >= 1, 6000))) errors.push('routing: the page did not fetch the spoken line: ' + JSON.stringify(routing.status().rows.at(-1)));
     await js('readerStart(0)'); if (!(await until(() => on('window.__got.some(g => g[0] === ' + JSON.stringify(id) + ' && g[1] > 10000 && g[2] === 1)'), 3000))) errors.push('routing: a spoken line did not play on the page: ' + JSON.stringify(await on('window.__got')));
     await js('(async () => { readerStop(); state.settings.aiVoice = false; state.project.aiVoices = window.__ai; editor().value = window.__t; refreshAnalysis(); setEditorMode("edit"); await api.setSettings(state.settings); gotVoice(await api.voiceSetKey("")); voiceClips.clear(); await api.voiceClear(); return true; })()');
@@ -829,8 +911,8 @@ function askWindow(what, args) {
 /** config.remote.aiApps: older versions keep what is inside config.remote and never read it. */
 function initAiApps() {
   aiApps = createAiApps({
-    load: () => config.remote.aiApps, save: c => { config.remote.aiApps = c; saveConfig(); }, encrypt: k => (safeStorage.isEncryptionAvailable() ? encKey(k) : null), decrypt: e => (e.enc ? decKey(e) : ''), version: app.getVersion(), ask: askWindow,
-    store: { list: () => { try { return fs.readdirSync(PROJECTS()).filter(f => f.endsWith('.json')).map(f => f.slice(0, -5)).filter(i => SAFE_ID.test(i)); } catch { return []; } },
+    load: () => config.remote.aiApps, save: c => { config.remote.aiApps = c; saveConfig(); }, encrypt: encOrNull, decrypt: e => (e.enc ? decKey(e) : ''), version: app.getVersion(), ask: askWindow,
+    store: { rows: projectRows,
       read: i => (SAFE_ID.test(i) ? readJSON(path.join(PROJECTS(), i + '.json'), null) : null),
       write: p => { if (!p || !SAFE_ID.test(p.id)) throw new Error('Bad project'); writeJSON(path.join(PROJECTS(), p.id + '.json'), p); } },
     late: (i, runs) => tell('apps:late', i, runs), onStatus: () => { if (aiApps) tell('apps:status', aiApps.status()); },
@@ -842,8 +924,8 @@ function initAiApps() {
 let chatgpt = null;
 const planFetch = (u, o) => (SMOKE ? fakeOpenAI(u, o) : fetch(u, o));
 function initChatGPT() {
-  chatgpt = createChatGPT({ load: () => config.remote.chatgpt, save: c => { config.remote.chatgpt = c; saveConfig(); }, encrypt: k => (safeStorage.isEncryptionAvailable() ? encKey(k) : null), decrypt: e => (e && e.enc ? decKey(e) : ''),
-    openBrowser: SMOKE ? fakeBrowser : u => shell.openExternal(u), fetchFn: planFetch, onChange: () => { if (chatgpt && win && !win.isDestroyed()) win.webContents.send('plan:status', planStatus()); } });
+  chatgpt = createChatGPT({ load: () => config.remote.chatgpt, save: c => { config.remote.chatgpt = c; saveConfig(); }, encrypt: encOrNull, decrypt: e => (e && e.enc ? decKey(e) : ''),
+    openBrowser: SMOKE ? fakeBrowser : u => shell.openExternal(u), fetchFn: planFetch, onChange: () => { if (chatgpt) tell('plan:status', planStatus()); } });
 }
 const planStatus = () => ({ status: chatgpt.status(), provider: publicProviders().chatgpt });
 // The self-check's stand-ins for OpenAI and for the browser.
@@ -874,6 +956,28 @@ async function fakeOpenAI(url, o) {
 // ---------- IPC ----------
 const SAFE_ID = /^[a-z0-9-]{6,64}$/;
 function handle(ch, fn) { ipcMain.handle(ch, async (e, ...a) => fn(e, ...a)); }
+
+const projectFile = id => { if (!SAFE_ID.test(id)) throw new Error('Bad id'); return path.join(PROJECTS(), id + '.json'); };
+const readProject = id => readKept(projectFile(id), 'this script', isObject) || null;
+let listed = new Map(); // file -> { key, row }: a project is read again only when its time or size changed (its history makes it large)
+/** Every script, the newest first: for the Projects page and for AI apps. */
+function projectRows() {
+  fs.mkdirSync(PROJECTS(), { recursive: true });
+  const next = new Map(), rows = fs.readdirSync(PROJECTS()).filter(f => f.endsWith('.json')).map(f => {
+    const file = path.join(PROJECTS(), f);
+    let st; try { st = fs.statSync(file); } catch { return null; }
+    const key = st.mtimeMs + ':' + st.size, hit = listed.get(file);
+    if (hit && hit.key === key) { next.set(file, hit); return hit.row; }
+    const p = readJSON(file, null);
+    // A copy made by hand has the id of the original inside: a row for it would open and delete the original.
+    const row = p && SAFE_ID.test(p.id) && p.id + '.json' === f ? { id: p.id, title: p.title, type: p.brief && p.brief.type, updatedAt: p.updatedAt, createdAt: p.createdAt,
+      words: (String(p.content || '').match(/\S+/g) || []).length, preview: String(p.content || '').slice(0, 220) } : null;
+    if (row && st.mtimeMs < Date.now() - 2000) next.set(file, { key, row }); // one written this moment may change again within the same clock tick, and one that could not be read may be readable next time
+    return row;
+  });
+  listed = next;
+  return rows.filter(Boolean).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+}
 
 function registerIPC() {
   handle('app:info', () => ({ version: app.getVersion(), dataDir: app.getPath('userData'), encryption: safeStorage.isEncryptionAvailable(), smoke: SMOKE }));
@@ -921,7 +1025,7 @@ function registerIPC() {
     const cfg = providerCfg(id, baseUrl && urlOverridable(id) ? { baseUrl } : {});
     const r = P.modelsRequest(id, cfg);
     try {
-      const models = P.parseModels(await fetchJSON(r.url, r.headers));
+      const models = P.parseModels(await fetchJSON(r.url, r.headers, 0, stayPut(id)));
       config.providers[id] = { ...(config.providers[id] || {}), models };
       saveConfig();
       return models;
@@ -930,22 +1034,25 @@ function registerIPC() {
   handle('ai:stream', (e, req) => streamAI(e.sender, req));
   handle('ai:cancel', (e, reqId) => { const c = running.get(reqId); if (c) c.abort(); return !!c; });
 
-  handle('projects:list', () => {
-    fs.mkdirSync(PROJECTS(), { recursive: true });
-    return fs.readdirSync(PROJECTS()).filter(f => f.endsWith('.json')).map(f => {
-      const p = readJSON(path.join(PROJECTS(), f), null);
-      return p && { id: p.id, title: p.title, type: p.brief && p.brief.type, updatedAt: p.updatedAt, createdAt: p.createdAt,
-        words: (String(p.content || '').match(/\S+/g) || []).length, preview: String(p.content || '').slice(0, 220) };
-    }).filter(Boolean).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-  });
-  handle('projects:load', (e, id) => { if (!SAFE_ID.test(id)) throw new Error('Bad id'); const p = readJSON(path.join(PROJECTS(), id + '.json'), null); aiApps.loaded(id); return p; });
+  handle('projects:list', () => projectRows());
+  handle('projects:load', (e, id) => { const p = readProject(id); aiApps.loaded(id); return p; });
   handle('projects:save', (e, proj) => {
     if (!proj || !SAFE_ID.test(proj.id)) throw new Error('Bad project');
     writeJSON(path.join(PROJECTS(), proj.id + '.json'), aiApps.saving(proj)); // with any draft that arrived since the window read it
     return true;
   });
   handle('projects:addRun', (e, id, run) => aiApps.addRun(String(id), run));
-  handle('projects:delete', (e, id) => { if (!SAFE_ID.test(id)) throw new Error('Bad id'); fs.rmSync(path.join(PROJECTS(), id + '.json'), { force: true }); return true; });
+  /** A sound that arrives after the user left its script: only the choice for that cue is written, into the file as it is now. */
+  handle('projects:setOverride', (e, id, key, sound) => {
+    if (typeof key !== 'string' || (sound !== null && typeof sound !== 'string')) throw new Error('Bad sound choice');
+    const p = readProject(id);
+    if (!p) return false; // deleted since
+    const sfxOverrides = { ...p.sfxOverrides, [key]: sound };
+    if (sound === null) delete sfxOverrides[key];
+    writeJSON(projectFile(id), { ...p, sfxOverrides });
+    return true;
+  });
+  handle('projects:delete', (e, id) => { fs.rmSync(projectFile(id), { force: true }); return true; });
 
   handle('file:import', async () => {
     const r = await dialog.showOpenDialog(win, { title: 'Import script', properties: ['openFile'],
@@ -955,6 +1062,7 @@ function registerIPC() {
     if (fs.statSync(f).size > 10 * 1024 * 1024) throw new Error('File is larger than 10 MB.');
     return { name: path.basename(f), ext: path.extname(f).slice(1).toLowerCase(), content: F.decode(fs.readFileSync(f)) };
   });
+  const written = new Set(); // what Scripty itself just wrote for the user: the window cannot have any other place opened
   handle('file:export', async (e, { format, name, content }) => {
     const filters = { txt: 'Plain text', md: 'Markdown', fountain: 'Fountain screenplay', html: 'Web page', pdf: 'PDF', srt: 'Subtitles (SRT)', json: 'Scripty project' };
     const safeName = String(name || 'script').replace(/[<>:"/\\|?*\x00-\x1f]+/g, '').trim() || 'script';
@@ -969,14 +1077,15 @@ function registerIPC() {
         fs.writeFileSync(r.filePath, await pw.webContents.printToPDF({ printBackground: true, pageSize: 'Letter', margins: { marginType: 'default' } }));
       } finally { pw.destroy(); fs.rm(page, { force: true, maxRetries: 5 }, () => {}); } // a scanner holding it must not turn a finished PDF into a failure
     } else fs.writeFileSync(r.filePath, content, 'utf8');
+    written.add(r.filePath);
     return r.filePath;
   });
-  handle('file:reveal', (e, p) => { if (typeof p === 'string' && fs.existsSync(p)) shell.showItemInFolder(p); });
+  handle('file:reveal', (e, p) => { if (written.has(p) && fs.existsSync(p)) shell.showItemInFolder(p); });
 
   // library.json can be edited by hand: a file name is only ever a plain name inside the sound folder.
   const isSfxFile = f => typeof f === 'string' && /^[\w-]+\.[a-z0-9]{2,5}$/i.test(f);
   const sfxPath = (f, sub) => { if (!isSfxFile(f)) throw new Error('Bad sound file name.'); return path.join(SFX_DIR(), sub || '', f); };
-  const sfxLib = () => readJSON(SFX_INDEX(), []).map(s => (isSfxFile(s.file) ? { ...s, path: sfxPath(s.file) } : s));
+  const sfxLib = () => readLib().map(s => (isSfxFile(s.file) ? { ...s, path: sfxPath(s.file) } : s));
   handle('sfx:list', () => sfxLib());
   // Every stored sound is a WAV the renderer made (it has the decoders); W.check refuses anything else before it touches the disk.
   const writeWav = (id, wav, limit) => {
@@ -985,7 +1094,7 @@ function registerIPC() {
     if (!SAFE_ID.test(id)) throw new Error('Bad sound id.');
     fs.mkdirSync(SFX_DIR(), { recursive: true });
     const to = path.join(SFX_DIR(), id + '.wav');
-    fs.writeFileSync(to + '.tmp', wav);
+    fs.writeFileSync(to + '.tmp', wav, { flush: true });
     return { file: id + '.wav', commit: () => fs.renameSync(to + '.tmp', to) };
   };
   const storeWav = (id, wav, limit) => { const w = writeWav(id, wav, limit); w.commit(); return w.file; };
@@ -997,7 +1106,7 @@ function registerIPC() {
     return (r.canceled ? [] : r.filePaths).map(f => { const token = crypto.randomUUID(); picked.set(token, f); return { token, name: path.basename(f), size: fs.statSync(f).size }; });
   });
   handle('sfx:read', async (e, ref) => {
-    const s = !picked.has(ref) && readJSON(SFX_INDEX(), []).find(x => x.id === ref && x.file);
+    const s = !picked.has(ref) && readLib().find(x => x.id === ref && x.file);
     if (!picked.has(ref) && !s) throw new Error('Unknown sound.');
     const kept = s && isSfxFile(s.original) && sfxPath(s.original, 'originals'); // remake a sound from what the user gave us, not from an earlier copy
     const f = kept && fs.existsSync(kept) ? kept : s ? sfxPath(s.file) : picked.get(ref);
@@ -1007,37 +1116,37 @@ function registerIPC() {
   handle('sfx:save', (e, token, wav, music) => {
     const from = picked.get(token);
     if (!from) throw new Error('Unknown sound.');
-    const id = crypto.randomUUID(), file = storeWav(id, wav), lib = readJSON(SFX_INDEX(), []);
+    const lib = readLib(), id = crypto.randomUUID(), file = storeWav(id, wav); // the library first: refused, it leaves no sound behind that nothing lists
     const name = path.basename(from, path.extname(from)).replace(/[_\-]+/g, ' ').trim();
     lib.push({ id, name, file, opt: 2, volume: 1, keywords: name.toLowerCase().split(/[^a-z0-9]+/).filter(w => w.length > 2), ...(music === true ? { music: true } : {}) });
-    writeJSON(SFX_INDEX(), lib);
+    writeLib(lib);
     picked.delete(token);
     return sfxLib();
   });
   /** A file from an older version becomes a WAV; the original moves to sfx/originals. No WAV means it cannot be converted: remember that, so it is tried once. */
   handle('sfx:replace', (e, id, wav) => {
-    const lib = readJSON(SFX_INDEX(), []), s = lib.find(x => x.id === id && x.file && x.opt !== 2 && x.opt !== -1);
+    const lib = readLib(), s = lib.find(x => x.id === id && x.file && x.opt !== 2 && x.opt !== -1);
     if (!s) return sfxLib();
     if (!wav) s.opt = -1;
     else {
       const from = sfxPath(s.file), next = writeWav(s.id, wav), has = isSfxFile(s.original) && fs.existsSync(sfxPath(s.original, 'originals'));
       if (!has) {
         s.original = fs.existsSync(sfxPath(s.file, 'originals')) ? crypto.randomUUID() + path.extname(s.file) : s.file;
-        writeJSON(SFX_INDEX(), lib); // first note where it will go: if the power fails in between, it is still found
+        writeLib(lib); // first note where it will go: if the power fails in between, it is still found
         fs.mkdirSync(path.join(SFX_DIR(), 'originals'), { recursive: true });
         fs.renameSync(from, sfxPath(s.original, 'originals'));
       }
       next.commit();
       Object.assign(s, { file: next.file, opt: 2 });
     }
-    writeJSON(SFX_INDEX(), lib);
+    writeLib(lib);
     return sfxLib();
   });
   handle('sfx:addGenerated', (e, recipe, prompt) => {
     const r = K.sanitizeRecipe(recipe); // never trust the renderer's copy of an AI reply
-    const lib = readJSON(SFX_INDEX(), []);
+    const lib = readLib();
     lib.push({ id: crypto.randomUUID(), name: r.name, volume: 1, keywords: r.keywords, recipe: r, ai: true, prompt: String(prompt || '').slice(0, 300) });
-    writeJSON(SFX_INDEX(), lib);
+    writeLib(lib);
     return sfxLib();
   });
   // Online clips. The renderer names clips by id, and only ids from our own search results exist: it can never supply an address.
@@ -1055,7 +1164,7 @@ function registerIPC() {
   handle('scripts:get', (e, id) => ScriptSearch.get(id, wikiFetch));
   handle('clips:get', (e, id) => C.download(clipOf(id).url, fetch)); // kept in memory only; nothing is stored until it is a WAV
   handle('clips:add', (e, id, wav, label, waiting) => {
-    const c = clipOf(id), lib = readJSON(SFX_INDEX(), []);
+    const c = clipOf(id), lib = readLib();
     let s = lib.find(x => x.source && x.source.id === c.id);
     if (!s) {
       s = { id: crypto.randomUUID(), name: c.title.replace(/\.(wav|mp3|aiff?|flac|ogg|m4a)$/i, ''), opt: 2, volume: 1,
@@ -1063,8 +1172,8 @@ function registerIPC() {
         source: { id: c.id, title: c.title, creator: c.creator, license: c.license, licenseName: c.licenseName, licenseUrl: c.licenseUrl, page: c.page, credit: c.credit } };
       s.file = storeWav(s.id, wav, 55 * 1024 * 1024); // three minutes of stereo
       lib.push(s);
-      writeJSON(SFX_INDEX(), lib);
-    } else if (s.waiting && waiting !== true) { delete s.waiting; writeJSON(SFX_INDEX(), lib); } // chosen by hand after all
+      writeLib(lib);
+    } else if (s.waiting && waiting !== true) { delete s.waiting; writeLib(lib); } // chosen by hand after all
     return { id: s.id, lib: sfxLib() };
   });
   // Takes: several sounds for one cue. A made one waits for the user to hear and keep it; until then nothing plays it.
@@ -1073,17 +1182,17 @@ function registerIPC() {
   handle('takes:make', (e, pack, text, seconds) => maker.make(pack === 'music' ? 'music' : 'sounds', str(text, 600), Number(seconds)).then(r => r.data));
   handle('takes:store', (e, wav, o) => {
     o = o && typeof o === 'object' ? o : {};
-    const id = crypto.randomUUID(), lib = readJSON(SFX_INDEX(), []), pool = K.poolKey(o.pool), music = o.music === true, name = str(o.name, 80).trim() || (music ? 'Music' : 'Sound');
+    const id = crypto.randomUUID(), lib = readLib(), pool = K.poolKey(o.pool), music = o.music === true, name = str(o.name, 80).trim() || (music ? 'Music' : 'Sound');
     if (!music && !pool) throw new Error('Which cue is this sound for?');
     lib.push({ id, name, file: storeWav(id, wav, 60 * 1024 * 1024), opt: 2, volume: 1, keywords: music ? [] : [pool], made: o.made === 'elevenlabs' ? 'elevenlabs' : 'pc', prompt: str(o.prompt, 600),
       checks: (Array.isArray(o.checks) ? o.checks : []).slice(0, 8).map(x => str(x, 60)), ...(music ? { music: true } : { pool, waiting: true }) });
-    writeJSON(SFX_INDEX(), lib);
+    writeLib(lib);
     return { id, lib: sfxLib() };
   });
   handle('takes:keep', (e, ids) => {
-    const want = new Set((Array.isArray(ids) ? ids : []).map(String)), lib = readJSON(SFX_INDEX(), []);
+    const want = new Set((Array.isArray(ids) ? ids : []).map(String)), lib = readLib();
     for (const s of lib) if (want.has(s.id)) delete s.waiting;
-    writeJSON(SFX_INDEX(), lib);
+    writeLib(lib);
     return sfxLib();
   });
   handle('packs:status', () => packs.status());
@@ -1097,24 +1206,24 @@ function registerIPC() {
   handle('hear:start', () => earStart());
   handle('hear:stop', () => earStop());
   ipcMain.on('hear:audio', (e, samples, t) => { if (ear && samples instanceof Float32Array && samples.length <= 16000) ear.p.postMessage({ type: 'audio', samples, t: Number(t) }); });
-  if (SMOKE) handle('smoke:wav', (e, wav) => { const id = crypto.randomUUID(), lib = readJSON(SFX_INDEX(), []); lib.push({ id, name: 'Routing test tone', file: storeWav(id, wav), opt: 2, volume: 1, keywords: ['routing test tone'] }); writeJSON(SFX_INDEX(), lib); return sfxLib(); });
+  if (SMOKE) handle('smoke:wav', (e, wav) => { const id = crypto.randomUUID(), lib = readLib(); lib.push({ id, name: 'Routing test tone', file: storeWav(id, wav), opt: 2, volume: 1, keywords: ['routing test tone'] }); writeLib(lib); return sfxLib(); });
   handle('hotkeys:set', (e, hk) => applyHotkeys(hk));
   handle('sfx:update', (e, entry) => {
-    const lib = readJSON(SFX_INDEX(), []);
+    const lib = readLib();
     const i = lib.findIndex(s => s.id === entry.id);
     if (i >= 0) {
       lib[i] = { ...lib[i], name: String(entry.name || lib[i].name), volume: Number(entry.volume) || 1,
         keywords: (entry.keywords || []).map(k => String(k).toLowerCase().trim()).filter(Boolean) };
-      writeJSON(SFX_INDEX(), lib);
+      writeLib(lib);
     }
     return sfxLib();
   });
   handle('sfx:remove', (e, id) => {
-    const lib = readJSON(SFX_INDEX(), []);
+    const lib = readLib();
     const s = lib.find(x => x.id === id);
     if (s && isSfxFile(s.file)) fs.rmSync(sfxPath(s.file), { force: true });
     if (s && isSfxFile(s.original)) fs.rmSync(sfxPath(s.original, 'originals'), { force: true });
-    writeJSON(SFX_INDEX(), lib.filter(x => x.id !== id));
+    writeLib(lib.filter(x => x.id !== id));
     return sfxLib();
   });
 
@@ -1130,12 +1239,12 @@ function registerIPC() {
   handle('phrases:list', () => readPhrases().map(Ph.cleanSet).filter(Boolean));
   handle('phrases:add', (e, sets) => { if (!Array.isArray(sets)) throw new Error('Bad phrases'); const l = readPhrases(), add = Ph.newSets(l, sets); if (add.length) writeList(PHRASES(), [...add, ...l]); return true; }); // what is there stays as it is, even what this version does not know
   handle('phrases:remove', (e, id) => { writeList(PHRASES(), readPhrases().filter(s => !s || s.id !== id)); return true; });
-  handle('lab:get', () => readJSON(LAB(), {}));
+  handle('lab:get', () => readSettings(LAB()));
   handle('lab:set', (e, patch) => {
-    const lab = readJSON(LAB(), {});
+    const lab = readSettings(LAB());
     for (const k of LAB_KEYS) if (patch && k in patch) lab[k] = patch[k];
     if (JSON.stringify(lab).length > 50000) throw new Error('Lab settings too large');
-    writeJSON(LAB(), lab);
+    writeSettings(LAB(), lab);
     return lab;
   });
   handle('lab:hardware', () => probeHardware());
@@ -1160,7 +1269,7 @@ function registerIPC() {
     return ex;
   });
   handle('lab:removeExample', (e, id) => { writeExamples(id === '*' ? [] : readExamples().filter(x => x.id !== id)); return true; });
-  handle('lab:exportKit', (e, o) => exportKit(o));
+  handle('lab:exportKit', (e, o) => { const r = exportKit(o); written.add(r.dir); return r; });
 
   // ---------- Remote Link ----------
   handle('route:status', () => routing.status());
@@ -1173,7 +1282,6 @@ function registerIPC() {
   handle('route:pairClose', async () => { await routing.pairClose(); return routing.status(); });
   handle('route:pairCopy', () => { copyText(routing.pairLink()); return routing.status(); });
   // Links to other Scriptys: the window passes ids, codes and text it shows. Addresses and keys stay here.
-  handle('rx:status', () => routeLink.status());
   handle('rx:ready', () => { routeLink.start(); return routeLink.status(); });
   handle('rx:find', () => routeLink.find());
   handle('rx:paste', async () => {
@@ -1195,7 +1303,6 @@ function registerIPC() {
   handle('voice:status', () => voiceStatus());
   handle('voice:setKey', (e, key) => {
     key = str(key, 500).trim();
-    if (key && !safeStorage.isEncryptionAvailable()) throw new Error('This PC cannot encrypt the key, so Scripty does not keep it.');
     if (key) config.keys.elevenlabs = encKey(key); else delete config.keys.elevenlabs;
     saveConfig();
     return voiceStatus();
@@ -1263,8 +1370,10 @@ else {
     Menu.setApplicationMenu(null);
     registerIPC();
     createWindow();
+    if (unread.has(CONFIG())) dialog.showMessageBox(win, { type: 'warning', noLink: true, message: 'Scripty could not read its settings', detail: 'It started with the usual ones, without your keys and linked devices. Your scripts and sounds are not affected. Before anything new is saved, the file is kept as config.json.bad-(number) in the data folder.' });
     if (config.remote.enabled && !SMOKE) startRemote();
     routing.sync();
+    if (!SMOKE && process.env.LOCALAPPDATA) createTether({ dir: process.env.DENWRIGHT_TETHER_DIR || path.join(process.env.LOCALAPPDATA, 'Denwright', 'tether'), routing }).start();
     aiApps.sync();
   });
   app.on('before-quit', () => { quitting = true; if (remote) remote.stop(); });

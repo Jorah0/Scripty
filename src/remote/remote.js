@@ -12,6 +12,7 @@ let token = store.get('scripty.token');
 let tab = store.get('scripty.tab') || 'control';
 let playHere = store.get('scripty.playHere') === '1';
 let st = {}, es = null, lastContent = null;
+const CUT = 'The rest of this script is only on the desktop.'; // st.cut: a very long script is not sent whole
 
 // ---------- helpers ----------
 let toastTimer;
@@ -83,9 +84,9 @@ function showUpdate(s) {
   $('#upd').classList.remove('hidden');
   $('#upd-msg').textContent = s.message || '';
   $('#upd-bar').style.width = Math.max(0, Math.min(100, s.percent || 0)) + '%';
-  const finished = ['error', 'current', 'done'].includes(s.state);
+  const closable = ['error', 'current', 'done', 'permission', 'confirm'].includes(s.state); // the last two wait for the user, who may say no: the next step opens this again
   $('#upd-title').textContent = s.state === 'done' ? 'Scripty Remote updated' : s.state === 'error' ? 'Update didn’t finish' : s.state === 'current' ? 'Already up to date' : 'Updating Scripty Remote';
-  $('#upd-close').classList.toggle('hidden', !finished);
+  $('#upd-close').classList.toggle('hidden', !closable);
   if (s.state === 'done') setTimeout(() => $('#upd').classList.add('hidden'), 3500);
 }
 window.onAppUpdate = showUpdate; // called by the Android app with progress
@@ -180,7 +181,8 @@ function update() {
     $('#s-lib-card').classList.toggle('hidden', !(st.library || []).length);
     set('s-lib', (st.library || []).map(s => '<button class="snd" data-desk-sound="' + esc(s.id) + '"><span class="pl">▶</span><span><b>' + esc(s.name) + '</b></span></button>').join(''));
   }
-  if (tab === 'script' && st.content !== lastContent) { lastContent = st.content; set('sc-text', renderScript(st.content || '')); }
+  const shown = (st.content || '') + (st.cut ? '\n' + CUT : '');
+  if (tab === 'script' && shown !== lastContent) { lastContent = shown; set('sc-text', renderScript(st.content || '') + (st.cut ? '<div class="muted">' + CUT + '</div>' : '')); }
   if (tab === 'assist') {
     const a = $('#a-actions'); if (a && !a.children.length && st.assist) a.innerHTML = st.assist.map(x => '<button class="btn" data-cmd="assist" data-k="' + esc(x.k) + '">' + esc(x.label) + '</button>').join('');
     const t = $('#a-tools'); if (t && !t.children.length && st.tools) t.innerHTML = st.tools.map(x => '<button class="btn" data-cmd="tool" data-k="' + esc(x.k) + '">' + esc(x.label) + '</button>').join('');
@@ -223,18 +225,19 @@ const lp = { playing: false, pos: 0, last: 0, speed: 40 };
 function openLocalPrompter() {
   const text = (st.content || '').replace(/\[(SFX|SOUND|FX|MUSIC|AMBIENCE|AMBIENT|PAUSE|BEAT|BREATH)\b[^\]]*\]/gi, '').replace(/^#+\s*/gm, '');
   if (!text.trim()) return toast('The script is empty.');
-  $('#pr-text').textContent = text;
+  $('#pr-text').textContent = text + (st.cut ? '\n\n(' + CUT + ')' : '');
   $('#prompter').classList.remove('hidden');
   $('#pr-scroll').scrollTop = 0; lp.pos = 0;
 }
 function toggleLocalPrompter() {
   lp.playing = !lp.playing;
   $('#pr-play').textContent = lp.playing ? 'Pause' : 'Start';
+  if (app() && app().keepAwake) app().keepAwake(lp.playing); // nobody touches the phone while reading. Older apps do not have it, and a browser allows it only over https.
   if (!lp.playing) return;
   const sc = $('#pr-scroll'); lp.pos = sc.scrollTop; lp.last = performance.now();
   const step = now => {
     if (!lp.playing) return;
-    lp.pos += lp.speed * (now - lp.last) / 1000; lp.last = now; sc.scrollTop = lp.pos;
+    lp.pos += lp.speed * Math.min(now - lp.last, 100) / 1000; lp.last = now; sc.scrollTop = lp.pos; // no frames while the page is hidden: do not jump over the whole absence
     if (sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 2) return toggleLocalPrompter();
     requestAnimationFrame(step);
   };

@@ -121,10 +121,12 @@
       const u = new URL(API);
       u.search = new URLSearchParams({ q, license: o && o.noCredit ? 'cc0,pdm' : 'cc0,pdm,by', source: 'freesound', mature: 'false', page_size: '20' });
       let res, json;
-      try { res = await fetchFn(u.href, { signal: AbortSignal.timeout(15000) }); } catch { throw new Error('Could not reach the sound library. Check your internet connection.'); }
-      if (res.status === 429) throw new Error('The sound library is busy (too many searches). Try again in a minute.');
-      if (!res.ok) throw new Error('The sound library answered with an error (' + res.status + '). Try again later.');
-      try { json = await res.json(); } catch { throw new Error('The sound library sent an answer Scripty could not read.'); }
+      try {
+        try { res = await fetchFn(u.href, { signal: AbortSignal.timeout(15000) }); } catch { throw new Error('Could not reach the sound library. Check your internet connection.'); }
+        if (res.status === 429) throw new Error('The sound library is busy (too many searches). Try again in a minute.');
+        if (!res.ok) throw new Error('The sound library answered with an error (' + res.status + '). Try again later.');
+        try { json = await res.json(); } catch { throw new Error('The sound library sent an answer Scripty could not read.'); }
+      } catch (e) { if (out.size) break; throw e; } // a broader search that fails does not take away what a closer one found
       for (const c of parseResults(json)) if (!out.has(c.id)) out.set(c.id, c);
       if (out.size >= ENOUGH) break;
     }

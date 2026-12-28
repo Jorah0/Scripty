@@ -96,7 +96,7 @@ async function makeSet(o, m, b) {
     }, run.reqId, how);
   } catch (e) { failed = cleanErr(e); }
   ph.run = null;
-  const cut = run.stopped || !!failed || ['length', 'refusal'].includes(how.ended), said = Ph.parse(text || run.text, 40, cut, emote);
+  const cut = run.stopped || !!failed || endedEarly(how.ended), said = Ph.parse(text || run.text, 40, cut, emote);
   const set = Ph.cleanSet({ ...run, lines: fresh(text || run.text, cut) }); // what was written before a stop or an error is kept too
   if (set) ph.sets = Ph.addSets(ph.sets, [set]);
   if (failed) toast(failed, 'err');
@@ -107,16 +107,19 @@ async function makeSet(o, m, b) {
 }
 const phSetOf = el => ph.sets.find(s => s.id === el.closest('[data-set]').dataset.set);
 /** "Said by" in front, if a script can read it as a speaker: anything else would be read aloud. An emote goes in (parentheses), which the reader skips;
-    brackets of its own are taken out: the reader takes one pair inside a direction, not more. */
+    brackets of its own are taken out: the reader takes one pair inside a direction, not more. Without a speaker, a phrase that would itself be taken
+    for a name, a heading or a note (KNEEL. or "Listen: you are mine.") gets the name the reader uses for lines nobody says. */
 const spoken = (s, line) => {
   const by = s.by.toUpperCase(); line = s.mode === 'emote' ? '(' + line.replace(/[()（）]/g, '') + ')' : line;
-  return by && Object.keys(K.analyzeScript(by + ': x', 150).speakers).length === 1 ? by + ': ' + line : line;
+  if (by && Object.keys(K.analyzeScript(by + ': x', 150).speakers).length === 1) return by + ': ' + line;
+  return K.isName(line) || K.speakerOf(line) || K.isHeading(line) || K.isLabel(line) || K.isNoteLine(line) ? 'NARRATOR: ' + line : line;
 };
 /** On a line of its own after the cursor's; a selection is never replaced and a line never split. */
 function insertPhrase(s, line) {
   const ed = editor(), was = ed.selectionEnd, end = ed.value.indexOf('\n', was), at = end < 0 ? ed.value.length : end, before = ed.value.slice(0, at), after = ed.value.slice(at);
   const snapId = replaceRange(at, at, (before && !before.endsWith('\n') ? '\n' : '') + spoken(s, line) + (after.startsWith('\n') ? '' : '\n'), 'Before phrase');
   const undo = undoFor(snapId), proj = state.project;
+  if (s.ai.startsWith(pname('chatgpt'))) notePlanText('chatgpt'); // a stored set knows its writer only by this label
   toast('Added to the script', 'ok', { label: 'Undo', fn: () => { undo(); if (state.project === proj) ed.setSelectionRange(was, was); } });
 }
 const saveForms = () => { state.settings.phraseForms = ph.mine.map(f => ({ ...f })); saveSettings(); };
@@ -169,7 +172,7 @@ Object.assign(ACTIONS, {
 async function phrasesCheck() {
   const errs = [], ok = (c, m) => { if (!c) errs.push(m); };
   const keep = { call: callAI, text: editor().value, set: state.settings.phrases, forms: state.settings.phraseForms, engine: JSON.parse(JSON.stringify(state.settings.engine)), ready: state.providers.ollama.ready, toasts: $('#toasts').innerHTML, snaps: [...state.project.snapshots], cancel: cancelPhrase, save: savePhrases };
-  const asked = [], click = s => $(s).click(), until = async f => { for (let i = 0; i < 100 && !f(); i++) await sleep(20); return f(); };
+  const asked = [], click = s => $(s).click(), remove = () => { $('#toasts').innerHTML = ''; click('[data-action="ph-rm"]'); return until(() => /Set deleted/.test($('#toasts').textContent)); }; // said once it is gone from the file too
   let reply = '', copied = '', hold = null;
   try {
     Object.assign(state.settings.engine, { mode: 'single', single: { provider: 'ollama', model: 'm' } }); state.providers.ollama.ready = true; state.settings.phrases = { kind: 'constructor', level: 9, forms: 'x' }; state.settings.phraseForms = [{ name: {} }, 'junk'];
@@ -191,7 +194,10 @@ async function phrasesCheck() {
     ed.value = 'Hello there\nTwo'; ed.setSelectionRange(2, 2); click('[data-action="ph-insert"]'); ok(ed.value === 'Hello there\nPathetic, really.\nTwo', 'a line is not split: ' + ed.value); $('#toasts .toast:last-child button').click(); ok(ed.value === 'Hello there\nTwo' && ed.selectionEnd === 2, 'Undo puts the cursor back too: ' + ed.selectionEnd);
     setEditorMode('perform'); click('[data-action="ph-insert"]'); $$('[data-action="ph-insert"]')[2].click(); ok(ed.value === 'Hello there\nPathetic, really.\nIs that all you have?\nTwo', 'in Perform the next one follows the last: ' + ed.value); setEditorMode('edit');
     $('[data-action="ph-insert"]').dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 2 })); ok(ed.value.split('Pathetic').length === 2, 'a double click adds it once');
-    ok(spoken({ by: 'Sam' }, 'Hi.') === 'SAM: Hi.' && spoken({ by: 'a strict teacher, female' }, 'Hi.') === 'Hi.' && spoken({ by: 'José' }, 'Hi.') === 'JOSÉ: Hi.' && spoken({ by: '' }, 'Hi.') === 'Hi.', 'a label a script cannot read as a speaker is left out'); ed.value = 'One\nTwo';
+    ok(spoken({ by: 'Sam' }, 'Hi.') === 'SAM: Hi.' && spoken({ by: 'a strict teacher, female' }, 'Hi.') === 'Hi.' && spoken({ by: 'José' }, 'Hi.') === 'JOSÉ: Hi.' && spoken({ by: '' }, 'Hi.') === 'Hi.', 'a label a script cannot read as a speaker is left out');
+    for (const [l, n] of [['KNEEL.', 1], ['OBEY ME', 2], ['Listen: you are mine.', 4], ['Note: you are mine.', 4]]) for (const who of ['', 'a strict teacher, female']) { const a = K.analyzeScript('ALEX: Come here.\n' + spoken({ by: who }, l) + '\nAnd stay.', 150); ok(a.spokenWords === 4 + n && Object.keys(a.speakers).sort().join() === 'ALEX,NARRATOR', 'a phrase is not taken for a name or a note: ' + l + ' ' + JSON.stringify([a.spokenWords, a.speakers])); }
+    { const was = state.project.planText, plan = ai => { state.project.planText = false; insertPhrase({ by: '', mode: 'say', ai }, 'Hi.'); return state.project.planText; }; ok(plan('ChatGPT plan · gpt-x') === true && plan('ChatGPT API · gpt-x') === false, 'a phrase written on the plan marks the script, one from the API does not'); state.project.planText = was; }
+    ed.value = 'One\nTwo';
     by.focus(); replaceRange(0, 3, 'X'); ok(ed.value === 'X\nTwo' && by.value === 'Sam', 'a change to the script never lands in a field of another page: ' + JSON.stringify([ed.value, by.value]));
     // the next one: newest first, with the speaker and without repeats
     reply = 'New line one.\nNew line two.'; document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true })); await until(() => ph.sets.length === 2 && !ph.batch);
@@ -201,13 +207,13 @@ async function phrasesCheck() {
     const q = $('#ph-q'), search = v => { q.value = v; q.dispatchEvent(new Event('input')); return $$('#phrases-list .ph-set').length; }; ok(search('PATHETIC') === 1 && search('') === 2, 'search');
     click('[data-k="kind"][data-v="praise"]'); reply = 'Third.\n'; $$('[data-action="ph-more"]')[1].click(); await until(() => ph.sets.length === 3 && !ph.batch); ok(asked.length === 3 && /talks down/.test(asked[2].user) && ph.o.kinds.join() === 'degrade,praise' && ph.sets[0].kind === 'degrade', 'More repeats that set, only it, and leaves the form alone'); click('[data-k="kind"][data-v="degrade"]');
     $('[data-action="ph-rm"]').dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 2 })); await sleep(50); ok(ph.sets.length === 3, 'the second click of a double click deletes nothing');
-    search('pathetic'); reply = 'Seen at once.\n'; click('#ph-go'); await until(() => ph.sets.length === 4 && !ph.batch); ok(!q.value && $('#phrases-list .ph-line').textContent === 'Seen at once.', 'a search does not hide what is made'); click('[data-action="ph-rm"]'); await until(() => ph.sets.length === 3); asked.pop();
-    const gone = ph.sets[0].id; click('[data-action="ph-rm"]'); await until(() => ph.sets.length === 2); await sleep(50); ok(!(await api.phraseList()).some(s => s.id === gone), 'deleted'); $('#toasts .toast:last-child button').click(); await sleep(80); ok((await api.phraseList())[0].id === gone && ph.sets[0].id === gone, 'and Undo brings it back');
+    search('pathetic'); reply = 'Seen at once.\n'; click('#ph-go'); await until(() => ph.sets.length === 4 && !ph.batch); ok(!q.value && $('#phrases-list .ph-line').textContent === 'Seen at once.', 'a search does not hide what is made'); await remove(); asked.pop();
+    const gone = ph.sets[0].id; await remove(); ok(ph.sets.length === 2 && !(await api.phraseList()).some(s => s.id === gone), 'deleted'); $('#toasts .toast:last-child button').click(); await sleep(80); ok((await api.phraseList())[0].id === gone && ph.sets[0].id === gone, 'and Undo brings it back');
     // Stop keeps whole phrases only; a failure keeps what came and is said
     { let go, cancelled = ''; hold = new Promise(r => { go = r; }); cancelPhrase = id => { cancelled = id; go(); }; reply = 'Whole one.\nHalf of'; click('#ph-go'); await until(() => ph.run && ph.run.lines.length); ok($('#ph-live .ph-line').textContent === 'Whole one.' && /Stop/.test($('#ph-go').textContent), 'shown while it is written');
       await setView('studio'); await setView('phrases'); ok(/Stop/.test($('#ph-go').textContent) && !!$('#ph-live .ph-line'), 'also after looking elsewhere'); click('#ph-go'); await until(() => !ph.batch); cancelPhrase = keep.cancel; hold = null; ok(cancelled === asked[3].id && ph.sets[0].lines.join() === 'Whole one.', 'Stop: ' + JSON.stringify(ph.sets[0])); }
     callAI = async (m, s, u, f) => { f('Kept one.\nLost ha'); throw new Error('no connection'); }; $('#toasts').innerHTML = ''; click('#ph-go'); await until(() => !ph.batch && /no connection/.test($('#toasts').textContent)); ok(ph.sets[0].lines.join() === 'Kept one.' && /Generate/.test($('#ph-go').textContent), 'an error: ' + $('#toasts').textContent);
-    for (const ended of ['length', 'refusal', '']) { callAI = async (m, s, u, f, id, o) => { o.ended = ended; return 'Complete ' + ended + '.\nHalf of'; }; const id = ph.sets[0].id; click('#ph-go'); await until(() => ph.sets[0].id !== id && !ph.batch); ok(ph.sets[0].lines.length === (ended ? 1 : 2), 'a reply cut by ' + ended + ': ' + ph.sets[0].lines); const s = ph.sets[0].id; click('[data-action="ph-rm"]'); await until(() => ph.sets[0].id !== s); await sleep(50); }
+    for (const ended of ['length', 'refusal', 'cut', '']) { callAI = async (m, s, u, f, id, o) => { o.ended = ended; return 'Complete ' + ended + '.\nHalf of'; }; const id = ph.sets[0].id; click('#ph-go'); await until(() => ph.sets[0].id !== id && !ph.batch); ok(ph.sets[0].lines.length === (ended ? 1 : 2), 'a reply cut by ' + ended + ': ' + ph.sets[0].lines); await remove(); }
     { const n = ph.sets.length; callAI = async () => '```\n'; $('#toasts').innerHTML = ''; click('#ph-go'); await until(() => /No phrases/.test($('#toasts').textContent)); ok(ph.sets.length === n && /No phrases/.test($('#toasts').textContent), 'an empty reply is no set'); }
     { let n = 0; callAI = async () => { n++; return 'x'; }; click('[data-k="kind"][data-v="custom"]'); click('[data-k="kind"][data-v="praise"]'); const c = $('#ph-custom'); ok(!c.classList.contains('hidden') && document.activeElement === c, 'your own kind is typed'); click('#ph-go'); await sleep(30); ok(!n && !ph.batch, 'and asked for before anything is sent');
       c.value = 'smug'; c.dispatchEvent(new Event('input')); click('#ph-go'); await until(() => n && !ph.batch); ok(n === 1 && /^smug/.test($('#phrases-list .ph-head b').textContent), 'control: with it, it is'); state.providers.ollama.ready = false; $('#toasts').innerHTML = ''; click('#ph-go'); await sleep(30); ok(n === 1 && !!$('#toasts').textContent, 'an AI that is not set up is said'); state.providers.ollama.ready = true; }

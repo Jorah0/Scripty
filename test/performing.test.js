@@ -52,6 +52,19 @@ test('following: a last word that was misheard or missed does not hold the readi
   assert.equal(F.over(3, 4, 0, 60000, true), false, 'a pause for effect before a sound'); assert.equal(F.over(3, 4, 0, 2500, false), true, 'no sound follows: go on');
   assert.equal(F.over(1, 4, 3, 60000, false), false, 'too far from the end'); assert.equal(F.over(4, 4, 0, 0, true), true); f.seek(0); assert.equal(f.stray, 0);
 });
+test('following: a script that ends in a sound does not wait for ever for a last word that was not heard', () => {
+  assert.equal(F.over(3, 4, 0, 2500, true, true), false, 'a pause for effect before the last sound is still one'); assert.equal(F.over(3, 4, 0, 8000, true, true), true, 'no later word can come: go on');
+  assert.equal(F.over(3, 4, 0, 60000, true, false), false, 'more is spoken after the sound: wait'); assert.equal(F.over(1, 4, 0, 60000, true, true), false, 'too far from the end'); assert.equal(F.over(3, 4, 1, 700, true, true), true, 'something was heard there');
+});
+test('following: each different word is compared once, and the places stay as they were tuned', () => {
+  const f = F.createFollower([...SCRIPT, ...SCRIPT]), places = []; f.seek(0); // the list comes from the version that was tuned on audio; j: a jump, ~: a word that fitted nowhere
+  for (const [i, w] of 'good evening and wellcome to the light house to night the storm was close come sit by the fires I will brush the microphones slowly there are twelve steps there are twelve stops down good evening um and welcome I will pour the tee first then'.split(' ').entries()) { const r = f.hear(i, w); places.push(f.k + (r && r.jump ? 'j' : '') + (f.stray ? '~' : '')); }
+  assert.equal(places.join(' '), '-1 0 1 2 3 4 5 5~ 5~ 5~ 7 8 9 9~ 11 13 13~ 16 17 18 18~ 22 22~ 24 32 33 33~ 39 40 41 41~ 41~ 41~ 41 42 42~ 42~ 42~ 42~ 58j 58~ 58~ 58~ 60 60~ 60~');
+  const long = Array.from({ length: 200 }, () => SCRIPT).flat(), kinds = new Set(long.map(F.norm)).size, g = F.createFollower(long), real = String.prototype.startsWith; let n = 0; g.seek(0);
+  String.prototype.startsWith = function (...a) { n++; return real.apply(this, a); }; // alike() asks it for every pair of longer words
+  try { g.hear(1, 'lighthouses and'); } finally { String.prototype.startsWith = real; }
+  assert.ok(n > 0 && n <= 4 * kinds, n + ' comparisons for ' + kinds + ' different words in ' + long.length);
+});
 test('listener: new text is reported once, a silence begins a new stretch, and an error is said', () => {
   const out = [], asked = []; let hear, text = '', end = false; process.parentPort = { on: (_, f) => { hear = m => f({ data: m }); }, postMessage: m => out.push(m) };
   const id = require.resolve('sherpa-onnx-node'), was = require.cache[id]; let bad = false;
@@ -101,6 +114,14 @@ test('longer: what the AI may not do is refused', () => {
   assert.equal(X.result(X.apply(X.open(TEXT), X.parse('@@ REWRITE 9\nTOM: No.\n@@ END').ops, [1, 9]).doc), TEXT, 'nothing added: nothing changed');
   assert.equal(tryIt('@@ AFTER 5\nTOM: I never liked this place much at all.').added, 0, 'a repeat of the script is not an addition');
   assert.equal(X.apply(X.open(TEXT), X.parse(add + '@@ END').ops, [7, 9]).added, 0, 'outside the place that was chosen');
+});
+test('longer: a remembered line is followed when it is adjusted, also one of two alike', () => {
+  const d = X.open('A: one.\nGood.\nB: two.\nA: three.\nGood.\nB: four.\nA: the end.'), last = d.lines[6], good = d.lines[4];
+  const r = X.apply(d, [{ kind: 'AFTER', line: 1, text: ['B: Something new about the sea.'] }, { kind: 'AFTER', line: 5, text: ['B: And something else about the night.'] },
+    { kind: 'REWRITE', line: 2, text: ['Good then.'] }, { kind: 'REWRITE', line: 5, text: ['Good then.'] }, { kind: 'REWRITE', line: 7, text: ['A: the very end.'] }]);
+  assert.deepEqual(X.zone(r.doc, r.moved.get(good), 0, 1), [6, 7], 'the second of two lines alike');
+  assert.deepEqual(X.zone(r.doc, r.moved.get(last), 0, 1), [9, 9]);
+  assert.equal(X.apply(d, []).moved.size, 0, 'also when nothing was added');
 });
 test('longer: an answer that was cut off loses only its last block', () => {
   const p = X.parse('Sure!\n@@ AFTER 3\nTOM: One whole line.\n@@ AFTER 5\nWREN: And then the li');

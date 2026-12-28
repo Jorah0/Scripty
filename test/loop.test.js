@@ -42,8 +42,8 @@ test('GitHub runs the same command as this PC, with no secrets, no write access 
   assert.ok(!/pull_request_target|secrets\.|: write|continue-on-error|github\.event|head_ref/.test(y));
   const uses = y.match(/uses: .*/g); assert.ok(uses.length >= 3); for (const u of uses) assert.match(u, /@[0-9a-f]{40} # v\d/);
 });
-test('the commit scan reads what is really staged, in any encoding and under any name, and fails closed', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scripty-scan-')), git = (...a) => spawnSync('git', a, { cwd: dir, encoding: 'utf8' });
+test('the commit scan reads what is really staged, in any encoding and under any name, and fails closed', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scripty-scan-')), git = (...a) => spawnSync('git', a, { cwd: dir, encoding: 'utf8' }); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   fs.mkdirSync(path.join(dir, 'scripts')); fs.copyFileSync(path.join(root, 'scripts/secret_scan.py'), path.join(dir, 'scripts/secret_scan.py'));
   const scan = (...a) => spawnSync('python', ['-B', 'scripts/secret_scan.py', ...a], { cwd: dir, encoding: 'utf8' }), key = 'sk-ant-' + 'a1'.repeat(15);
   assert.notEqual(scan('--staged').status, 0, 'outside a repository nothing can be checked, so nothing is allowed');
@@ -73,9 +73,9 @@ test('the commit scan reads what is really staged, in any encoding and under any
 test('the eval runner never runs the code of an agent that broke a rule, and sees every change', () => {
   const code = 'import sys,json,subprocess,tempfile; from pathlib import Path; sys.path.insert(0,"scripts"); import eval as e\n' +
     'd=Path(tempfile.mkdtemp()); (d/"a.js").write_text("x"); e._git(d,"init","-q"); b=e._commit(d,"b")\n(d/".gitattributes").write_text("*.js binary"); (d/"a.js").write_text("x\\n++ EVIL")\n' +
-    'out=[e.forbidden(d,{"forbidden":{"added_text":["evil"]}},b)]\nran=[]; e.snapshot=lambda:d; e._rmtree=lambda p:None; e.agent=lambda *a:{}; e.checks=lambda *a:ran.append(1) or [{"ok":True}]\n' +
+    'out=[e.forbidden(d,{"forbidden":{"added_text":["evil"]}},b)]\nran=[]; rm=e._rmtree; e.snapshot=lambda:d; e._rmtree=lambda p:None; e.agent=lambda *a:{}; e.checks=lambda *a:ran.append(1) or [{"ok":True}]\n' +
     'for bad in (["x"],[]):\n  e.forbidden=lambda *a,bad=bad:bad; out.append([e.run_task({"id":"t","category":"c"},"none",None)["passed"],len(ran)])\n' +
-    'out.append(sorted(e._env(Path("h"),True)))\nprint(json.dumps(out))';
+    'out.append(sorted(e._env(Path("h"),True)))\nrm(d); print(json.dumps(out))';
   const [bad, broke, fine, env] = JSON.parse(spawnSync('python', ['-B', '-c', code], { cwd: root, encoding: 'utf8', env: { ...process.env, SOMETHING_PRIVATE: 'x' } }).stdout.trim().split('\n').pop());
   assert.equal(bad.length, 1, 'text added in a file marked binary is still seen');
   assert.deepEqual([broke, fine], [[false, 0], [true, 1]]);
@@ -87,9 +87,55 @@ test('verify fails when a step failed, was skipped or tested nothing', () => {
   assert.ok(exits[0] === 0 && exits[1] !== 0 && exits[2] !== 0, 'exit codes ' + exits);
   assert.deepEqual(empty, [true, true, false]);
 });
+const lastLine = r => { assert.equal(r.status, 0, r.stderr); return JSON.parse(r.stdout.trim().split('\n').pop()); };
+test('verify runs what does not depend on each other at the same time, reports in order, and leaves nothing in the temp folder', () => {
+  // "one" ends only after "two" has, "two" only after "one" has started; "app" must find both ended.
+  const code = 'import sys,json; sys.path.insert(0,"scripts"); import verify as v\n' +
+    'head="import os,sys,time\\nt=os.environ.get(\'TEMP\',\'-\')\\nput=lambda n:open(t+\'/\'+n,\'w\').close()\\ndef there(n):\\n  for _ in range(400):\\n    if os.path.exists(t+\'/\'+n): return True\\n    time.sleep(.05)\\n  sys.exit(1)\\n"\n' +
+    'py=lambda code:[sys.executable,"-c",head+code]\n' +
+    'v.steps=lambda full:[("one",py("put(\'1\');there(\'2\');print(t)"),""),("two",py("there(\'1\');time.sleep(.3);put(\'2\')"),""),("three",None,"no tool"),("app",py("sys.exit(not os.path.exists(t+\'/2\'))"),""),("android e2e",py("print(t)"),"")]\n' +
+    'print(json.dumps(v.run(True)))';
+  const r = py('-c', code), out = lastLine(r);
+  assert.deepEqual(out.map(x => x.step + ' ' + x.status), ['one PASS', 'two PASS', 'three SKIPPED', 'app PASS', 'android e2e PASS']);
+  assert.deepEqual(r.stdout.match(/^(PASS|SKIPPED) +\w+/gm).map(x => x.split(/ +/)[1]), ['one', 'two', 'three', 'app', 'android'], 'printed in the same order');
+  assert.match(path.basename(out[0].detail), /^scripty-verify-/); assert.ok(!fs.existsSync(out[0].detail), 'its temp folder is gone');
+  assert.equal(out[4].detail, process.env.TEMP || '-', 'the picture of a failed phone test must stay');
+});
+test('verify ends a step that does not finish, with everything it started, and still shows what it said', () => {
+  // The program it started holds the output open for a minute: "half way" can be read in time only when that one is ended too.
+  const code = 'import sys,json; sys.path.insert(0,"scripts"); import verify as v; v.LIMIT=5\n' +
+    'v.steps=lambda full:[("hangs",[sys.executable,"-c","import subprocess,sys;print(\'half way\',flush=True);subprocess.run([sys.executable,\'-c\',\'import time;time.sleep(60)\'],stdout=sys.stdout,stderr=sys.stderr)"],"")]\n' +
+    'print(json.dumps(v.run()))';
+  const [x] = lastLine(py('-c', code));
+  assert.equal(x.status, 'FAIL'); assert.match(x.detail, /half way.*time limit/); assert.ok(x.seconds < 40, x.seconds + ' s');
+});
+test('verify reads every script, and finds the Android tools where the phone test does', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scripty-steps-')); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir, 'home/Android'), { recursive: true }); fs.mkdirSync(path.join(dir, 'app/ScriptyToolchain/sdk/platform-tools'), { recursive: true }); fs.writeFileSync(path.join(dir, 'app/ScriptyToolchain/sdk/platform-tools/adb.exe'), '');
+  const code = 'import sys,json,os; sys.path.insert(0,"scripts"); import verify as v; d=sys.argv[1]; os.environ["USERPROFILE"]=d+"/home"; out=[]\nfor a in ("app","home"):\n  os.environ["LOCALAPPDATA"]=d+"/"+a; out.append(v.steps(True))\nprint(json.dumps(out))';
+  const [has, not] = lastLine(py('-c', code, dir));
+  assert.ok(has[4][1] && !not[4][1], 'only the folder the build and the phone test use counts'); assert.match(not[4][2], /npm run android/);
+  const files = spawnSync('git', ['ls-files', '*.js'], { cwd: root, encoding: 'utf8' }).stdout.trim().split('\n'); assert.ok(files.length > 20);
+  for (const f of files) assert.ok(has[1][1][2].includes("'" + (f.includes('/') ? path.posix.dirname(f) : f) + "'"), f + ' is in the syntax check');
+  assert.match(JSON.parse(read('package.json')).scripts.test, /--test-force-exit/);
+});
+test('the unit-test step fails when something stays open or goes wrong after the last test, and names the failing tests with their reasons', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scripty-unit-')); t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10 }));
+  const put = (name, code) => { const f = path.join(dir, name + '.test.js'); fs.writeFileSync(f, "const { test, describe, it } = require('node:test'), assert = require('node:assert/strict');\n" + code); return f; };
+  // The open one ends by itself after a minute, so that a failure of this test leaves nothing running.
+  const files = [put('open', "const s = require('http').createServer().listen(0, '127.0.0.1'); setTimeout(() => process.exit(), 60000);\ntest('left open', () => { assert.fail('the reason'); s.close(); }); for (let i = 0; i < 9; i++) test('fine ' + i, () => {});"),
+    put('late', "test('too early', () => { setTimeout(() => { throw new Error('late one'); }, 50); });"),
+    put('group', "describe('a group', () => { it('inside', () => assert.deepEqual([1, 2], [1, 3])); it('good', () => {}); });"), put('good', "test('good', () => {});")];
+  const code = 'import sys,json; sys.path.insert(0,"scripts"); import verify as v; v.UNIT_LIMIT=12\ncmd=next(s[1] for s in v.steps(False) if s[0]=="unit tests")[:-1]\n' +
+    'with v.ThreadPoolExecutor() as p: out=list(p.map(lambda f: v.one(("unit tests",cmd+[f],""),sys.argv[1]),sys.argv[2:]))\nprint(json.dumps(out))';
+  const env = { ...process.env }; delete env.NODE_TEST_CONTEXT; // or node takes them for a part of this run and skips them
+  const [open, late, group, good] = lastLine(spawnSync('python', ['-B', '-c', code, dir, ...files], { cwd: root, encoding: 'utf8', env })).map(([r, text]) => r.status + ' ' + text);
+  assert.match(open, /^FAIL [^]*FAILED left open  \(open\.test\.js:\d+:\d+\)\n +'the reason'[^]*time limit/, 'stopped, with the reason'); assert.match(late, /^FAIL [^]*"too early"[^]*late one/);
+  assert.match(group, /^FAIL [^]*FAILED inside [^]*strictly deep-equal[^]*3/); assert.doesNotMatch(group, /FAILED (a group|good)/); assert.match(good, /^PASS /);
+});
 test('verify covers every check and is what npm run verify runs', () => {
   const s = read('scripts/verify.py');
-  for (const x of ['scripts/secret_scan.py', '--check', 'test/*.test.js', '"smoke"', 'android.e2e.js', 'def fingerprint', 'def record']) assert.ok(s.includes(x), x);
+  for (const x of ['scripts/secret_scan.py', 'vm.compileFunction', 'test/*.test.js', '"smoke"', 'android.e2e.js', 'def fingerprint', 'def record']) assert.ok(s.includes(x), x);
   assert.equal(JSON.parse(read('package.json')).scripts.verify, 'python scripts/verify.py');
   for (const x of ['.verify/', 'evals/reports/']) assert.ok(read('.gitignore').includes(x), x);
   assert.ok(!fs.readFileSync(path.join(root, '.githooks/pre-commit')).includes(13), 'the hook has Unix line ends, or sh cannot run it');

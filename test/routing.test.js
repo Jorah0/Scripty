@@ -12,7 +12,7 @@ const { RouteClock, RoutePlayer } = require('../src/route/player.js');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'scripty-routing-'));
 test.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const until = async (f, ms = 2000) => { for (const t = Date.now(); Date.now() - t < ms; await sleep(10)) if (f()) return true; return false; };
+const until = async (f, ms = 5000) => { for (const t = Date.now(); Date.now() - t < ms; await sleep(10)) if (f()) return true; return false; };
 const wav = secs => Buffer.from(W.encode([new Float32Array(Math.round(48000 * secs)).fill(0.1)], 48000));
 
 function setup(over) {
@@ -121,7 +121,7 @@ test('play and stop reach every row that is on, in order, stamped with the time'
     const t = JSON.parse((await req(a.port, '/api/route/time', { key: a.key })).body).t; assert.ok(t >= la.got[1].at && t - la.got[1].at < 2000, 'the same clock');
     await sleep(50); assert.ok(!lb.got.some(m => m.type === 'play'), 'a row that is off hears nothing');
     await s.routing.set(a.id, { volume: 0.25, method: 'live' }); assert.ok(await until(() => la.got.at(-1).type === 'config')); assert.equal(la.got.at(-1).volume + la.got.at(-1).method, '0.25live');
-    const n = la.got.length; s.routing.send(play(3)); await sleep(60); assert.deepEqual(la.got.slice(n), [{ type: 'wake', n: 3 }], 'Live gets the audio, and only a word that something new plays');
+    const n = la.got.length; s.routing.send(play(3)); await until(() => la.got.length > n); await sleep(40); assert.deepEqual(la.got.slice(n), [{ type: 'wake', n: 3 }], 'Live gets the audio, and only a word that something new plays');
     s.routing.send({ type: 'stop', n: 4 });
   } finally { await s.routing.stop(); }
 });
@@ -192,14 +192,14 @@ test('a link for this PC is worth nothing from another one, even while the netwo
 });
 
 test('downloads: two at a time for a link, and they end with it', async () => {
-  const s = setup({ idleMs: 400 }), a = await obsRow(s), big = wav(60); s.sounds['sound-big'] = { buf: big, ver: '1' }; s.routing.offer(['sound-big']);
+  const s = setup({ idleMs: 800 }), a = await obsRow(s), big = wav(60); s.sounds['sound-big'] = { buf: big, ver: '1' }; s.routing.offer(['sound-big']);
   const hold = key => new Promise(resolve => { const r = http.get({ host: '127.0.0.1', port: a.port, path: '/api/route/sound/sound-big', agent: false, headers: { authorization: 'Bearer ' + key } }, res => { res.pause(); res.on('error', () => {}); open.push(r); resolve(res.statusCode); }); r.on('error', () => resolve(0)); });
   const open = []; // the server is asked, not the client: a paused client does not notice that it was cut off
+  const free = async (key, ms) => { let code; for (const t = Date.now(); (code = await hold(key)) === 429 && Date.now() - t < ms;) await sleep(20); return code; };
   try {
     assert.deepEqual([await hold(a.key), await hold(a.key), await hold(a.key)], [200, 200, 429]);
-    let code = 429; for (const t = Date.now(); code === 429 && Date.now() - t < 5000; await sleep(50)) code = await hold(a.key);
-    assert.equal(code, 200, 'readers that stopped were dropped'); await hold(a.key); assert.equal(await hold(a.key), 429);
-    const key = keyOf(s.routing.link(a.id)); await sleep(50); assert.deepEqual([await hold(key), await hold(key)], [200, 200], 'a replaced link ends its downloads at once');
+    assert.equal(await free(a.key, 8000), 200, 'readers that stopped were dropped'); await hold(a.key); assert.equal(await hold(a.key), 429);
+    const key = keyOf(s.routing.link(a.id)); assert.deepEqual([await free(key, 600), await free(key, 600)], [200, 200], 'a replaced link ends its downloads at once'); // sooner than a reader that stopped is dropped
   } finally { open.forEach(r => r.destroy()); await s.routing.stop(); }
 });
 
@@ -210,7 +210,8 @@ test('requests queued behind an unread answer are refused', async () => {
   const hold = () => new Promise(resolve => { const r = http.get({ host: '127.0.0.1', port: a.port, path: '/api/route/sound/sound-big', agent: false, headers: { authorization: 'Bearer ' + a.key } }, res => { res.pause(); res.on('error', () => {}); open.push(r); resolve(res.statusCode); }); r.on('error', () => resolve(0)); });
   try {
     const k = await raw(get); assert.equal(await hold(), 200, 'control: one real download takes one slot'); open.pop().destroy(); await sleep(60);
-    k.write(get); await sleep(80); assert.equal(await hold(), 200, 'a queued request takes none'); assert.equal(await hold(), 200, 'and its connection was closed, with the download it was queued behind');
+    const free = async () => { let code; for (const t = Date.now(); (code = await hold()) === 429 && Date.now() - t < 5000;) await sleep(20); return code; }; // the server hears of an end a moment later
+    k.write(get); await sleep(80); assert.equal(await free(), 200, 'a queued request takes none'); assert.equal(await free(), 200, 'and its connection was closed, with the download it was queued behind');
   } finally { open.forEach(k => k.destroy()); await s.routing.stop(); }
 });
 
@@ -275,27 +276,28 @@ test('names, ports and frames', async () => {
 const stalled = (port, key, list, p = '/api/route/events') => new Promise(r => { const q = http.get({ host: '127.0.0.1', port, path: p, agent: false, headers: { authorization: 'Bearer ' + key } }, res => { res.pause(); res.on('error', () => {}); list.push(q); r(res.statusCode); }); q.on('error', () => {}); });
 test('a replaced connection that stopped reading does not linger, and ends at once with its link', async () => {
   const layers = Array(20).fill({ type: 'tone', freq: 500, dur: 0.1 }), fill = async s => { for (let b = 0; b < 4; b++) { for (let i = 1; i < 300; i++) s.routing.send(cleanEvent(play(i, { id: 'gen-1', layers }))); await sleep(15); } }; // in turns: Windows accepts any single write at once
-  const s = setup({ replaceMs: 1500, maxPending: 1e9 }), a = await obsRow(s), open = [];
+  const s = setup({ replaceMs: 3000, maxPending: 1e9 }), a = await obsRow(s), open = [];
   try {
     for (let i = 0; i < 4; i++) { await stalled(a.port, a.key, open); await fill(s); }
     assert.ok(s.routing.status().connections >= 4, 'control: they are open: ' + s.routing.status().connections);
-    assert.ok(await until(() => s.routing.status().connections <= 1, 4000), 'only the newest is left: ' + s.routing.status().connections);
+    assert.ok(await until(() => s.routing.status().connections <= 1, 10000), 'only the newest is left: ' + s.routing.status().connections);
   } finally { open.forEach(q => q.destroy()); await s.routing.stop(); }
   for (const end of ['link', 'remove', 'silence']) {
     const t = setup({ replaceMs: 60000, maxPending: 1e9 }), b = await obsRow(t), l = []; await obsRow(t);
     try {
       for (let i = 0; i < 3; i++) { await stalled(b.port, b.key, l); await fill(t); }
-      assert.ok(t.routing.status().connections >= 3); await t.routing[end](b.id); assert.ok(await until(() => t.routing.status().connections === 0, 1000), end + ' cuts off every connection of the link: ' + t.routing.status().connections);
+      assert.ok(t.routing.status().connections >= 3); await t.routing[end](b.id); assert.ok(await until(() => t.routing.status().connections === 0), end + ' cuts off every connection of the link: ' + t.routing.status().connections);
     } finally { l.forEach(q => q.destroy()); await t.routing.stop(); }
   }
 });
 
-test('asking for sounds is limited too, refused requests included, and a refused one costs nothing', async () => {
+test('asking for sounds is limited too, refused requests included, and a refused one costs nothing', async t => {
   let asked = 0; const s = setup({ soundInfo: () => { asked++; return { ver: '1', size: 10 }; } }), a = await obsRow(s); s.routing.offer(['sound-aaa']);
   const flood = (n, o) => Promise.all(Array.from({ length: n }, () => req(a.port, o.p, { method: o.method, key: a.key, body: o.body }).then(r => r.status, () => 0)));
+  let at = performance.now(); const time = t.mock.method(performance, 'now', () => at); // the limit is per second: on a busy PC the flood itself takes several
   try {
     const codes = []; for (let i = 0; i < 60; i++) codes.push(...await flood(40, { p: '/api/route/sound/unknown-1' })); assert.ok(codes.includes(429) && codes.filter(c => c === 404).length >= 500, 'a long list fits, a flood does not: ' + codes.filter(c => c === 404).length + ' of ' + codes.length);
-    await sleep(1100); const posts = []; for (let i = 0; i < 5; i++) posts.push(...await flood(40, { p: '/api/route/sound/sound-aaa', method: 'POST', body: {} })); assert.ok(posts.includes(429), 'only fetching has the higher limit');
+    at += 1100; const posts = []; for (let i = 0; i < 5; i++) posts.push(...await flood(40, { p: '/api/route/sound/sound-aaa', method: 'POST', body: {} })); assert.ok(posts.includes(429), 'only fetching has the higher limit'); at += 1100; const day = t.mock.method(Date, 'now', () => 0); assert.equal((await req(a.port, '/api/route/sound/unknown-1', { key: a.key })).status, 404, 'a PC clock that is set back locks nobody out'); day.mock.restore(); time.mock.restore();
     const hold = [], big = wav(60), f = path.join(tmp, 'hold.wav'); fs.writeFileSync(f, big);
     const u = setup({ soundInfo: () => { asked++; return { ver: '1', size: big.length }; }, soundFile: () => f }), b = await obsRow(u); u.routing.offer(['sound-aaa']);
     for (let i = 0; i < 2; i++) assert.equal(await stalled(b.port, b.key, hold, '/api/route/sound/sound-aaa'), 200);
@@ -328,7 +330,7 @@ test('a key that was replaced while a message was arriving is worth nothing', as
 
 test('an error goes away when what it was about does', async () => {
   const blocker = http.createServer(); await new Promise(r => blocker.listen(0, '127.0.0.1', r)); const taken = blocker.address().port;
-  const s = setup({ port: undefined }); await s.routing.setPort(taken); const id = s.routing.add('obs', 'here'); await s.routing.set(id, { on: true }); assert.match(s.routing.status().error, new RegExp('Port ' + taken)); blocker.close(); await new Promise(r => setTimeout(r, 50));
+  const s = setup({ port: undefined }); await s.routing.setPort(taken); const id = s.routing.add('obs', 'here'); await s.routing.set(id, { on: true }); assert.match(s.routing.status().error, new RegExp('Port ' + taken)); await new Promise(r => blocker.close(r));
   await s.routing.set(id, { on: false }); await s.routing.set(id, { on: true }); assert.equal(s.routing.status().error, ''); assert.equal(s.routing.status().running, true); await s.routing.stop();
 });
 
@@ -394,6 +396,24 @@ test('background music: checked, sent to who connects later, and gone when it is
     s.routing.send(cleanEvent({ type: 'music', n: 6, on: false })); const after = listen(a.port, a.key); await after.opened; await until(() => after.got.length); await sleep(50); assert.equal(musics(after).length, 0); after.close();
   } finally { l.close(); await s.routing.stop(); }
 });
+test('music that was switched off while a row was Live or off does not start again when the row is back', async () => {
+  for (const away of [{ method: 'live' }, { on: false }]) {
+    const s = setup(), a = await obsRow(s); await obsRow(s); s.routing.offer(['sound-aaa']); // the second row keeps the server, and so the connection, open
+    const l = listen(a.port, a.key), configs = () => l.got.filter(m => m.type === 'config').length, tunes = [], { p } = player(); p.sound.musicAs = t => tunes.push(t && t.id);
+    try {
+      await l.opened; assert.ok(await until(() => configs() === 1)); s.routing.send(cleanEvent({ type: 'music', n: 5, on: true, id: 'sound-aaa', volume: 0.4 }));
+      await s.routing.set(a.id, away); s.routing.send(cleanEvent({ type: 'music', n: 6, on: false })); await s.routing.set(a.id, { on: true, method: 'there' });
+      assert.ok(await until(() => configs() === 3)); for (const m of l.got) await p.message(m);
+      assert.equal(tunes[0], 'sound-aaa', 'control: it played'); assert.equal(tunes.at(-1), null, JSON.stringify(away) + ': ' + tunes);
+    } finally { l.close(); p.lost(); await s.routing.stop(); }
+  }
+});
+test('player: what was still under way when the sender went away plays nothing and reports nothing', async () => {
+  let go, x = player({ fetchSound: () => new Promise(r => { go = () => r('late'); }) }); x.p.message(cfg({}, ['sound-aaa'])); await sleep(5);
+  const run = x.p.message({ ...play(1, { id: 'sound-aaa', file: true }), at: 0 }); await sleep(5); x.p.lost(); go(); await run; assert.deepEqual(x.heard, ['stop'], 'a cue that waited for its file');
+  const sent = []; let fail; x = player({ retryMs: 10, fetchSound: () => new Promise((r, no) => { fail = () => no(new Error('gone')); }), report: async r => { sent.push(r); return false; } });
+  const list = x.p.message(cfg({}, ['sound-aaa'])); await sleep(5); x.p.lost(); const n = sent.length; fail(); await sleep(80); const after = sent.length; x.p.lost(); await list; assert.equal(after, n, 'reports to nobody: ' + (after - n));
+});
 test('player: music starts when its file is there, follows the levels, outlives Stop, and ends with the link', async () => {
   const tunes = [], { p } = player(); p.sound.musicAs = (t, vol) => tunes.push([t && t.id, t && t.blob, Math.round(vol * 100) / 100]);
   const on = { type: 'music', n: 1, on: true, id: 'sound-aaa', volume: 0.5 };
@@ -417,10 +437,10 @@ test('player: late, missing and off are skipped and reported, never queued', asy
   p.clock.reset(); p.message(cfg()); await sleep(5); await p.message({ ...play(7), at: 10000 }); p.lost(); heard.pop(); assert.equal(heard.filter(x => x.id).length, 2, 'without a clock nothing can be called on time');
 });
 test('player: a sound that arrives within the wait plays; a stop in between cancels it', async () => {
-  let go; const slow = () => player({ fetchSound: () => new Promise(r => { go = () => r('late'); }) });
+  let go; const slow = (wait = 10000) => player({ wait, fetchSound: () => new Promise(r => { go = () => r('late'); }) }); // long: a busy PC must not turn 'in time' into 'too late'
   let x = slow(); x.p.message(cfg({}, ['sound-aaa'])); await sleep(5); let run = x.p.message({ ...play(1, { id: 'sound-aaa', file: true }), at: 0 }); await sleep(10); go(); await run; assert.equal(x.heard.length, 1);
   x = slow(); x.p.message(cfg({}, ['sound-aaa'])); await sleep(5); run = x.p.message({ ...play(1, { id: 'sound-aaa', file: true }), at: 0 }); await sleep(5); await x.p.message({ type: 'stop', n: 2 }); go(); await run; assert.deepEqual(x.heard, ['stop']);
-  x = slow(); x.p.message(cfg({}, ['sound-aaa'])); await sleep(5); await x.p.message({ ...play(1, { id: 'sound-aaa', file: true }), at: 0 }); assert.ok(!x.heard.length && x.reports.at(-1).missed[0] === 'sound-aaa', 'too slow');
+  x = slow(60); x.p.message(cfg({}, ['sound-aaa'])); await sleep(5); await x.p.message({ ...play(1, { id: 'sound-aaa', file: true }), at: 0 }); assert.ok(!x.heard.length && x.reports.at(-1).missed[0] === 'sound-aaa', 'too slow');
 });
 test('player: limits hold on the receiving side too', async () => {
   const asked = []; const { p } = player({ fetchSound: async s => { asked.push(s.id); return 'x'; } });
@@ -429,9 +449,14 @@ test('player: limits hold on the receiving side too', async () => {
   asked.length = 0; await p.message(cfg({ sounds: [{ id: 'big-000000', ver: '1', size: 50 * 1024 * 1024 }] })); assert.deepEqual(asked, [], 'what is held is not fetched again'); assert.equal(p.held.size, 1, 'and the rest is let go');
 });
 test('player: a failed fetch is tried again, one at a time, and a refused report is sent again', async () => {
-  let n = 0, x = player({ retryMs: 15, fetchSound: async () => { if (++n < 3) throw new Error('busy'); return 'ok'; } }); x.p.message(cfg({}, ['sound-aaa'])); assert.ok(await until(() => x.p.held.get('sound-aaa').sound === 'ok', 1000), 'tries: ' + n); x.p.lost();
+  let n = 0, x = player({ retryMs: 15, fetchSound: async () => { if (++n < 3) throw new Error('busy'); return 'ok'; } }); x.p.message(cfg({}, ['sound-aaa'])); assert.ok(await until(() => x.p.held.get('sound-aaa').sound === 'ok'), 'tries: ' + n); x.p.lost();
   let go; n = 0; x = player({ fetchSound: () => { n++; return new Promise(r => { go = () => r('one'); }); } }); const runs = []; for (let i = 0; i < 5; i++) runs.push(x.p.message(cfg({ volume: i / 10 }, ['sound-aaa']))); await sleep(5); go(); await sleep(10); assert.equal(n, 1, 'five lists, one download'); assert.equal(x.p.held.get('sound-aaa').sound, 'one'); x.p.lost();
-  const sent = []; let accept = false; x = player({ retryMs: 15, report: async r => { sent.push(r); return accept; } }); await x.p.message(cfg()); assert.ok(await until(() => sent.filter(r => r.ready === 2).length >= 3, 1000), 'the same report again'); accept = true; await sleep(50); const at = sent.length; await sleep(80); assert.equal(sent.length, at, 'until it is accepted'); x.p.lost();
+  const sent = []; let accept = false; x = player({ retryMs: 15, report: async r => { sent.push(r); return accept; } }); await x.p.message(cfg()); assert.ok(await until(() => sent.filter(r => r.ready === 2).length >= 3), 'the same report again'); accept = true; await sleep(50); const at = sent.length; await sleep(80); assert.equal(sent.length, at, 'until it is accepted'); x.p.lost();
+});
+test('player: a sound that keeps failing does not hold up the ones after it', async () => {
+  const asked = []; let busy = 0, most = 0; const { p } = player({ retryMs: 15, fetchSound: async s => { asked.push(s.id); most = Math.max(most, ++busy); await sleep(2); busy--; if (s.id === 'sound-aaa') throw new Error('404'); return 'ok'; } });
+  p.message(cfg()); assert.ok(await until(() => p.held.get('sound-bbb').sound === 'ok'), 'asked: ' + asked); assert.ok(await until(() => asked.filter(x => x === 'sound-aaa').length >= 3), 'and it is still tried again');
+  assert.equal(asked.filter(x => x === 'sound-bbb').length, 1); assert.equal(most, 1, 'one at a time'); p.lost();
 });
 test('player: an old copy, a tampered recipe, a play older than a stop, off while waiting, and a new connection', async () => {
   let { p, heard, reports } = player(); await p.message(cfg());

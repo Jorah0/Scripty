@@ -31,17 +31,18 @@
 
   function createFollower(script) {
     const words = script.map(norm), n = words.length;
+    const kinds = [...new Set(words)], nth = new Map(kinds.map((w, i) => [w, i])), kind = words.map(w => nth.get(w)); // each different word is compared once, however often it stands in the script
     let score, at = -1, seg = null, done = 0, tail = '', stray = 0; // at: the last word spoken (-1: none). score[j]: the last word spoken is words[j - 1]
     const seek = k => { at = Math.max(-1, Math.min(n - 1, k)); score = new Float64Array(n + 1).fill(-Infinity); score[at + 1] = 0; };
     /** All places after one more heard word. */
     function step(from, heard) {
-      const out = new Float64Array(n + 1), hit = new Uint8Array(n + 1), lost = weight(heard);
+      const out = new Float64Array(n + 1), hit = new Uint8Array(n + 1), lost = weight(heard), near = kinds.map(w => alike(heard, w));
       let best = -Infinity, top = 0;
       for (let j = 0; j <= n; j++) if (from[j] > best) best = from[j];
       for (let j = 0; j <= n; j++) {
         let v = from[j] - lost; // a word that is not in the script: stay
         if (j) {
-          const same = alike(heard, words[j - 1]);
+          const same = near[kind[j - 1]];
           if (from[j - 1] - lost - 0.6 > v) v = from[j - 1] - lost - 0.6; // another word was heard than the one that stands here
           if (same != null) {
             let m = Math.max(from[j - 1], best - JUMP - (j <= at ? 1 : 0));
@@ -96,8 +97,9 @@
     };
   }
   /** Is the part that ends with word `end` over? Its last word or two may have been misheard or not heard at all; then the silence after them (ms) decides.
-      Before a sound only when something was heard there: a pause for effect must not set the sound off. */
-  const over = (k, end, stray, quiet, sound) => k >= end || (k >= end - 2 && quiet >= (stray ? 600 : sound ? Infinity : 2000));
+      Before a sound only when something was heard there: a pause for effect must not set the sound off. But when nothing is spoken after it (last),
+      no later word can put that right, so there a long silence ends the wait. */
+  const over = (k, end, stray, quiet, sound, last) => k >= end || (k >= end - 2 && quiet >= (stray ? 600 : !sound ? 2000 : last ? 7000 : Infinity));
   const api = { createFollower, over, alike, norm, SKIP };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.Follow = api;
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -26,7 +26,7 @@ function createSoundMaker({ packs, run }) {
       await run(path.join(cwd, 'sa3-generate.exe'), argsFor({ pack, prompt, seconds, seed, out }), { cwd, timeout: 600000 })
         .catch(e => { throw new Error('The sound could not be made on this PC. ' + (/memory/i.test(e.stderr || '') ? 'There is not enough free graphics memory: close a game or another AI program and try again.' : clean(String(e.stderr || e.message).split('\n').filter(l => /error|fail/i.test(l)).pop()).slice(0, 200))); });
       return { data: await fs.promises.readFile(path.join(cwd, out)), seed };
-    } finally { fs.rmSync(path.join(cwd, out), { force: true }); }
+    } finally { await fs.promises.rm(path.join(cwd, out), { force: true, maxRetries: 5 }).catch(() => {}); } // a virus scanner holding the file must not cost the finished sound
   }
   return { make: (...a) => (queue = queue.catch(() => {}).then(() => make(...a))) }; // one at a time: two would not fit on most cards
 }

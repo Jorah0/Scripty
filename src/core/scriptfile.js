@@ -117,7 +117,6 @@
       return [l, ...said].join('\n');
     }).join('\n\n'));
   }
-  const isPar = l => /^\([^()]*\)$/.test(l);
   /** "ALEX: hi" or "VISUAL: a lake" below a name: a line of its own in a script, not what that name says. "Remember: hi" is. */
   const ownLine = l => (K.isNoteLine(l) || K.speakerOf(l)) && !/\p{Ll}/u.test(l.split(/[:：]/)[0].replace(/\([^()]*\)/g, ''));
   /** A name above what it says. A line Scripty would take for something else is written "NAME: line", where it cannot be mistaken. */

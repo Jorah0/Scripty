@@ -16,7 +16,7 @@
 [data-accent="emerald"] { --a1: #10b981; --a2: #84cc16; }
 [data-accent="amber"] { --a1: #f59e0b; --a2: #ef4444; }
 [data-accent="rose"] { --a1: #f43f5e; --a2: #f97316; }
-:root { --accent: var(--a1); --grad: linear-gradient(135deg, var(--a1), var(--a2)); --soft: color-mix(in srgb, var(--a1) 16%, transparent);
+:root { --grad: linear-gradient(135deg, var(--a1), var(--a2)); --soft: color-mix(in srgb, var(--a1) 16%, transparent);
   --radius: 12px; --radius-sm: 8px; --ui: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   --editor-font: var(--ui); --editor-size: 16px; }
 
@@ -233,6 +233,7 @@ input[type=checkbox] { accent-color: var(--a1); }
 .tabs button svg.ic { width: 14px; height: 14px; }
 .tabs button.active { color: var(--text); border-bottom-color: var(--a1); }
 .run { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); margin-bottom: 10px; overflow: hidden; }
+#tool-body > .run { content-visibility: auto; contain-intrinsic-size: auto 420px; } /* a long history is laid out only where it is seen (not .pill.run) */
 .run-head { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--border); }
 .run-head b { font-size: 13px; }
 .run-head .when { margin-left: auto; font-size: 11px; color: var(--faint); }

@@ -1,7 +1,7 @@
 {
   "name": "scripty",
   "productName": "Scripty",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "description": "Scripty — AI Script Studio. Write, revise and perform scripts with Claude, ChatGPT, Gemini, Ollama and more.",
   "main": "main.js",
   "author": "Scripty",
@@ -12,7 +12,7 @@
     "preverify": "node build/ensure-deps.js",
     "predist": "node build/ensure-deps.js",
     "start": "set ELECTRON_RUN_AS_NODE=&& electron .",
-    "test": "node --test test/*.test.js",
+    "test": "node --test --test-force-exit test/*.test.js",
     "smoke": "set ELECTRON_RUN_AS_NODE=&& electron . --smoke",
     "verify": "python scripts/verify.py",
     "icon": "python build/make_icon.py",

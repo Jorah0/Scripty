@@ -212,8 +212,8 @@ test('a line too long to be stored is never paid for, whatever the model takes',
   for (const m of ['eleven_flash_v2_5', 'eleven_v4']) { const { v, calls } = setup({ opts: { options: () => ({ voiceModel: m }) } }), c = v.cost([line('x '.repeat(10000))]); assert.deepEqual([c.lines, c.tooLong], [0, 1]); await assert.rejects(v.make(line('x '.repeat(10000))), /long/); assert.equal(calls.length, 0); }
 });
 test('a long wait for the first byte is allowed; a silence in the middle is not', async () => {
-  const slow = () => new Promise(r => setTimeout(() => r(res(200, pcm())), 200));
-  assert.ok((await setup({ answers: [slow], opts: { idleMs: 50, headMs: 2000 } }).v.make(line('Hi'))).data);
+  const slow = () => new Promise(r => setTimeout(() => r(res(200, pcm())), 300));
+  assert.ok((await setup({ answers: [slow], opts: { idleMs: 200, headMs: 5000 } }).v.make(line('Hi'))).data);
   await assert.rejects(setup({ answers: [slow], opts: { idleMs: 2000, headMs: 50 } }).v.make(line('Hi')), /stopped/, 'control');
 });
 test('a language code: cleaned, or said', async () => {

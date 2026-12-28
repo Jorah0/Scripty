@@ -210,7 +210,8 @@ function createRouteLink({ load, save, encrypt, decrypt, onEvent = () => {}, onS
     async fetchSound(id, soundId, ver) {
       const l = link(id), s = (l.sounds || []).find(x => x.id === soundId);
       if (!s || !l.online || (ver !== undefined && ver !== s.ver)) throw new Error('Not available.');
-      const r = await ask(at(l), { path: '/api/route/sound/' + s.id, as: l, max: s.size, ms: 120000, idle: idleMs, during: (l.loads = l.loads || new Set()) });
+      // The limit grows with the file (32 KB/s is enough): a fixed one would cut a long track off on a slow link every time. idle ends one that stalls.
+      const r = await ask(at(l), { path: '/api/route/sound/' + s.id, as: l, max: s.size, ms: 120000 + s.size / 32, idle: idleMs, during: (l.loads = l.loads || new Set()) });
       if (!l.online || links.get(id) !== l || r.status !== 200 || r.body.length !== s.size) throw new Error('Not available.');
       W.check(r.body);
       return r.body;

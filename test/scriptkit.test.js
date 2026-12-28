@@ -157,6 +157,14 @@ test('hotkeys: keyboard events become Electron accelerators', () => {
   assert.equal(K.accelFromEvent({ key: ' ', altKey: true }), 'Alt+Space');
   assert.equal(K.accelFromEvent({ key: 'Control', ctrlKey: true }), null, 'a bare modifier is not a hotkey');
   assert.equal(K.accelFromEvent({ key: 'n' }), null, 'a plain letter would break typing');
+  for (const key of ['A', '?', ' ', 'Enter', 'ArrowUp']) assert.equal(K.accelFromEvent({ key, shiftKey: true }), null, 'Shift with ' + key + ' is typing too');
+  assert.equal(K.accelFromEvent({ key: 'F9', shiftKey: true }), 'Shift+F9'); assert.equal(K.accelFromEvent({ key: 'A', altKey: true, shiftKey: true }), 'Alt+Shift+A'); assert.equal(K.accelFromEvent({ key: '+', ctrlKey: true }), 'Ctrl++'); assert.equal(K.accelFromEvent({ key: 'K', shiftKey: true, metaKey: true }), 'Shift+Super+K');
+  assert.deepEqual(['F13', 'Shift+Home', 'Super+K', 'Shift+Super+K', 'Shift+A', 'Shift++', 'Tab', ''].map(K.hotkeyOk), [true, true, true, true, false, false, false, false], 'the same rule for a saved key');
+});
+
+test('cues: an unclosed cue with a long run of white space after it is read at once', () => {
+  for (const t of ['[SFX', '[PAUSE', '{MUSIC', '(SFX:', '[SFX:']) for (const gap of [' ', '\n']) { let ms = 1e9; for (let i = 0; i < 5 && ms >= 100; i++) { const t0 = Date.now(); assert.deepEqual(K.parseCues(t + gap.repeat(700) + 'x'), []); ms = Math.min(ms, Date.now() - t0); } assert.ok(ms < 100, JSON.stringify(t + gap) + ' ' + ms + ' ms'); } // the best of a few: a busy PC can hold any one up
+  assert.deepEqual(K.parseCues('[SFX   :   rain ] [PAUSE ] [PAUSE] {MUSIC\n\nsoft piano} ( SFX - knock)').map(c => [c.kind, c.label]), [['sfx', 'rain'], ['pause', ''], ['pause', ''], ['music', 'soft piano'], ['sfx', 'knock']], 'the space in a closed one changes nothing');
 });
 
 test('versions: a phrase never pushes out a saved one, and the newest always stays', () => {

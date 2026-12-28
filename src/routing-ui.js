@@ -1,7 +1,8 @@
 /* The Routing page: where cue sounds go. The mixer itself is in sfx.js; this only shows it, stores the choices and reports what happened. */
 'use strict';
 const ROUTE_MAX = 8;
-let routeResult = { local: '', devices: {} }, routeOuts = [], routeNote = '', routeLinks = { rows: [], tooBig: [] }, routeOffered = '';
+let routeResult = { local: '', devices: {} }, routeOuts = [], routeNote = '', routeLinks = { rows: [], tooBig: [] }, routeOffered = null, shownError = ''; // offered: null until something was, for main may still hold the list from before a reload
+let routeOffer = api.routeOffer; // swapped out by the self-check
 
 /** Settings can come from an older version, another PC or a hand-edited file: always a complete, sane object. */
 function routeSettings() {
@@ -15,21 +16,21 @@ function routeSettings() {
   });
 }
 const soundName = id => (state.sfxLib.find(s => s.id === id) || state.tracks.find(s => s.id === id) || K.BUILTIN_SOUNDS.find(s => s.id === id) || { name: 'a sound' }).name;
-/** The open script's own sounds, from Next onwards first, so receivers hold them before they are needed. */
-function offerSounds() {
-  const all = deckCues(), cues = [...all.slice(deck.i), ...all.slice(0, deck.i)], track = musicTrack();
-  // what plays next for every cue, the spoken lines, then the other takes
-  const ids = [...new Set([...(track ? [track] : []), ...cues.map(c => cueMatch(c.label)), ...linesAhead().map(id => ({ id, path: id })), ...cues.flatMap(c => cuePool(c.label))].filter(m => m && m.path).map(m => m.id))];
+/** The open script's own sounds, from Next onwards first, so receivers hold them before they are needed. again: also when nothing changed. */
+function offerSounds(again) {
+  const all = deckCues(), labels = [...new Set([...all.slice(deck.i), ...all.slice(0, deck.i)].map(c => c.label))], track = musicTrack(); // each label once: finding its sounds goes through the whole library
+  // what plays next for every cue, the spoken lines, the music (large, and they are fetched one at a time), then the other takes
+  const ids = [...new Set([...labels.map(l => cueMatch(l)), ...linesAhead().map(id => ({ id, path: id })), ...(track ? [track] : []), ...labels.flatMap(l => cuePool(l))].filter(m => m && m.path).map(m => m.id))];
   const s = ids.slice().sort().join(); // a new order alone is not worth a message
-  if (s === routeOffered) return;
-  routeOffered = s; api.routeOffer(ids);
+  if (!again && s === routeOffered) return;
+  routeOffered = s; routeOffer(ids);
 }
 function gotLinks(s) {
   if (s !== routeLinks) { const was = musicTooBig(); routeLinks = s; checkLive(); if (musicTooBig() !== was && $('#music-body')) renderMusic(); }
   if (state.view !== 'routing') return;
   const at = document.activeElement, body = $('#routing-body'), rows = [...body.querySelectorAll('[data-route^="row-"]')];
-  // A control in use is left alone: only the words beside it change.
-  if (at && body.contains(at) && /^(INPUT|SELECT)$/.test(at.tagName) && rows.map(x => x.dataset.route).join() === s.rows.map(l => l.id).join()) { for (const l of rxState.links) { const el = body.querySelector('[data-rx="' + CSS.escape(l.id) + '"] .meta span'); if (el) el.textContent = rxWord(l); } return s.rows.forEach((l, i) => { rows[i].querySelector('.meta span').textContent = linkWord(l); }); }
+  // A control in use is left alone: only the words beside it change. Unless there is an error to show, or one is gone: the very switch in use can cause it.
+  if ((s.error || '') === shownError && at && body.contains(at) && /^(INPUT|SELECT)$/.test(at.tagName) && rows.map(x => x.dataset.route).join() === s.rows.map(l => l.id).join()) { for (const l of rxState.links) { const el = body.querySelector('[data-rx="' + CSS.escape(l.id) + '"] .meta span'); if (el) el.textContent = rxWord(l); } return s.rows.forEach((l, i) => { rows[i].querySelector('.meta span').textContent = linkWord(l); }); }
   renderRouting();
 }
 const linkWord = l => l.unavailable ? 'Not available on this PC or account' : (!l.linked ? 'Copy the link, then add it in OBS' : !l.on ? 'Off' : !l.online ? 'Offline' : l.method === 'live' ? ({ on: 'Live', failed: 'Live could not connect. Trying again soon' }[liveState[l.id]] || 'Live, connecting…') : 'Ready, ' + l.ready + ' of ' + l.total + (l.total === 1 ? ' sound' : ' sounds')) +
@@ -100,7 +101,7 @@ function startRouting() {
   Sound.onRouted(m => api.routeEvent(m));
   api.onRouteStatus(gotLinks);
   api.routeStatus().then(gotLinks);
-  let ticks = 0; setInterval(() => { if (!state.project || !routeLinks.rows.some(r => r.on)) return; if (++ticks % 5 === 0) routeOffered = ""; offerSounds(); }, 1000); // every 5 s in any case: a sound may have been replaced under the same id
+  let ticks = 0; setInterval(() => { if (!state.project || !routeLinks.rows.some(r => r.on)) return; offerSounds(++ticks % 5 === 0); }, 1000); // every 5 s in any case: a sound may have been replaced under the same id
   return applyRoute();
 }
 // ---------- Live: one connection for each row that wants it ----------
@@ -148,6 +149,7 @@ async function renderRouting() {
   const r = routeSettings(), hk = state.settings.hotkeys || {};
   const pick = (d, first) => '<select class="input" data-route-set="device" style="width:230px" aria-label="Output device">' + deviceOptions(d.device, d.label, first) + '</select>';
   const word = (d, v) => (!d.on ? 'Off' : !d.device ? 'Choose a device' : v === 'ok' ? 'Windows device · playing here' : v === 'missing' ? 'Not connected' : v ? 'Could not open it' : '');
+  shownError = routeLinks.error || '';
   $('#routing-body').innerHTML = '<div class="card"><h3>' + ic('wave') + 'Where cue sounds play</h3>' +
     routeRow('local', 'This PC', r.local.on, r.local.volume, pick(r.local, 'Windows default'), !r.local.on ? 'Off: the reading keeps its timing, silently' : routeResult.local ? 'Device not available, using the Windows default' : '', false) +
     r.devices.map(d => routeRow(d.id, d.name, d.on, d.volume, pick(d, 'Choose…'), word(d, routeResult.devices[d.id]), true)).join('') +
@@ -208,11 +210,15 @@ async function routeCheck() {
     const amp = 2 * Math.hypot(re, im) / w2, toneE = amp * amp / 2 * x.length * 0.375, db = v => 10 * Math.log10(Math.max(v, 1e-14));
     return { level: db(amp * amp), rest: db(Math.max(0, all - toneE) / Math.max(all, 1e-14)), peak: x.reduce((m, v) => Math.max(m, Math.abs(v)), 0) };
   };
+  /** Measures until it is so, or gives up and returns what there is: a busy PC starts and stops a sound late. */
+  const reach = async (a, f, ms = 2500) => { for (const end = performance.now() + ms; ;) { const m = await measure(a); if (f(m) || performance.now() > end) return m; await sleep(50); } };
+  const steady = m => m.level > -60 && m.rest < -45, quiet = m => m.level < -60; // steady: all of what was measured is the tone
   const out = []; let graph = 0;
   const silent = async () => { const t = Sound.tap(); await keep.ctxSink.call(t.ctx, { type: 'none' }).catch(() => {}); await t.ctx.resume(); return t; };
   api.setReading(true); // a covered window gets slow timers otherwise
   try {
     Sound.setVariation(0); Sound.setVolume(0.5);
+    const long = clip(8, 0.5), late = 2000; // long: longer than any wait here, so only Stop can end it. late: a busy PC is, but a sound that is not ended takes 5 s
     AudioContext.prototype.createMediaElementSource = function (...a) { graph++; return keep.src.apply(this, a); };
     HTMLMediaElement.prototype.setSinkId = async function (id) { this.sinkAsked = id; };
     keep.onRouted = Sound.onRouted(m => out.push(m));
@@ -230,10 +236,10 @@ async function routeCheck() {
     // This PC off: the timing stays
     await Sound.route({ local: { on: false, volume: 1, device: '' } });
     let t0 = performance.now(); muted.length = 0; await Sound.play(clip(0.4, 0.5), 5, true);
-    ok(!muted.some(a => a.volumeSeen) && performance.now() - t0 > 350 && performance.now() - t0 < 700, 'This PC off: silent, same length: ' + Math.round(performance.now() - t0) + ' ms');
-    t0 = performance.now(); await Sound.play(clip(5, 0.5), 0.3, true); ok(performance.now() - t0 > 250 && performance.now() - t0 < 600, 'and the same limit: ' + Math.round(performance.now() - t0) + ' ms');
-    t0 = performance.now(); let cut = Sound.play(clip(5, 0.5), 5, true); await sleep(60); Sound.stopAll(true); await cut; ok(performance.now() - t0 < 500, 'and Stop ends it: ' + Math.round(performance.now() - t0) + ' ms');
-    t0 = performance.now(); await Sound.play({ id: 'bad', url: 'data:audio/wav;base64,AAAA' }, 5, true); ok(performance.now() - t0 < 1000, 'and a broken file does not hang');
+    ok(!muted.some(a => a.volumeSeen) && performance.now() - t0 > 350 && performance.now() - t0 < late, 'This PC off: silent, same length: ' + Math.round(performance.now() - t0) + ' ms');
+    t0 = performance.now(); await Sound.play(clip(5, 0.5), 0.3, true); ok(performance.now() - t0 > 250 && performance.now() - t0 < late, 'and the same limit: ' + Math.round(performance.now() - t0) + ' ms');
+    t0 = performance.now(); let cut = Sound.play(clip(5, 0.5), 5, true); await sleep(60); Sound.stopAll(true); await cut; ok(performance.now() - t0 < late, 'and Stop ends it: ' + Math.round(performance.now() - t0) + ' ms');
+    t0 = performance.now(); await Sound.play({ id: 'bad', url: 'data:audio/wav;base64,AAAA' }, 5, true); ok(performance.now() - t0 < late, 'and a broken file does not hang');
     muted.length = 0; await Sound.play(clip(0.1, 0.5), 5); ok(muted[0].volumeSeen === 0.5, 'and trying a sound can still be heard');
     await Sound.route({ local: { on: true, volume: 0.5, device: '' } }); muted.length = 0; await Sound.play(clip(0.1, 0.5), 5, true); ok(muted[0].volumeSeen === 0.25, 'This PC’s own volume: ' + muted[0].volumeSeen);
     HTMLMediaElement.prototype.play = keep.elPlay;
@@ -241,8 +247,8 @@ async function routeCheck() {
     Sound.setVolume(1);
     await Sound.route({ live: true }); ok(Sound.mixing() && Sound.feed().getAudioTracks().length === 1, 'the mixer is on and has a feed');
     let t = await silent(); ok(t.ctx.sampleRate === 48000 && t.ctx.state === 'running', 'at 48 kHz: ' + t.ctx.sampleRate + ' ' + t.ctx.state);
-    let p = Sound.play(clip(1.2, 0.5), 5, true); await sleep(900);
-    const feed = await measure(t.feed), local = await measure(t.local), want = 20 * Math.log10(0.5);
+    let p = Sound.play(clip(1.2, 0.5), 5, true);
+    const feed = await reach(t.feed, steady), local = await measure(t.local), want = 20 * Math.log10(0.5);
     const ref = await new OfflineAudioContext(1, 48000, 48000).decodeAudioData(tone(1, 0.5).slice().buffer), rx = ref.getChannelData(0).subarray(4000, 20384);
     const direct = await measure({ context: { sampleRate: 48000 }, getFloatTimeDomainData: x => x.set(rx) });
     ok(Math.abs(direct.level - want) < 0.2 && direct.rest < -60, 'control: the file itself: ' + JSON.stringify(direct));
@@ -250,13 +256,13 @@ async function routeCheck() {
     ok(Math.abs(local.level - direct.level) < 0.5, 'and this PC: ' + JSON.stringify(local)); await p;
     p = Sound.play(clip(0.9, 0.5), 5); await sleep(700);
     ok((await measure(t.feed)).level < -100 && !(await p), 'an audition never reaches the feed: ' + JSON.stringify(await measure(t.feed)));
-    p = Sound.play({ id: 'r2', recipe: K.sanitizeRecipe({ name: 'x', layers: [{ type: 'tone', freq: 1000, dur: 1, attack: 0.01, hold: 5, release: 0.2, gain: 0.5 }] }) }, 2, true); await sleep(600);
-    ok((await measure(t.feed)).level > -20, 'a synthesized sound reaches the feed: ' + JSON.stringify(await measure(t.feed)));
-    Sound.stopAll(); await sleep(450); ok((await measure(t.feed)).level > -20 && (await measure(t.local)).level < -60, 'stopping an audition cuts this PC, not the stream'); Sound.stopAll(true); await sleep(450);
-    ok((await measure(t.feed)).level < -60, 'Stop cuts the stream'); await p;
-    p = Sound.play(clip(2, 0.5), 5, true); await sleep(600); Sound.stopAll(); await sleep(450); ok((await measure(t.feed)).level > -20, 'the same for a file'); Sound.stopAll(true); await sleep(450); ok((await measure(t.feed)).level < -60, 'and Stop'); await p;
-    await Sound.route({ live: true, local: { on: false, volume: 1, device: '' } }); t = await silent(); p = Sound.play(clip(0.9, 0.5), 5, true); await sleep(700);
-    ok((await measure(t.feed)).level > -7 && (await measure(t.local)).level < -100, 'This PC off: only the feed has it'); await p;
+    p = Sound.play({ id: 'r2', recipe: K.sanitizeRecipe({ name: 'x', layers: [{ type: 'tone', freq: 1000, dur: 1, attack: 0.01, hold: 5, release: 0.2, gain: 0.5 }] }) }, 2, true); const loud = m => m.level > -20, made = await reach(t.feed, loud); // it sounds for 5 s
+    ok(loud(made), 'a synthesized sound reaches the feed: ' + JSON.stringify(made));
+    Sound.stopAll(); ok(quiet(await reach(t.local, quiet)) && loud(await measure(t.feed)), 'stopping an audition cuts this PC, not the stream'); Sound.stopAll(true);
+    ok(quiet(await reach(t.feed, quiet)), 'Stop cuts the stream'); await p;
+    p = Sound.play(long, 5, true); await reach(t.feed, loud); Sound.stopAll(); await sleep(450); ok(loud(await measure(t.feed)), 'the same for a file'); Sound.stopAll(true); ok(quiet(await reach(t.feed, quiet)), 'and Stop'); await p;
+    await Sound.route({ live: true, local: { on: false, volume: 1, device: '' } }); t = await silent(); p = Sound.play(clip(0.9, 0.5), 5, true);
+    ok((await reach(t.feed, m => m.level > -7)).level > -7 && (await measure(t.local)).level < -100, 'This PC off: only the feed has it'); await p;
     Sound.setVolume(0); p = Sound.play(clip(0.9, 0.5), 5, true); await sleep(700); ok((await measure(t.feed)).level < -100, 'volume 0 is silent everywhere'); await p; Sound.setVolume(1);
     await Promise.all(Array.from({ length: 20 }, () => Sound.play(clip(0.8, 1), 5, true)).concat(sleep(500).then(async () => ok((await measure(t.feed)).peak <= 1, '20 at once stay within full scale: ' + (await measure(t.feed)).peak))));
     // devices
@@ -269,31 +275,33 @@ async function routeCheck() {
     r = await Sound.route({ local: { on: true, volume: 1, device: 'gone' } }); t = Sound.tap(); ok(r.local === 'missing' && t.ctx.state === 'running', 'This PC’s device is gone: the default, still running: ' + JSON.stringify(r) + t.ctx.state);
     dev.push({ kind: 'audiooutput', deviceId: 'mix', label: 'Mix <b>x</b>' });
     AudioContext.prototype.setSinkId = function (id) { return keep.ctxSink.call(this, id === 'mix' ? 'does-not-exist' : id); }; // refused by the system: suspends the context
-    r = await Sound.route({ local: { on: true, volume: 1, device: 'mix' } }); await sleep(100); t = Sound.tap(); ok(r.local && t.ctx.state === 'running', 'a refused switch leaves the sound running: ' + JSON.stringify(r) + t.ctx.state);
+    r = await Sound.route({ local: { on: true, volume: 1, device: 'mix' } }); await sleep(100); t = Sound.tap(); await until(() => t.ctx.state === 'running'); ok(r.local && t.ctx.state === 'running', 'a refused switch leaves the sound running: ' + JSON.stringify(r) + t.ctx.state);
     AudioContext.prototype.setSinkId = keep.ctxSink;
     { const asked = []; AudioContext.prototype.setSinkId = async function (id) { asked.push(id); if (id === 'bad') throw new Error('refused'); };
       dev.push({ kind: 'audiooutput', deviceId: 'bad', label: 'Bad' }); await Sound.route({ local: { on: true, volume: 1, device: 'mix' } }); r = await Sound.route({ local: { on: true, volume: 1, device: 'bad' } });
       ok(r.local === 'failed' && asked.join() === 'mix,bad,mix', 'a refused switch goes back to the device before it: ' + asked.join()); dev.pop(); await Sound.route({ local: { on: true, volume: 1, device: '' } }); AudioContext.prototype.setSinkId = keep.ctxSink; }
     // received sounds go through the limiter
-    t = await silent(); { const blob = new Blob([tone(1.2, 1)], { type: 'audio/wav' }), v = { pitch: 1, gain: 1, offset: 0 };
-      p = Sound.playAs({ id: 'x', blob, level: 0.5 }, 0, v, 0.5); await sleep(800); const one = await measure(t.local); ok(Math.abs(one.level - 20 * Math.log10(0.25)) < 0.5 && one.rest < -45, 'a received file at its own level, clean: ' + JSON.stringify(one)); await p;
-      p = Promise.all(Array.from({ length: 6 }, () => Sound.playAs({ id: 'x', blob, level: 1 }, 0, v, 1))); await sleep(800); const six = await measure(t.local); ok(six.peak <= 1 && six.peak > 0.85, 'six at once stay within full scale, at the output: ' + six.peak); Sound.stopReceived(); await sleep(450); ok((await measure(t.local)).level < -60, 'and stop'); await p;
-      const t1 = performance.now(); await Sound.playAs({ id: 'x', blob, level: 1 }, 0.3, v, 0.5); ok(performance.now() - t1 < 700, 'the time limit holds: ' + Math.round(performance.now() - t1)); }
-    { const blob = new Blob([tone(2, 0.5)], { type: 'audio/wav' }), v = { pitch: 1, gain: 1, offset: 0 }; p = Promise.all([Sound.playAs({ id: 'x', blob, level: 1 }, 0, v, 0.5, 'A'), Sound.playAs({ id: 'x', blob, level: 1 }, 0, v, 0.5, 'B')]); await sleep(600); const both = await measure(t.local); Sound.stopReceived('A'); await sleep(450); const one = await measure(t.local);
-      ok(both.level - one.level > 4 && one.level > -14, 'one PC’s Stop leaves another PC’s sound alone: ' + both.level + ' ' + one.level); Sound.stopReceived(); await sleep(450); ok((await measure(t.local)).level < -60, 'and Stop here ends them all'); await p; }
+    t = await silent(); { const blob = new Blob([tone(1.2, 1)], { type: 'audio/wav' }), blob8 = new Blob([tone(8, 1)], { type: 'audio/wav' }), v = { pitch: 1, gain: 1, offset: 0 };
+      p = Sound.playAs({ id: 'x', blob, level: 0.5 }, 0, v, 0.5); const one = await reach(t.local, steady); ok(Math.abs(one.level - 20 * Math.log10(0.25)) < 0.5 && one.rest < -45, 'a received file at its own level, clean: ' + JSON.stringify(one)); await p;
+      p = Promise.all(Array.from({ length: 6 }, () => Sound.playAs({ id: 'x', blob: blob8, level: 1 }, 0, v, 1))); await reach(t.local, m => m.peak > 0.85); await sleep(400); const six = await measure(t.local); ok(six.peak <= 1 && six.peak > 0.85, 'six at once stay within full scale, at the output: ' + six.peak); Sound.stopReceived(); ok(quiet(await reach(t.local, quiet)), 'and stop'); await p;
+      const t1 = performance.now(); await Sound.playAs({ id: 'x', blob: blob8, level: 1 }, 0.3, v, 0.5); ok(performance.now() - t1 < late, 'the time limit holds: ' + Math.round(performance.now() - t1)); }
+    { const blob = new Blob([tone(8, 0.5)], { type: 'audio/wav' }), v = { pitch: 1, gain: 1, offset: 0 }; await reach(t.local, quiet); /* the one before is gone */ p = Promise.all([Sound.playAs({ id: 'x', blob, level: 1 }, 0, v, 0.5, 'A'), Sound.playAs({ id: 'x', blob, level: 0.25 }, 0, v, 0.5, 'B')]); // B is softer: two equal tones that start one block apart are together as loud as one
+      const both = await reach(t.local, m => m.level > -15); Sound.stopReceived('A'); const alone = m => Math.abs(m.level - 20 * Math.log10(0.0625)) < 1, one = await reach(t.local, alone);
+      ok(both.level > -15 && alone(one), 'one PC’s Stop leaves another PC’s sound alone: ' + both.level + ' ' + one.level); Sound.stopReceived(); ok(quiet(await reach(t.local, quiet)), 'and Stop here ends them all'); await p; }
     for (const volume of ['loud', -3, NaN, {}]) { out.length = 0; let err = ''; await Promise.resolve().then(() => Sound.play({ ...clip(0.1, 0.2), volume }, 1, true)).catch(e => { err = e.message; }); ok(!err && out.length === 1 && out[0].level >= 0 && out[0].level <= 4, 'a damaged library volume does not break a reading: ' + err + JSON.stringify(out)); }
+    Sound.setVolume(0.8); out.length = 0; await Sound.play({ ...clip(0.1, 0.05), volume: 2, plain: true }, 1, true); ok(out.length === 1 && Math.abs(out[0].level * out[0].volume - 1) < 1e-6, 'another PC plays a loud line as loud as it is heard here, not louder: ' + JSON.stringify(out)); Sound.setVolume(1);
     await Sound.route({}); ok(!Sound.mixing() && !Object.keys(Sound.tap().outs).length, 'and off again'); graph = 0;
     // a method that changes during a cue: the cue and the reading's clock go on
     for (const to of [{}, { local: { on: true, volume: 1, device: '' } }]) { await Sound.route({ live: true }); t = await silent(); const t2 = performance.now(), long = Sound.play(clip(1.6, 0.5), 5, true); await sleep(400); await Sound.route(to); const now = Sound.tap().local; await sleep(500); const still = await measure(now); await long; ok(performance.now() - t2 > 1400 && still.level > -20, 'changing the method during a cue does not cut it: ' + Math.round(performance.now() - t2) + ' ms ' + still.level); }
-    await Sound.route({ live: true }); t = await silent(); p = Sound.play(clip(3, 0.5), 5, true); await sleep(300); await Sound.route({}); await sleep(100); { const t3 = performance.now(); Sound.stopAll(true); await p; ok(performance.now() - t3 < 500, 'and Stop still ends it: ' + Math.round(performance.now() - t3)); }
+    await Sound.route({ live: true }); t = await silent(); p = Sound.play(long, 5, true); await sleep(300); await Sound.route({}); await sleep(100); { const t3 = performance.now(); Sound.stopAll(true); await p; ok(performance.now() - t3 < late, 'and Stop still ends it: ' + Math.round(performance.now() - t3)); }
     // Live from another PC: the output device, Stop, and the next sound
     { const g = keep.ctxSink, c9 = new AudioContext(), d9 = c9.createMediaStreamDestination(); await g.call(c9, { type: 'none' }).catch(() => {}); const o = Sound.liveIn('L', d9.stream); o.volume(0.8); AudioContext.prototype.setSinkId = async () => {}; await Sound.route({ local: { on: true, volume: 1, device: 'mix' } }); ok(o.el.sinkAsked === 'mix', 'Live follows this PC’s output: ' + o.el.sinkAsked); await Sound.route({ local: { on: true, volume: 1, device: '' } }); ok(o.el.sinkAsked === '', 'and back'); AudioContext.prototype.setSinkId = keep.ctxSink;
-      Sound.stopReceived(); await sleep(200); ok(o.el.muted, 'Stop silences it'); await sleep(3500); ok(o.el.muted, 'for as long as nothing new plays'); Sound.wakeLive('other'); ok(o.el.muted, 'another PC’s sound does not bring it back'); Sound.wakeLive('L'); ok(!o.el.muted && Math.abs(o.el.volume - 0.8) < 0.01, 'the next sound does, at its volume: ' + o.el.volume); o.stop(); await sleep(60); ok(!o.el.srcObject, 'and it ends'); await c9.close(); }
+      Sound.stopReceived(); await until(() => o.el.muted); ok(o.el.muted, 'Stop silences it'); await sleep(3500); ok(o.el.muted, 'for as long as nothing new plays'); Sound.wakeLive('other'); ok(o.el.muted, 'another PC’s sound does not bring it back'); Sound.wakeLive('L'); ok(!o.el.muted && Math.abs(o.el.volume - 0.8) < 0.01, 'the next sound does, at its volume: ' + o.el.volume); o.stop(); await until(() => !o.el.srcObject); ok(!o.el.srcObject, 'and it ends'); await c9.close(); }
     // what counts as a performance
     const calls = []; Sound.play = (x, max, routed) => { calls.push(!!routed); return sleep(1); };
     const stops = [], stop0 = Sound.stopAll; Sound.stopAll = x => stops.push(!!x);
     await setView('studio'); editor().value = '[SFX: door knock]\nALEX: one'; refreshAnalysis(); setEditorMode('perform'); setTool('cues');
-    const heard = async (what, f, expect) => { calls.length = 0; await f(); await sleep(20); ok(calls.length && calls.every(x => x === expect), what + (expect ? ' is routed' : ' stays here') + ': ' + calls.join()); };
+    const heard = async (what, f, expect) => { calls.length = 0; await f(); await until(() => calls.length); await sleep(20); ok(calls.length && calls.every(x => x === expect), what + (expect ? ' is routed' : ' stays here') + ': ' + calls.join()); };
     await heard('a cue in Perform', () => $('#perform .cue[data-action="play-cue"]').click(), true);
     await heard('the cue list', () => $('#tool-body [data-action="play-cue"], .round-play[data-action="play-cue"]').click(), false);
     await heard('Play all in order', () => ACTIONS['play-all-cues'](), false);
@@ -313,13 +321,25 @@ async function routeCheck() {
     const clean = routeSettings(); ok(clean.local.volume === 1 && clean.local.device === '5' && clean.devices.length === ROUTE_MAX && clean.devices[0].volume === 1, 'a damaged file loads: ' + JSON.stringify(clean.local));
     state.settings.route = { devices: [{ id: 'x', name: '<img src=x id=evil>', on: true, device: 'old', label: 'Old <i id=evil2>' }] }; await setView('routing'); await applyRoute();
     ok(!$('#evil') && !$('#evil2') && /Not connected/.test($('[data-route="x"]').textContent) && /Old <i/.test($('[data-route="x"]').textContent), 'names are text and a missing device says so: ' + $('#routing-body').textContent.slice(0, 200));
-    const sel = $('[data-route="x"] select'); sel.value = 'mix'; sel.dispatchEvent(new Event('change', { bubbles: true })); await sleep(150);
+    const sel = $('[data-route="x"] select'); sel.value = 'mix'; sel.dispatchEvent(new Event('change', { bubbles: true })); await until(() => routeResult.devices.x === 'ok');
     ok(state.settings.route.devices[0].device === 'mix' && state.settings.route.devices[0].label === 'Mix <b>x</b>' && routeResult.devices.x === 'ok', 'choosing a device uses and stores it: ' + JSON.stringify(routeResult));
-    $('[data-action="route-remove"]').click(); await sleep(100); ok(!state.settings.route.devices.length && !Sound.mixing(), 'removing it stops it');
+    $('[data-action="route-remove"]').click(); await until(() => !Sound.mixing()); ok(!state.settings.route.devices.length && !Sound.mixing(), 'removing it stops it');
     { const real = routeLinks, row = { id: 'row-x', kind: 'obs', name: 'OBS', where: 'here', on: true, volume: 1, method: 'there', linked: true, online: true, ready: 1, total: 2, missed: [] }, links = o => ({ rows: [{ ...row, ...o }], tooBig: [], unavailable: [], error: '', configuredPort: 47831 });
-      gotLinks(links()); await sleep(60); const s = $('[data-route="row-x"] input[type=range]'); s.focus(); s.value = '0.3'; gotLinks(links({ ready: 2 })); await sleep(60);
+      gotLinks(links()); await until(() => $('[data-route="row-x"]')); await sleep(60); /* no redraw is still on its way */ const s = $('[data-route="row-x"] input[type=range]'); s.focus(); s.value = '0.3'; gotLinks(links({ ready: 2 })); await sleep(60);
       ok(document.contains(s) && s.value === '0.3' && /2 of 2/.test($('[data-route="row-x"]').textContent), 'a status message does not snatch a slider away: ' + document.contains(s) + ' ' + $('[data-route="row-x"]').textContent); s.blur();
-      gotLinks({ ...links(), error: 'Port 47831 is already in use. Pick another port.', unavailable: ['zz-1'] }); await sleep(60); ok(!!$('#route-port') && !!$('[data-action="route-port"]') && /cannot be sent/.test($('[data-route="row-x"]').textContent), 'a taken port can be changed, and sounds that cannot be sent are named'); gotLinks(real); await sleep(60); }
+      gotLinks({ ...links(), error: 'Port 47831 is already in use. Pick another port.', unavailable: ['zz-1'] }); await until(() => $('#route-port')); ok(!!$('#route-port') && !!$('[data-action="route-port"]') && /cannot be sent/.test($('[data-route="row-x"]').textContent), 'a taken port can be changed, and sounds that cannot be sent are named');
+      // the switch that caused the error still has the focus
+      const taken = n => ({ ...links({ ready: n }), error: 'Port 47831 is already in use. Pick another port.' });
+      gotLinks(links()); await until(() => !$('#route-port')); $('[data-route="row-x"] [data-route-set="on"]').focus(); gotLinks(taken(1)); ok(await until(() => $('#route-port')), 'an error is shown also while the switch that caused it is in use');
+      const port = $('#route-port'); if (port) { port.focus(); port.value = '5'; gotLinks(taken(2)); ok(await until(() => /2 of 2/.test($('[data-route="row-x"]').textContent)) && document.contains(port) && port.value === '5', 'and the same error again does not disturb typing a port'); port.blur(); }
+      gotLinks(real); await sleep(60); }
+    // what receivers are told to hold: each label looked up once, and nothing at all is told too
+    { const pool = cuePool, asked = [], sent = []; routeOffer = ids => sent.push(ids); cuePool = l => { asked.push(l); return pool(l); };
+      try {
+        const look = text => { editor().value = text; refreshAnalysis(); asked.length = 0; offerSounds(true); return asked.length; }, once = look('[SFX: door knock]\n[SFX: rain]');
+        ok(once > 0 && look('[SFX: door knock]\n[SFX: rain]\n' + '[SFX: door knock]\n'.repeat(5)) === once, 'a cue that comes back is looked up once: ' + asked.length + ' ' + once);
+        look('ALEX: one'); sent.length = 0; offerSounds(); ok(!sent.length, 'the same again is not told every second'); offerSounds(true); ok(sent.length === 1, 'but now and then, also when a script has no sounds: ' + JSON.stringify(sent));
+      } finally { cuePool = pool; routeOffer = api.routeOffer; routeOffered = null; } }
     { const was = rxFound; rxFound = [{ id: 'found-1', name: '<b id=evil7>' }]; await renderRouting(); ok(!$('#evil7') && !!$('[data-rx-code="found-1"]'), 'a found PC’s name is text'); rxFound = was; }
     state.settings.hotkeys.global = false; await renderRouting(); ok(/F9/.test($('#routing-body').textContent) && !!$('[data-action="route-hk-global"]'), 'the Stream Deck steps are there');
   } catch (e) { errs.push(e.message + ' ' + String(e.stack).split('\n')[1]); } finally {

@@ -43,19 +43,26 @@
   }
 
   // ---------- loudness as heard (ITU-R BS.1770, 48 kHz) ----------
-  function biquad(x, b0, b1, b2, a1, a2) {
-    const y = new Float64Array(x.length); let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
-    for (let i = 0; i < x.length; i++) { const v = b0 * x[i] + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2; x2 = x1; x1 = x[i]; y2 = y1; y1 = v; y[i] = v; }
-    return y;
+  /** Adds the energy of x as the ear weighs it (two filters in one pass) to blocks of hop samples. Nothing as long as the file is kept: that took seconds and gigabytes. */
+  function addHeard(x, blocks, hop) {
+    let x1 = 0, x2 = 0, y1 = 0, y2 = 0, z1 = 0, z2 = 0;
+    for (let b = 0, i = 0; b < blocks.length; b++) {
+      let s = 0;
+      for (const end = i + hop; i < end; i++) {
+        const v = x[i], y = 1.53512485958697 * v - 2.69169618940638 * x1 + 1.19839281085285 * x2 + 1.69065929318241 * y1 - 0.73248077421585 * y2;
+        const z = y - 2 * y1 + y2 + 1.99004745483398 * z1 - 0.99007225036621 * z2;
+        x2 = x1; x1 = v; y2 = y1; y1 = y; z2 = z1; z1 = z; s += z * z;
+      }
+      blocks[b] += s;
+    }
   }
-  const kWeight = x => biquad(biquad(x, 1.53512485958697, -2.69169618940638, 1.19839281085285, -1.69065929318241, 0.73248077421585), 1, -2, 1, -1.99004745483398, 0.99007225036621);
   /** LUFS of the audible part. Short sounds go by their loudest moment. Mono plays on both sides, so it counts twice. */
   function loudness(ch) {
-    const len = ch[0].length, n = Math.min(len, RATE * 0.4), hop = Math.max(1, Math.floor(n / 4));
+    const len = ch[0].length, n = Math.min(len, RATE * 0.4), per = len < RATE * 0.4 ? 1 : 4, hop = n / per; // windows of 0.4 s, a quarter further each time; a shorter sound is one window
     if (!len) return -120;
-    const sum = new Float64Array(len + 1);
-    for (const c of ch) { const k = kWeight(c); let s = 0; for (let i = 0; i < len; i++) { s += k[i] * k[i]; sum[i + 1] += s * (ch.length === 1 ? 2 : 1); } }
-    const z = []; for (let i = 0; i + n <= len; i += hop) z.push((sum[i + n] - sum[i]) / n);
+    const blocks = new Float64Array(Math.floor(len / hop)), z = [];
+    for (const c of ch) addHeard(c, blocks, hop);
+    for (let b = 0; b + per <= blocks.length; b++) { let s = 0; for (let k = 0; k < per; k++) s += blocks[b + k]; z.push(s * (ch.length === 1 ? 2 : 1) / n); }
     const lufs = v => -0.691 + 10 * Math.log10(Math.max(v, 1e-12)), avg = a => a.reduce((s, v) => s + v, 0) / a.length;
     const on = z.filter(v => lufs(v) > -70);
     if (!on.length) return -120;

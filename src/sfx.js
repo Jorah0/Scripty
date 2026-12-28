@@ -320,7 +320,7 @@
       if (!plain) lastVar[id] = v;
       const file = !!(target && typeof target === 'object' && (target.path || target.url)), made = !file && target && typeof target === 'object' && target.recipe;
       if (routed && onRouted && (file || made || RECIPES[id])) {
-        onRouted({ type: 'play', n: ++routeN, id, ...(file ? { file: true, level: lv(target) } : made ? { layers: made.layers } : {}),
+        onRouted({ type: 'play', n: ++routeN, id, ...(file ? { file: true, level: Math.min(lv(target), 1 / (volume * v.gain)) /* as heard here: playFile goes no louder than 1 */ } : made ? { layers: made.layers } : {}),
           v: { pitch: v.pitch, gain: v.gain, offset: v.offset }, volume, max: maxSeconds || 0 });
       }
       if (file) return playFile(target, maxSeconds, v, routed);

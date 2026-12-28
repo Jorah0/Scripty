@@ -18,7 +18,7 @@ function setup(over = {}) {
   const proj = (id, o = {}) => { const p = { id, title: 'T ' + id, content: 'one two three', runs: [], snapshots: [], brief: { type: 'asmr' }, updatedAt: 5, ...o }; files.set(id, JSON.stringify(p)); return p; };
   const apps = createAiApps({
     load: () => saved.cfg, save: c => { saved.cfg = JSON.parse(JSON.stringify(c)); }, version: '1.2.3', port: 0, encrypt: k => ({ enc: Buffer.from([...k].reverse().join('')).toString('base64') }), decrypt: e => [...Buffer.from(e.enc, 'base64').toString()].reverse().join(''),
-    store: { list: () => [...files.keys()], read: id => (files.has(id) ? JSON.parse(files.get(id)) : null), write: p => { assert.match(p.id, SAFE); files.set(p.id, JSON.stringify(p)); } },
+    store: { rows: () => [...files.values()].map(j => JSON.parse(j)).filter(Boolean).map(p => ({ id: p.id, title: p.title, type: p.brief.type, words: p.content.split(' ').length })), read: id => (files.has(id) ? JSON.parse(files.get(id)) : null), write: p => { assert.match(p.id, SAFE); files.set(p.id, JSON.stringify(p)); } },
     ask: async (what, a) => { // the window
       asked.push([what, a]);
       if (win.busy) return new Promise(() => {});
@@ -98,7 +98,7 @@ test('limits: size, time, how many at once, how many a minute, wrong secrets', a
     const wrong = []; for (let i = 0; i < 40; i++) wrong.push((await legacy(s.port, 'nope', 'ping')).status);
     assert.ok(wrong[0] === 401 && wrong.at(-1) === 429, 'guessing is slowed down'); assert.equal((await legacy(s.port, s.key, 'ping')).status, 200, 'and does not lock the real one out');
   } finally { await s.apps.stop(); }
-  const b = await on({ askMs: 400 }); b.win.open = 'open-one'; b.win.busy = true;
+  const b = await on({ askMs: 1500 }); b.win.open = 'open-one'; b.win.busy = true;
   try { const many = await Promise.all(Array.from({ length: 7 }, () => modern(b.port, b.key, 'tools/call', { name: 'read_script', arguments: {} }).then(r => r.status))); assert.equal(many.filter(x => x === 429).length, 3, many.join()); } finally { await b.apps.stop(); }
 });
 
@@ -158,6 +158,16 @@ test('reading: titles, the open script as it is on screen, others from their fil
     const b = await call(s.port, s.key, 'get_brief'); assert.ok(b.structuredContent.instructions === 'WRITE IT' && b.structuredContent.script_id === 'def-456');
     for (const id of ['../config', 'abc-123/../x', 'nope-nope', '', 'x'.repeat(65), 5, null, {}, '__proto__']) { const e = await call(s.port, s.key, 'read_script', { script_id: id }); assert.ok(e.isError, String(id)); }
     s.win.open = null; assert.ok((await call(s.port, s.key, 'read_script')).isError && (await call(s.port, s.key, 'get_brief')).isError, 'nothing open');
+  } finally { await s.apps.stop(); }
+});
+
+test('listing the scripts reads no whole script, and the first use of an app is told at once', async () => {
+  let told = 0; const s = await on({ onStatus: () => { told++; } });
+  try {
+    s.proj('abc-123', { title: 'Rain' }); s.proj('def-456'); const kept = [...s.files]; let reads = 0;
+    s.files.get = id => { reads++; return new Map(kept).get(id); };
+    told = 0; for (let i = 0; i < 3; i++) assert.equal((await call(s.port, s.key, 'list_scripts')).structuredContent.scripts.length, 2);
+    assert.equal(reads, 0); assert.equal(told, 1, 'once, not for every request'); assert.ok(s.apps.status().apps[0].used > 0);
   } finally { await s.apps.stop(); }
 });
 

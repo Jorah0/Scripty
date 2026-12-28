@@ -123,7 +123,7 @@ function createChatGPT({ load, save, encrypt, decrypt, openBrowser, fetchFn, now
     if (!cfg.plan) throw new Told('You are signed in, but Scripty is not allowed to use your ChatGPT plan. Allow it on the AI page.');
     if (tokens.exp - now() > EARLY && tokens.access !== refused) return tokens.access;
     if (!refreshing) refreshing = refresh().finally(() => { refreshing = null; });
-    await refreshing;
+    try { await refreshing; } catch (e) { if (!tokens || tokens.access === refused || tokens.exp - now() < 60000) throw e; } // still good for a minute or more: use it, the next request tries again
     if (!tokens) throw new Told('Sign in again with ChatGPT on the AI page.');
     if (!cfg.plan) throw new Told('Scripty is no longer allowed to use your ChatGPT plan. Allow it on the AI page.');
     return tokens.access;

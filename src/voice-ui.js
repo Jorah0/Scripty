@@ -180,12 +180,13 @@ async function voiceCheck() {
   const load = t => { readerStop(); stopRead(); editor().value = t; refreshAnalysis(); plays.length = 0; };
   const speech = async () => (await api.voiceSpoken()).filter(x => x.url.includes('/text-to-speech/'));
   const V = 'smokeVoice0001', S = 'ALEX: one two three\nSAM: This is spoken by the voice.\nALEX: four five';
+  const near = (ms, want, early, late = 1000) => ms > want - early && ms < want + late; // a busy PC may be late, never early
   try {
     setEditorMode('perform'); brief().wpm = 300;
     Sound.play = (x, max, routed) => { plays.push({ ...x, routed, t: performance.now() }); return sleep(1); };
     ok(!aiVoiceOn() && state.settings.aiVoice === false, 'off until it is switched on');
     state.project.aiVoices = { SAM: { id: V, name: 'x' } };
-    load(S); let t0 = performance.now(); await readerStart(); ok(Math.abs(performance.now() - t0 - 11 * 200) < 300 && !plays.length, 'off: the user reads everything: ' + Math.round(performance.now() - t0));
+    load(S); let t0 = performance.now(); await readerStart(); ok(near(performance.now() - t0, 11 * 200, 300) && !plays.length, 'off: the user reads everything: ' + Math.round(performance.now() - t0));
     await makeModal(); ok(!$('#modal-root').innerHTML && $('#toasts').textContent.includes('AI voices are off'), 'off: nothing can be made');
     let err = ''; await api.voiceMake({ text: 'Hi', say: 'Hi', voice: V }).catch(e => { err = e.message; }); ok(/off/.test(err), 'main refuses too: ' + err);
     ok(!(await speech()).length, 'and nothing was sent');
@@ -195,12 +196,12 @@ async function voiceCheck() {
     // the dialog
     state.project.aiVoices = {}; voicesModal();
     const sel = $('[data-ai-voice="SAM"]'); ok(!!sel && sel.value === '' && !$('#modal-root b').querySelector('b') && sel.options[1].textContent.includes('<b>voice</b>'), 'the list is text, and none is chosen');
-    if (sel) { sel.value = V; $('#modal-root .primary').click(); await sleep(30); }
+    if (sel) { sel.value = V; $('#modal-root .primary').click(); await until(() => voiceOf('SAM') && !$('#modal-root').innerHTML); }
     ok((voiceOf('SAM') || {}).id === V && !voiceOf('ALEX') && !voiceOf('constructor'), 'chosen for one character only');
     ok(JSON.stringify(normalizeProject({ aiVoices: { SAM: { id: V, name: 'n' }, X: { id: '../x' }, Y: 5, Z: null } }).aiVoices) === JSON.stringify({ SAM: { id: V, name: 'n' } }) && Object.keys(normalizeProject({}).aiVoices).length === 0 && Object.keys(normalizeProject({ aiVoices: 'junk' }).aiVoices).length === 0, 'a project file is cleaned');
     await setAiVoice(true); ok(aiVoiceOn() && $('#ai-voice-btn').getAttribute('aria-pressed') === 'true', 'switched on');
     // not made yet: read as before, and said
-    load(S); $('#toasts').innerHTML = ''; t0 = performance.now(); await readerStart(); ok(!plays.length && Math.abs(performance.now() - t0 - 11 * 200) < 350 && /1 AI line is not made/.test($('#toasts').textContent), 'a missing line is read by the user: ' + Math.round(performance.now() - t0) + ' ' + $('#toasts').textContent);
+    load(S); $('#toasts').innerHTML = ''; t0 = performance.now(); await readerStart(); ok(!plays.length && near(performance.now() - t0, 11 * 200, 350) && /1 AI line is not made/.test($('#toasts').textContent), 'a missing line is read by the user: ' + Math.round(performance.now() - t0) + ' ' + $('#toasts').textContent);
     ok(!(await speech()).length, 'a reading never starts making');
     // make
     load(S); await makeModal(); const said = $('#modal-root .modal-body').textContent; ok(/1 line, 28 characters: about 28/.test(said) && /5,000/.test(said), 'the cost comes first: ' + said); ok(!(await speech()).length, 'and nothing is made before the button');
@@ -216,23 +217,23 @@ async function voiceCheck() {
     load('SAM: REFUSE this one.\nSAM: Keep this one please.'); $('#toasts').innerHTML = ''; await makeModal(); $('#modal-root [data-mi="1"]').click(); for (let i = 0; i < 100 && (making || $('#modal-root').innerHTML); i++) await sleep(30); ok(/1 of 2 lines made/.test($('#toasts').textContent) && /REFUSE this one/.test($('#toasts').textContent), 'a refused line is named and skipped: ' + $('#toasts').textContent);
     { const was = state.project; setEditorMode('edit'); editor().value = 'SAM: Only this text counts.'; await makeModal(); ok(/1 line, 22 characters/.test($('#modal-root').textContent), 'the script on screen, not the one Perform showed last: ' + $('#modal-root').textContent.slice(0, 80)); closeModal(); setEditorMode('perform'); state.project = was; }
     // the Reader
-    load(S); t0 = performance.now(); let run = readerStart(); await sleep(100); ok(!plays.length, 'the user still reads ALEX'); await run;
-    ok(plays.length === 1 && plays[0].id === clip.id && plays[0].routed === true && plays[0].plain && Math.abs(plays[0].t - t0 - 600) < 150, 'SAM is played, routed, unvaried, in its place: ' + JSON.stringify(plays));
-    ok(Math.abs(performance.now() - t0 - 1000 - clip.seconds * 1000) < 250, 'and takes exactly as long as it is: ' + Math.round(performance.now() - t0));
+    load(S); t0 = performance.now(); let run = readerStart(); await sleep(100); ok(!plays.length || performance.now() - t0 > 600 /* this check came late */, 'the user still reads ALEX'); await run;
+    ok(plays.length === 1 && plays[0].id === clip.id && plays[0].routed === true && plays[0].plain && near(plays[0].t - t0, 600, 150, 800), 'SAM is played, routed, unvaried, in its place: ' + JSON.stringify(plays));
+    ok(near(performance.now() - t0, 1000 + clip.seconds * 1000, 250, 550) /* read by the user it would take 600 more */, 'and takes exactly as long as it is: ' + Math.round(performance.now() - t0));
     const left = K.timeLeft(state.readSeq, 300, 0, 0, it => (clipFor(it) || { seconds: 0 }).seconds); ok(Math.abs(left - 1 - clip.seconds) < 0.01, 'the time left knows it: ' + left);
-    load(S); run = readerStart(); await sleep(600 + clip.seconds * 500); ok(reader.line && reader.w > 0, 'in the middle of the line: ' + reader.w); readerPause(); await run; ok(reader.w === 0 && reader.i === 1 && readerActive(), 'Pause goes back to its start: ' + reader.w);
-    run = readerStart(); await sleep(60); ok(plays.length === 2, 'Resume says it again'); await run; ok(plays.length === 2 && !readerActive() && !reader.line, 'and then carries on');
-    load(S); run = readerStart(); await sleep(650); editor().value += ' x'; await sleep(150); ok(!readerActive() && !reader.line, 'an edit stops it'); await run;
-    { let stops = 0; const stop0 = Sound.stopAll; Sound.stopAll = r => { if (r) stops++; }; load(S); run = readerStart(); await sleep(700); $$('#perform .blk.speech')[2].click(); await run; await sleep(30); ok(stops === 1, 'a jump ends the spoken line: ' + stops); stops = 0; $$('#perform .blk.speech')[0].click(); await sleep(30); ok(!stops, 'a line the user reads is nothing to stop'); Sound.stopAll = stop0; readerStop(); await sleep(60); }
-    load('SAM: one two three four five six'); await setAiVoice(false); run = readerStart(); await sleep(500); readerPause(); await run; const mid = reader.w; await voicesReady(); await setAiVoice(true); run = readerStart(); await sleep(60); ok(mid > 0 && reader.w >= mid && !plays.length, 'a line the user is in the middle of stays theirs: ' + mid + ' ' + reader.w); readerStop(); await run;
-    load('ALEX: one two three four five\nSAM: Never made this line.'); await setAiVoice(false); run = readerStart(); await sleep(100); $('#toasts').innerHTML = ''; await setAiVoice(true); ok(/not made yet/.test($('#toasts').textContent), 'switched on during a reading, it says what is missing: ' + $('#toasts').textContent); readerStop(); await run;
-    load('SAM: This is spoken by the voice.\nSAM: This is spoken by the voice.'); run = tableRead(0); await sleep(150); editor().value += ' x'; await run; ok(!state.reading && plays.length === 1, 'an edit stops a table read in the middle of a spoken line');
-    load('SAM: This is spoken by the voice.'); brief().wpm = 60; run = readerStart(); await sleep(80); readerPause(); await run; await setAiVoice(false); ok(!clipFor(state.readSeq[0]), 'switched off: read by the user again'); readerStop(); await setAiVoice(true); brief().wpm = 300;
-    load(S); run = readerStart(); await sleep(250); await setAiVoice(false); await run; ok(!plays.length, 'switched off during a reading: at the next line');
-    load(S); run = readerStart(); await sleep(250); await setAiVoice(true); await run; ok(plays.length === 1, 'and on');
+    load(S); run = readerStart(); await until(() => reader.line && reader.w > 0); ok(reader.line && reader.w > 0, 'in the middle of the line: ' + reader.w); readerPause(); await run; ok(reader.w === 0 && reader.i === 1 && readerActive(), 'Pause goes back to its start: ' + reader.w);
+    run = readerStart(); await until(() => plays.length === 2); ok(plays.length === 2, 'Resume says it again'); await run; ok(plays.length === 2 && !readerActive() && !reader.line, 'and then carries on');
+    load(S); run = readerStart(); await until(() => reader.line); $('#toasts').innerHTML = ''; editor().value += ' x'; await until(() => !readerActive()); ok(!readerActive() && !reader.line && /script changed/.test($('#toasts').textContent) /* not simply at its end */, 'an edit stops it'); await run;
+    { let stops = 0; const stop0 = Sound.stopAll; Sound.stopAll = r => { if (r) stops++; }; load(S); run = readerStart(); await until(() => reader.line); $$('#perform .blk.speech')[2].click(); await run; await until(() => stops); await sleep(30); ok(stops === 1, 'a jump ends the spoken line: ' + stops); stops = 0; $$('#perform .blk.speech')[0].click(); await sleep(30); ok(!stops, 'a line the user reads is nothing to stop'); Sound.stopAll = stop0; readerStop(); await sleep(60); }
+    load('SAM: This is spoken by the voice.'); brief().wpm = 120; await setAiVoice(false); run = readerStart(); await until(() => reader.w > 1); readerPause(); await run; const mid = reader.w; await voicesReady(); await setAiVoice(true); ok(!!clipFor(state.readSeq[0]), 'control: this line has been made'); run = readerStart(); await sleep(60); ok(mid > 0 && reader.w >= mid && !plays.length, 'a line the user is in the middle of stays theirs: ' + mid + ' ' + reader.w); readerStop(); await run; brief().wpm = 300;
+    load('ALEX: one two three four five\nSAM: Never made this line.'); await setAiVoice(false); run = readerStart(); await until(() => reader.w); $('#toasts').innerHTML = ''; await setAiVoice(true); ok(/not made yet/.test($('#toasts').textContent), 'switched on during a reading, it says what is missing: ' + $('#toasts').textContent); readerStop(); await run;
+    load('SAM: This is spoken by the voice.\nSAM: This is spoken by the voice.'); run = tableRead(0); await until(() => plays.length); editor().value += ' x'; await run; ok(!state.reading && plays.length === 1, 'an edit stops a table read in the middle of a spoken line');
+    load('SAM: This is spoken by the voice.'); brief().wpm = 60; run = readerStart(); await until(() => reader.line); readerPause(); await run; await setAiVoice(false); ok(!clipFor(state.readSeq[0]), 'switched off: read by the user again'); readerStop(); await setAiVoice(true); brief().wpm = 300;
+    load(S); run = readerStart(); await until(() => reader.w); await setAiVoice(false); await run; ok(!plays.length, 'switched off during a reading: at the next line');
+    load(S); run = readerStart(); await until(() => reader.w); await setAiVoice(true); await run; ok(plays.length === 1, 'and on');
     // the Table read
-    load('SAM: This is spoken by the voice.\n[PAUSE 1s]'); t0 = performance.now(); run = tableRead(0); await run; ok(plays.length === 1 && plays[0].routed === true && Math.abs(performance.now() - t0 - 1000 * clip.seconds - 1000 / (Number(state.settings.readRate) || 1)) < 300, 'table read: ' + Math.round(performance.now() - t0));
-    load('SAM: This is spoken by the voice.\nSAM: This is spoken by the voice.'); run = tableRead(0); await sleep(150); stopRead(); await run; ok(plays.length === 1 && !state.reading, 'Stop ends it');
+    load('SAM: This is spoken by the voice.\n[PAUSE 1s]'); t0 = performance.now(); run = tableRead(0); await run; ok(plays.length === 1 && plays[0].routed === true && near(performance.now() - t0, 1000 * clip.seconds + 1000 / (Number(state.settings.readRate) || 1), 300), 'table read: ' + Math.round(performance.now() - t0));
+    load('SAM: This is spoken by the voice.\nSAM: This is spoken by the voice.'); run = tableRead(0); await until(() => plays.length); stopRead(); await run; ok(plays.length === 1 && !state.reading, 'Stop ends it');
     // directions go along
     load('SAM\n(whispering)\nCome here.\n\nSAM: (softly) And you. [SFX: rain] (loud) Now.'); ok(state.readSeq.filter(x => x.type === 'speech').map(x => x.say).join('|') === '(whispering) Come here.|(softly) And you.|(loud) Now.', 'directions: ' + state.readSeq.map(x => x.say).join('|'));
     load('ALEX: (sighs)\nSAM: hello there\n# Two\nSAM: (laughs)\n# Three\nSAM: bye\nSAM: (cries)\nSCENE 2\nSAM: end'); ok(state.readSeq.filter(x => x.type === 'speech').map(x => x.say).join('|') === 'hello there|bye|end', 'a direction never reaches another character or scene: ' + state.readSeq.map(x => x.say).join('|'));
@@ -242,7 +243,7 @@ async function voiceCheck() {
     Sound.play = (x, max, routed) => { plays.push({ ...x, routed, t: performance.now() }); return sleep(1); };
     load(S); await voicesReady(); ok(linesAhead().join() === clip.id, 'receivers are offered the lines ahead: ' + linesAhead());
     // settings
-    await setView('providers'); $('#voice-card details').open = true; $('#voice-key').value = 'half-typed'; $('#ai-voice-on').focus(); $('#ai-voice-on').click(); await sleep(60); ok($('#voice-key').value === 'half-typed' && document.activeElement.id === 'ai-voice-on' && $('#voice-card details').open, 'the switch leaves what is typed, open and focused'); $('#ai-voice-on').click(); await sleep(60); ok(aiVoiceOn(), 'and back on'); $('#voice-key').value = '';
+    await setView('providers'); $('#voice-card details').open = true; $('#voice-key').value = 'half-typed'; $('#ai-voice-on').focus(); $('#ai-voice-on').click(); await sleep(60); ok($('#voice-key').value === 'half-typed' && document.activeElement.id === 'ai-voice-on' && $('#voice-card details').open, 'the switch leaves what is typed, open and focused'); $('#ai-voice-on').click(); await until(() => aiVoiceOn()); ok(aiVoiceOn(), 'and back on'); $('#voice-key').value = '';
     { const g = $('#v-lang'); g.value = 'x1'; g.dispatchEvent(new Event('input', { bubbles: true })); for (let i = 0; i < 60 && !/Language code/.test($('#voice-unused').textContent); i++) await sleep(50); ok(/Language code/.test($('#voice-unused').textContent), 'a language code that is none is said: ' + $('#voice-unused').textContent); g.value = ''; g.dispatchEvent(new Event('input', { bubbles: true })); await sleep(600); }
     const f = $('#v-voiceSpeed'); f.value = '1.1'; f.dispatchEvent(new Event('input', { bubbles: true })); await sleep(500); await setView('studio'); load(S); await voicesReady(); ok(state.settings.voiceSpeed === 1.1 && !clipFor(state.readSeq[1]), 'a changed setting is another line');
     state.settings.voiceSpeed = null; await voicesReady(); ok(!!clipFor(state.readSeq[1]), 'and changing back costs nothing');

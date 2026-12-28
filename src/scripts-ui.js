@@ -137,12 +137,13 @@ Object.assign(ACTIONS, {
     if (s && s.project) { await setView('studio'); setTool('cues'); }
   },
   'ss-ai': async () => {
-    const s = ss.sel, m = primaryMember();
+    const s = ss.sel, m = primaryMember(), by = m.provider; // m is the live setting: the writer can be changed while it writes
     if (s.req) return ssStopAI();
     if (!checkReady([m])) return;
     const p = SS.prompt(SS.head(s.text)), req = s.req = uid(); renderScripts();
     let got = [], failed = '';
     try { got = SS.parse(await callAI(m, p.system, p.user, null, req, { temperature: 0.5 }), s.text); } catch (e) { failed = cleanErr(e); }
+    for (const e of got) e.by = by; // kept for ss-use
     s.req = '';
     const lineOf = e => s.text.lastIndexOf('\n', e.start - 1), taken = new Set(s.edits.filter(e => e.label !== 'Pause').map(lineOf)), more = got.filter(e => !taken.has(lineOf(e))); // one sound to a line
     s.edits = [...s.edits, ...more].sort((a, b) => a.start - b.start);
@@ -177,11 +178,12 @@ Object.assign(ACTIONS, {
       if (state.project !== s.project || editor().value !== s.text) return toast('The script changed since it was scanned, so nothing was added. Scan it again.', 'err');
       ss.sel = null; await setView('studio');
       if (!edits.length) return;
-      const snap = replaceEditor(text, 'Before adding sounds'); setTool('cues');
+      const snap = replaceEditor(text, 'Before adding sounds'); for (const e of edits) if (e.by) notePlanText(e.by); setTool('cues');
       return toast(said, 'ok', { label: 'Undo', fn: undoFor(snap) });
     }
     const p = newProject('asmr');
     Object.assign(p, { title: s.title || 'Untitled script', content: text, origin: cleanOrigin({ ...s, terms: s.licence ? [] : SS.terms(s.text) }) }); p.brief.mode = 'fix';
+    p.planText = edits.some(e => e.by && isPlan(e.by)); // as notePlanText does for the open script
     if (text !== s.text) p.snapshots = [{ id: uid(), t: Date.now(), label: 'As you found it', content: s.text, words: K.countWords(s.text), auto: false }];
     s.saving = true;
     const opened = await openProjectObj(p).finally(() => { s.saving = false; });
@@ -195,8 +197,8 @@ Object.assign(ACTIONS, {
 /** Self-check: the search, the browser and the AI are stand-ins. */
 async function scriptsCheck() {
   const errs = [], ok = (c, m) => { if (!c) errs.push(m); };
-  const was = state.project, keep = { api: scriptApi, call: callAI, text: editor().value, engine: JSON.parse(JSON.stringify(state.settings.engine)), ready: state.providers.ollama.ready, toasts: $('#toasts').innerHTML, safe: state.settings.scriptsSafe, refs: [...state.settings.styleRefs], tool: state.tool, snaps: [...was.snapshots] };
-  const click = q => $(q).click(), until = async f => { for (let i = 0; i < 100 && !f(); i++) await sleep(20); return f(); }, opened = []; let made = null;
+  const was = state.project, keep = { api: scriptApi, call: callAI, text: editor().value, engine: JSON.parse(JSON.stringify(state.settings.engine)), ready: state.providers.ollama.ready, plan: state.providers.chatgpt.ready, planText: was.planText, toasts: $('#toasts').innerHTML, safe: state.settings.scriptsSafe, refs: [...state.settings.styleRefs], tool: state.tool, snaps: [...was.snapshots] };
+  const click = q => $(q).click(), opened = []; let made = null;
   try {
     const page = '<div class="ws-header"><span class="contributor-text">by <span class="fn">Nathaniel <b>H</b></span></span></div><p>Listen to the rain<span class="pagenum">12</span> on the roof of this old house, and come a little closer to me now, my dear friend, for the night is long.</p><p>(thunder rolls)</p><p>He knocked on the door. &lt;img src=x onerror="window.__ss=1"&gt;</p><div class="licenseContainer"><style>x{}</style>Creative Commons  Attribution 3.0</div><script>window.__ss = 1</scr' + 'ipt>';
     let slow = null, sent = ''; const row = { id: 7, title: '<img src=x onerror="window.__ss=1">Night', words: 1900, about: '<b>bold</b>', page: 'https://en.wikisource.org/?curid=7' };
@@ -213,11 +215,11 @@ async function scriptsCheck() {
     ok(s.author === 'Nathaniel H' && s.licence === 'From Wikisource. Creative Commons Attribution 3.0' && !/Commons/.test(s.text) && !/12|window\.__ss = 1/.test(s.text) && s.edits.map(e => e.label).join() === 'Gentle rain,thunder rolls,Soft knock', 'it is read and scanned: ' + JSON.stringify([s.author, s.text, s.edits.map(e => e.label)]));
     ok($('#ss-text-out').textContent.includes('the night is long. [SFX: Gentle rain]') && !$('#ss-out img') && /Wikisource/.test($('#ss-out').textContent), 'and shown with its sounds');
     const box = $('[data-ss-edit="2"]'); box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true })); ok(state.view === 'scripts' && !state.genRun, 'Ctrl+Enter on a sound starts nothing'); box.focus(); box.click(); ok(!$('#ss-text-out').textContent.includes('Soft knock') && document.activeElement === box, 'a sound can be left out');
-    Object.assign(state.settings.engine, { mode: 'single', single: { provider: 'ollama', model: 'm' } }); state.providers.ollama.ready = true;
+    Object.assign(state.settings.engine, { mode: 'single', single: { provider: 'chatgpt', model: 'm' } }); state.providers.ollama.ready = state.providers.chatgpt.ready = true;
     const at = s.text.split('\n').findIndex(l => l.startsWith('He knocked')) + 1; callAI = async (m, sys, user) => { sent = user; return '1: [SFX: second one here]\n' + at + ': [SFX: candle flame flutter]\n' + at + ': New words.'; };
     s.edits = s.edits.filter(e => e.label !== 'Soft knock'); click('[data-action="ss-ai"]'); ok(await until(() => sent && !s.req) && s.edits.length === 3 && s.edits[2].kind === 'ai' && !$('#ss-text-out').textContent.includes('New words'), 'the AI can only add sounds, one to a line: ' + JSON.stringify(s.edits));
     ok(state.project === was, 'nothing is made before Use'); click('[data-action="ss-use"]'); await until(() => state.project !== was && state.view === 'studio' && !ss.sel && state.tool === 'cues'); made = state.project;
-    ok(made !== was && made.brief.type === 'asmr' && made.origin.author === 'Nathaniel H' && made.origin.url === row.page && editor().value.includes('[SFX: thunder rolls]') && made.snapshots.some(x => x.content === s.text) && !window.__ss, 'Use makes a new ASMR script that knows its author: ' + JSON.stringify(made.origin)); ok(/Nathaniel H/.test($('#view-studio').textContent), 'the Sounds page names them');
+    ok(made !== was && made.brief.type === 'asmr' && made.origin.author === 'Nathaniel H' && made.origin.url === row.page && editor().value.includes('[SFX: thunder rolls]') && made.snapshots.some(x => x.content === s.text) && !window.__ss, 'Use makes a new ASMR script that knows its author: ' + JSON.stringify(made.origin)); ok(/Nathaniel H/.test($('#view-studio').textContent), 'the Sounds page names them'); ok(made.planText === true, 'a cue the ChatGPT plan wrote marks the new script');
     let copied = ''; Object.defineProperty(navigator.clipboard, 'writeText', { configurable: true, value: async t => { copied = t; } }); ACTIONS['copy-credits'](); delete navigator.clipboard.writeText; ok(/^Script: ".*Night" by Nathaniel H, From Wikisource. Creative Commons Attribution/.test(copied), 'credits name the author: ' + copied);
     ok(normalizeProject({ ...made, origin: { title: 4, author: 'A', url: 'javascript:alert(1)', terms: ['x', 5] } }).origin.url === '' && normalizeProject({ ...made, origin: 'x' }).origin === null, 'an odd project file is made whole');
     // the open script: only cues go in, an edit in between stops it, and it can be undone
@@ -225,6 +227,13 @@ async function scriptsCheck() {
     put(own); await ACTIONS['ss-scan-open'](); ok(ss.sel.edits.length === 1 && !ss.sel.quiet && /Put these/.test($('#ss-out').textContent), 'the open script is scanned');
     put(own + ' More.'); $('#toasts').innerHTML = ''; await ACTIONS['ss-use'](); ok(/changed/.test($('#toasts').textContent) && editor().value === own + ' More.', 'typing since then is not lost'); put(own);
     await ACTIONS['ss-use'](); ok(editor().value === 'WREN: Let me pour you some tea. [SFX: Pouring water]\n\nWREN: Sleep now.' && state.view === 'studio', 'its sounds go in: ' + editor().value); [...$$('#toasts button')].pop().click(); ok(editor().value === own, 'and out again');
+    // a cue the ChatGPT plan wrote marks the open script too: who wrote it counts, not who is chosen by the time it is there, and not one left out
+    { const cues = async (by, then, leaveOut) => {
+        put(own); state.project.planText = false; Object.assign(state.settings.engine, { mode: 'single', single: { provider: by, model: 'm' } }); await ACTIONS['ss-scan-open']();
+        let go = null; callAI = () => new Promise(r => { go = r; }); click('[data-action="ss-ai"]'); await until(() => go); state.settings.engine.single.provider = then; go('3: [SFX: candle flame flutter]'); await until(() => !ss.sel.req);
+        const e = ss.sel.edits.find(x => x.kind === 'ai'); if (leaveOut) ss.sel.off.add(e); await ACTIONS['ss-use'](); return [!!e && editor().value.includes(e.label), state.project.planText].join(); };
+      const got = [await cues('chatgpt', 'chatgpt'), await cues('chatgpt', 'ollama'), await cues('chatgpt', 'chatgpt', true), await cues('ollama', 'chatgpt'), await cues('ollama', 'ollama')].join(' ');
+      ok(got === 'true,true true,true false,false true,false true,false', 'plan cues mark the script they go into: ' + got); put(own); }
     // pasted
     await setView('scripts'); $('#ss-text').value = '[F4A] A quiet night [Comfort]\nFree to use with credit to me.\n(door opens)\nHello.'; $('#ss-url').value = 'file:///c:/x'; click('[data-action="ss-paste"]'); ok(!ss.sel, 'a link that is not a web page is refused');
     $('#ss-url').value = ''; click('[data-action="ss-paste"]'); ok(ss.sel && ss.sel.title === 'A quiet night' && /credit to me/.test($('#ss-out .card').textContent) && ss.sel.edits.length === 1, 'a pasted script shows what its author asks'); click('[data-action="ss-back"]'); ok(!ss.sel && $('#ss-text').value, 'Back keeps what was pasted');
@@ -236,7 +245,7 @@ async function scriptsCheck() {
     $('#brief-body [data-action="baseline-on"]').click(); ok(!refs[0].on && !sentRef(), 'switched off, it stays home');
     $('#brief-body [data-action="baseline-rm"]').click(); ok(!state.settings.styleRefs.length, 'it can be removed'); [...$$('#toasts button')].pop().click(); ok(state.settings.styleRefs.length === 1, 'and put back'); brief().mode = mode;
   } catch (e) { errs.push('threw ' + (e.stack || e)); } finally {
-    scriptApi = keep.api; callAI = keep.call; state.providers.ollama.ready = keep.ready; state.settings.engine = keep.engine; state.settings.scriptsSafe = keep.safe; state.settings.styleRefs = keep.refs; renderBrief();
+    scriptApi = keep.api; callAI = keep.call; state.providers.ollama.ready = keep.ready; state.providers.chatgpt.ready = keep.plan; was.planText = keep.planText; state.settings.engine = keep.engine; state.settings.scriptsSafe = keep.safe; state.settings.styleRefs = keep.refs; renderBrief();
     Object.assign(ss, { q: '', voice: '', list: null, sel: null, busy: '' }); $('#ss-form').innerHTML = '';
     if (state.project !== was) { await openProjectObj(was); if (made) await api.deleteProject(made.id).catch(() => {}); }
     await setView('studio'); editor().value = keep.text; was.snapshots = keep.snaps; markDirty(); refreshAnalysis(); setTool(keep.tool); $('#toasts').innerHTML = keep.toasts; saveSettings();

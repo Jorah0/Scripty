@@ -64,11 +64,13 @@ async function expandRun(x) {
       const lane = addLane(r, m, 'Part ' + (i + 1)), out = await runLane(r, lane, Expand.prompt(x.doc, { where: x.where, i, n, words: Math.min(p.each, Expand.PART), note: x.note.trim(), brief: b }));
       lanePrompts.delete(lane.id); // not an example to learn from: the text below is not what this prompt was answered with
       if (out && !r.cancelled) {
-        const at = x.where;
-        x.doc = Expand.apply(x.doc, Expand.parse(out).ops, Expand.zone(x.doc, at, i, n)).doc;
-        if (typeof at === 'object' && !x.doc.lines.includes(at)) x.where = x.cursor = x.doc.lines.find(l => l.was != null && l.was === (at.was == null ? at.text : at.was)) || x.doc.lines[0]; // that line itself was adjusted
+        const done = Expand.apply(x.doc, Expand.parse(out).ops, Expand.zone(x.doc, x.where, i, n));
+        x.doc = done.doc;
+        if (isPlan(lane.provider)) x.plan = lane.provider; // kept for longer-use; m is the live setting, which can change meanwhile
+        x.cursor = done.moved.get(x.cursor) || x.cursor; x.where = done.moved.get(x.where) || x.where; // that line itself was adjusted, wherever this part went
       }
       lane.text = Expand.result(x.doc); // AI Runs offers it for the script, so it has to be the script and not the AI's instructions
+      delete lane.ended; // the script itself is whole: only the unfinished last block was left out
       if (!out || r.cancelled) { x.status = r.cancelled ? 'Stopped.' : 'Stopped: ' + (lane.error || 'the AI gave no answer.'); if (r.lanes.length > 1) r.final = r.lanes.at(-2).id; break; }
       r.final = lane.id; r.lanes = r.lanes.slice(-2); // each part holds the whole script so far, so the older ones would only fill the project file
       weak = wordsOf(lane.text) - have < 40 ? weak + 1 : 0;
@@ -92,6 +94,7 @@ Object.assign(ACTIONS, {
     if (lane) lane.text = text;
     if (state.project !== x.proj || editor().value !== x.base) return toast('The script changed since you opened this, so nothing was replaced. The longer version is in AI Runs.', 'err');
     const snap = replaceEditor(text, 'Before making it longer');
+    notePlanText(x.plan);
     if (lane) x.last.applied = lane.id;
     closeModal(); renderToolIf('runs'); markDirty();
     toast('The script is longer now: ' + wordsOf(text).toLocaleString() + ' words.', 'ok', { label: 'Undo', fn: undoFor(snap) });

@@ -60,7 +60,7 @@
       this.sound.musicAs(want ? { id: m.id, blob: h.sound } : null, want ? m.volume * this.config.volume : 0);
     }
     async setConfig(m) {
-      const gen = ++this.gen, on = m.on === true, method = m.method === 'live' ? 'live' : 'there';
+      const gen = ++this.gen, life = this.lives, on = m.on === true, method = m.method === 'live' ? 'live' : 'there';
       if (this.config.on && (!on || (method === 'live' && this.config.method !== 'live'))) this.sound.stopReceived();
       this.config = { on, method, volume: num(m.volume, 0, 1, 1) };
       let total = 0;
@@ -72,16 +72,20 @@
       for (const [id, h] of this.held) if (!want.has(id) || want.get(id).ver !== h.ver) this.held.delete(id);
       for (const s of want.values()) if (!this.held.has(s.id)) this.held.set(s.id, { ver: s.ver, sound: null });
       this.tell(); this.tune();
-      for (const s of want.values()) {
-        const h = this.held.get(s.id);
-        if (!h || h.sound || h.ver !== s.ver) continue;
-        for (const life = this.lives; !h.sound; ) {
+      const open = s => { const h = this.held.get(s.id); return h && !h.sound && h.ver === s.ver ? h : null; };
+      for (let left = [...want.values()]; ;) { // in rounds: one that keeps failing must not hold up the ones after it
+        for (const s of left) {
+          const h = open(s);
+          if (!h) continue;
           try { h.getting = h.getting || this.fetchSound(s); h.sound = await h.getting; h.failed = false; } catch { h.failed = true; h.getting = null; }
-          if (h.sound) break;
-          this.tell(); await sleep(this.retryMs);
-          if (this.gen !== gen || life !== this.lives || this.held.get(s.id) !== h) return;
+          if (life !== this.lives) return; // the sender is gone: nobody to report to. A new connection sends its own list.
+          this.tell(); this.tune();
+          if (this.gen !== gen) return; // a newer list goes on with the rest
         }
-        this.tell(); this.tune();
+        left = left.filter(open);
+        if (!left.length) return;
+        await sleep(this.retryMs);
+        if (this.gen !== gen || life !== this.lives) return;
       }
     }
     async play(m) {
@@ -97,7 +101,9 @@
       if (!this.clock.ready || this.clock.age(m.at, t0) > LATE) return this.miss(m.id);
       if (m.file) {
         if (m.file && typeof m.ver === 'string' && this.held.has(m.id) && this.held.get(m.id).ver !== m.ver) return this.miss(m.id);
+        const life = this.lives;
         for (const until = Date.now() + this.wait; ; await sleep(5)) { // it may be arriving right now
+          if (life !== this.lives) return; // the sender went away meanwhile: nobody could stop it
           const h = this.held.get(m.id);
           if (h && h.sound) { target.blob = h.sound; break; }
           if (!h || h.failed || Date.now() >= until) return this.miss(m.id);

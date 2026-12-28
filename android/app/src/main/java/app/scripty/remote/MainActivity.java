@@ -1,8 +1,10 @@
 package app.scripty.remote;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -15,6 +17,7 @@ import android.view.View;
 import android.view.inputmethod.EditorInfo;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -59,13 +62,15 @@ public class MainActivity extends Activity {
     private long pendingVersion;
     private boolean justUpdated;
     private volatile boolean updating;
+    private AlertDialog question;   // a link to another PC waiting for an answer
 
     /** Push update progress to the remote page (shown as an overlay there). Safe from any thread. */
     static void report(String state, String message, int percent) {
         MainActivity a = current.get();
         if (a == null) return;
         a.runOnUiThread(() -> {
-            if ("error".equals(state) || "current".equals(state)) a.updating = false;
+            // "confirm": the download is over. Android says nothing more when its question is left open, so asking again must work.
+            if ("error".equals(state) || "current".equals(state) || "confirm".equals(state)) a.updating = false;
             try {
                 String json = new JSONObject().put("state", state).put("message", message).put("percent", percent)
                         .put("version", Updater.installedVersion(a)).toString();
@@ -80,6 +85,8 @@ public class MainActivity extends Activity {
         @JavascriptInterface public void update(String sha256, long versionCode) {
             runOnUiThread(() -> startUpdate(sha256, versionCode));
         }
+        /** The teleprompter on the phone scrolls while nobody touches the screen. */
+        @JavascriptInterface public void keepAwake(boolean on) { runOnUiThread(() -> web.setKeepScreenOn(on)); }
     }
 
     private void startUpdate(String sha256, long versionCode) {
@@ -89,7 +96,7 @@ public class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 7); // for the "tap to open" notice after updating
         }
-        if (!getPackageManager().canRequestPackageInstalls()) {
+        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) { // before Android 8 the phone asks by itself
             pendingSha = sha256; pendingVersion = versionCode;
             report("permission", "Allow “Install unknown apps” for Scripty Remote, then come back. The update continues by itself.", 0);
             startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())));
@@ -136,6 +143,7 @@ public class MainActivity extends Activity {
         start). The old page would stay connected, unseen, and play sounds. */
     @Override
     protected void onDestroy() {
+        if (question != null) question.dismiss();
         ((FrameLayout) web.getParent()).removeView(web);
         web.destroy();
         super.onDestroy();
@@ -159,10 +167,28 @@ public class MainActivity extends Activity {
         Uri data = intent == null ? null : intent.getData();
         if (data == null || !"http".equals(data.getScheme()) || data.getHost() == null) return false;
         int port = data.getPort() > 0 ? data.getPort() : DEFAULT_PORT;
-        saveServer("http://" + data.getHost() + ":" + port + "/");
-        web.loadUrl(data.toString());
-        showWeb();
+        String base = "http://" + data.getHost() + ":" + port + "/";
+        if (server != null && !server.equalsIgnoreCase(base)) { askSwitch(data, base); return false; }
+        open(data, base);
         return true;
+    }
+
+    private void open(Uri link, String base) {
+        saveServer(base);
+        web.loadUrl(link.toString());
+        showWeb();
+    }
+
+    /** Any web page can hold such a link, so it never replaces the saved PC without a question. */
+    private void askSwitch(Uri link, String base) {
+        if (question != null) question.dismiss();
+        question = new AlertDialog.Builder(this)
+                .setTitle("Switch to " + Uri.parse(base).getAuthority() + "?")
+                .setMessage("This link opens another PC than the one you use now (" + Uri.parse(server).getAuthority() + "). Switch only if you scanned or opened it yourself.")
+                .setPositiveButton("Switch", (d, w) -> open(link, base))
+                .setNegativeButton("Cancel", (d, w) -> d.cancel())
+                .setOnCancelListener(d -> prefs().edit().putString(KEY_LEFT, link.toString()).apply()) // or a recreated app asks again
+                .show();
     }
 
     private SharedPreferences prefs() { return getSharedPreferences(PREFS, MODE_PRIVATE); }
@@ -213,6 +239,11 @@ public class MainActivity extends Activity {
             }
 
             @Override
+            public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                view.setKeepScreenOn(false); // the page before it may have been scrolling its teleprompter
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
                 if (justUpdated) { justUpdated = false; report("done", "Updated to version " + versionName() + ".", 100); }
             }
@@ -222,6 +253,13 @@ public class MainActivity extends Activity {
                 if (!req.isForMainFrame()) return;
                 showConnect("Can't reach Scripty at " + server + "\n\nOpen Scripty on your PC, go to Remote and switch on Remote Link. "
                         + "This phone must be on the same Wi-Fi (or the same Tailscale network).");
+            }
+
+            @Override
+            public void onReceivedHttpError(WebView view, WebResourceRequest req, WebResourceResponse res) {
+                if (!req.isForMainFrame()) return;
+                showConnect(server + " answered, but not with Scripty Remote (error " + res.getStatusCode() + ").\n\n"
+                        + "Type one of the addresses shown on the PC under Remote, with its port.");
             }
         });
         return w;
@@ -326,7 +364,7 @@ public class MainActivity extends Activity {
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         if (keyCode == KeyEvent.KEYCODE_BACK && web.getVisibility() == View.VISIBLE) {
-            if (web.canGoBack()) web.goBack(); else showConnect(""); // back from the remote = change PC
+            showConnect(""); // back from the remote = change PC. Never web.goBack(): that is the page of the PC used before
             return true;
         }
         return super.onKeyDown(keyCode, event);

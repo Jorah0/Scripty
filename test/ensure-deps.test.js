@@ -6,8 +6,8 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const { needsInstall } = require('../build/ensure-deps.js');
 
-test('installs when node_modules is missing or older than the lockfile, not when it is current', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'scripty-deps-'));
+test('installs when node_modules is missing or older than the lockfile, not when it is current', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'scripty-deps-')); t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const lock = path.join(root, 'package-lock.json'), marker = path.join(root, 'node_modules', '.package-lock.json');
   fs.writeFileSync(lock, '{}');
   assert.equal(needsInstall(root), true, 'no node_modules');
@@ -27,5 +27,4 @@ test('installs when node_modules is missing or older than the lockfile, not when
     fs.rmSync(done, { force: true }); assert.equal(run(), 0); assert.ok(fs.existsSync(done), 'Electron can finish its download with ' + (left[0] || 'nothing') + ' there');
   }
   fs.writeFileSync(path.join(el, 'install.js'), 'process.exit(1)'); assert.notEqual(run(), 0, 'a failed download is not ignored');
-  fs.rmSync(root, { recursive: true, force: true });
 });

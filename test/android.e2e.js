@@ -132,6 +132,26 @@ async function main() {
         assert.ok(asked > before);
       } finally { other.closeAllConnections(); other.close(); }
     });
+    await step('a link to another PC asks first, and Back never returns to the PC before it', async () => {
+      let asked = 0, status = 200;
+      const other = http.createServer((q, r) => { if (q.url.startsWith('/?')) asked++; r.statusCode = status; r.end('<!doctype html><h1>Other PC</h1>'); });
+      await new Promise(r => other.listen(0, '0.0.0.0', r));
+      const open = at => adb('shell', 'am', 'start', '-W', '-a', 'android.intent.action.VIEW', '-d', "'http://" + at + "/?x=1'", '-n', 'app.scripty.remote/.MainActivity');
+      const there = '10.0.2.2:' + other.address().port, gone = () => until(() => !screen().some(n => /Switch to/.test(n.label)), 'the question to go');
+      try {
+        open(host); await find(/Switch to/); await tap(/^switch \|/i); // the step before this one left it with another PC
+        await until(() => remote.status().online.length, 'back at the first PC');
+        open(there); await find(/Switch to/); assert.equal(asked, 0, 'opened before the answer'); assert.ok(remote.status().online.length);
+        await tap(/^cancel \|/i); await gone();
+        adb('shell', 'cmd', 'uimode', 'night', 'no'); await wait(4000);
+        await until(() => remote.status().clients === 1, 'the recreated app is with the first PC');
+        assert.equal(asked, 0); assert.ok(!screen().some(n => /Switch to/.test(n.label)), 'a refused link asks again');
+        open(there); await tap(/^switch \|/i); await until(() => asked && !remote.status().online.length, 'the other PC is asked for its page');
+        adb('shell', 'input', 'keyevent', 4); await find(/PC address/); await wait(2000);
+        assert.equal(remote.status().online.length, 0, 'Back opened the first PC');
+        status = 500; await tap(/^Connect \|/); await find(/answered, but not with Scripty Remote/);
+      } finally { other.closeAllConnections(); other.close(); }
+    });
     console.log('\nAndroid e2e passed: ' + steps.length + ' checks on the real APK.');
   } catch (e) {
     if (serial) {

@@ -80,7 +80,7 @@ async function followBegin(live) {
       if (me.part !== i) { me.part = i; me.since = performance.now(); }
       if (me.to || k >= base[i] + early) return true;
       const begun = k >= base[i] || (f.stray > 0 && me.at > me.since); // something of this part was said
-      return begun && Follow.over(k, base[i] + n - 1, f.stray, performance.now() - me.at, sound);
+      return begun && Follow.over(k, base[i] + n - 1, f.stray, performance.now() - me.at, sound, base[i + 1] >= words.length); // last: nothing is spoken after this part
     },
     moved: () => !!me.to,
     jumped() { const to = me.to; me.to = null; return to; },

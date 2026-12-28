@@ -38,7 +38,7 @@ function renderAiApps() {
   const row = k => {
     const a = i.apps.find(x => x.kind === k.kind), file = k.kind === 'claude-desktop';
     const how = { 'claude-desktop': 'Save the file, then double-click it. Claude asks whether to install it.', codex: 'Paste it at the end of the file config.toml in the folder .codex of your user folder, then restart the app.', 'claude-code': 'Paste it into a terminal.' }[k.kind];
-    return '<div class="list-row" data-app="' + esc(k.kind) + '"><div class="meta"><b>' + esc(k.name) + '</b><span>' + esc(a ? (a.used ? 'Used ' + timeAgo(a.used) : 'Set up, not used yet') : 'Not set up') + '</span><span class="hint">' + esc(how) + '</span></div>' +
+    return '<div class="list-row" data-app="' + esc(k.kind) + '"><div class="meta"><b>' + esc(k.name) + '</b><span>' + esc(a ? (a.used ? 'Used ' + timeAgo(a.used) : 'Set up, not used since Scripty started') : 'Not set up') + '</span><span class="hint">' + esc(how) + '</span></div>' +
       '<button class="btn sm' + (a ? '' : ' primary') + '"' + (i.running ? '' : ' disabled title="Switch AI apps on first"') + ' data-action="app-connect" data-kind="' + esc(k.kind) + '">' + ic(file ? 'save' : 'copy') + (file ? 'Save extension…' : 'Copy setup') + '</button>' +
       (a ? '<button class="btn sm ghost" data-action="app-disconnect" data-kind="' + esc(k.kind) + '">Disconnect</button>' : '') + '</div>';
   };

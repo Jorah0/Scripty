@@ -185,15 +185,18 @@ function modelsRequest(id, cfg) {
 }
 
 function parseModels(json) {
-  const list = (json && (json.data || json.models)) || [];
+  const list = Array.isArray(json) ? json : (json && (json.data || json.models)) || []; // Together answers with the bare list
   const ids = list.map(m => String(m.id || m.name || m.model || '').replace(/^models\//, '')).filter(Boolean);
   return [...new Set(ids)].sort();
 }
 
+// Mistral sends reasoning as a list of parts: only its text parts belong to the reply.
+const words = c => (Array.isArray(c) ? c.map(x => (x && x.type === 'text' && x.text) || '').join('') : typeof c === 'string' ? c : '');
+
 // Returns push(chunkText) -> array of text deltas. Buffers partial SSE events between chunks.
 function createStreamParser(kind) {
   let buf = '';
-  push.done = false; // the responses route: only its own 'completed' or 'incomplete' ends a reply, not the end of the stream
+  push.done = false; // the reply's own end marker has arrived. A stream that just stops was cut. The responses route: only its 'completed' or 'incomplete' counts
   push.stop = ''; // normalized: 'length' = cut off by the output limit, 'refusal' = declined
   return push;
   function push(chunk) {
@@ -204,6 +207,7 @@ function createStreamParser(kind) {
     const out = [];
     for (const ev of events) {
       const data = kind === 'ollama' ? ev.trim() : ev.split(/\r?\n/).filter(l => l.startsWith('data:')).map(l => l.slice(5).trim()).join('\n');
+      if (data === '[DONE]' && kind !== 'responses') push.done = true;
       if (!data || data === '[DONE]') continue;
       let obj;
       try { obj = JSON.parse(data); } catch { continue; }
@@ -229,9 +233,10 @@ function createStreamParser(kind) {
       } else {
         const c = obj.choices && obj.choices[0];
         if (c) push.stop = stopReason(c.finish_reason) || push.stop;
-        const t = c && c.delta && c.delta.content;
+        const t = words(c && c.delta && c.delta.content);
         if (t) out.push(t);
       }
+      if (push.stop || obj.type === 'message_stop' || obj.done === true) push.done = true; // a stop reason, or Anthropic's and Ollama's own marker
     }
     return out;
   }
@@ -243,7 +248,7 @@ function parseReply(kind, j) {
   if (kind === 'responses') return { text: (Array.isArray(j.output) ? j.output : []).flatMap(o => (o && Array.isArray(o.content) ? o.content : [])).map(c => (c && c.type === 'output_text' ? c.text || '' : '')).join(''), stop: j.status !== 'incomplete' ? '' : (j.incomplete_details && j.incomplete_details.reason) === 'content_filter' ? 'refusal' : 'length' };
   if (kind === 'ollama') return { text: (j.message && j.message.content) || '', stop: stopReason(j.done_reason) };
   const c = (j.choices && j.choices[0]) || {};
-  return { text: (c.message && c.message.content) || '', stop: stopReason(c.finish_reason) };
+  return { text: words(c.message && c.message.content), stop: stopReason(c.finish_reason) };
 }
 
 module.exports = { PROVIDERS, buildRequest, modelsRequest, parseModels, createStreamParser, parseReply, cleanAI, dropRejected, PARAMS };

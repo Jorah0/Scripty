@@ -4,8 +4,9 @@
 const USAGE_URL = 'https://chatgpt.com/settings/usage';
 let planInfo = { signedIn: false, plan: false, email: '', first: false, busy: false }, planTold = false;
 const isPlan = id => !!(state.providers[id] && state.providers[id].plan);
-/** Vendors do not allow text written on a plan to train other models: such a run is never learned from, and a plan is never a teacher. */
-const fromPlan = r => r.lanes.some(l => isPlan(l.provider));
+/** Vendors do not allow text written on a plan to train other models: such a run is never learned from, and a plan is never a teacher.
+    planText: the script this run started from held such text, so what another AI makes of it does too. */
+const fromPlan = r => !!r.planText || r.lanes.some(l => isPlan(l.provider));
 const manageUsage = { label: 'Manage usage', fn: () => api.openExternal(USAGE_URL) };
 function gotPlan(r) {
   if (!r) return;
@@ -46,7 +47,7 @@ Object.assign(ACTIONS, {
 /** In the self-check main answers for OpenAI and for the browser. */
 async function planCheck() {
   const errs = [], ok = (c, m) => { if (!c) errs.push(m); };
-  const keep = { engine: JSON.parse(JSON.stringify(state.settings.engine)), text: editor().value, toasts: $('#toasts').innerHTML, learn: state.lab.autoLearn, topP: state.settings.topP, auto: state.settings.autoApply, runs: state.project.runs, open: api.openExternal };
+  const keep = { engine: JSON.parse(JSON.stringify(state.settings.engine)), text: editor().value, toasts: $('#toasts').innerHTML, learn: state.lab.autoLearn, topP: state.settings.topP, auto: state.settings.autoApply, runs: state.project.runs, planText: state.project.planText, open: api.openExternal };
   const card = () => $('#provider-grid [data-oai-siwc-button], #provider-grid [data-action="plan-out"]');
   try {
     await setView('providers'); ok(card() && card().textContent === 'Continue with ChatGPT', 'the button: ' + (card() && card().textContent)); ok($$('#provider-grid .pv').length === Object.keys(state.providers).length, 'one card each');
@@ -55,7 +56,7 @@ async function planCheck() {
     err = ''; await api.setKey('chatgpt', 'sk-x').catch(e => { err = e.message; }); ok(!!err, 'it takes no API key');
     ok(!checkReady([{ provider: 'chatgpt' }]) && /Sign in/.test($('#toasts').textContent), 'and says what is missing');
     await ACTIONS['plan-in'](); ok(planInfo.signedIn && planInfo.plan && state.providers.chatgpt.ready, 'signed in: ' + JSON.stringify(planInfo));
-    ok($('#modal-root').textContent.includes('You’re using your ChatGPT plan') && $('#modal-root').textContent.includes('Got it'), 'the notice, once'); $('#modal-root .primary').click(); await sleep(100); ok(!planInfo.first && !$('#modal-root').innerHTML, 'and never again');
+    ok($('#modal-root').textContent.includes('You’re using your ChatGPT plan') && $('#modal-root').textContent.includes('Got it'), 'the notice, once'); $('#modal-root .primary').click(); await until(() => !planInfo.first); ok(!planInfo.first && !$('#modal-root').innerHTML, 'and never again');
     ok(!/acc-|ref-/.test(document.body.innerHTML + JSON.stringify([planInfo, state.providers, await api.getConfig()])), 'no token reaches the window');
     ok(state.providers.chatgpt.models.join() === 'gpt-x' && state.providers.chatgpt.model === 'gpt-x', 'its models: ' + state.providers.chatgpt.models);
     await setView('studio'); Object.assign(state.settings.engine, { mode: 'single', single: { provider: 'chatgpt', model: '' } }); renderBrief();
@@ -63,8 +64,13 @@ async function planCheck() {
     $('#toasts').innerHTML = ''; state.settings.topP = 0.5; state.lab.autoLearn = true; editor().value = 'hello'; planTold = false; const before = (await api.labExamples()).length;
     const text = await callAI({ provider: 'chatgpt', model: '' }, 'S', 'U'); ok(text === 'Plan says hi.', 'it writes: ' + text); { const how = {}; await callAI({ provider: 'chatgpt', model: '' }, 'S', 'U', null, null, how); ok('ended' in how, 'how it ended is told'); }
     ok(/Top P/.test($('#toasts').textContent), 'changed settings are named: ' + $('#toasts').textContent); $('#toasts').innerHTML = ''; await callAI({ provider: 'chatgpt', model: '' }, 'S', 'U'); ok(!$('#toasts').textContent, 'once'); state.settings.topP = keep.topP;
-    state.project.runs = []; state.settings.autoApply = true; await assist('x', 'Plan edit', true); ok(editor().value === 'Plan says hi.', 'used like any writer: ' + editor().value);
+    state.project.runs = []; state.project.planText = false; state.settings.autoApply = true; await assist('x', 'Plan edit', true); ok(editor().value === 'Plan says hi.', 'used like any writer: ' + editor().value);
     await sleep(100); ok((await api.labExamples()).length === before && !$('[data-action="lane-teach"]'), 'never learned from, never offered for Teach');
+    ok(state.project.planText === true, 'the script is marked');
+    { const call = callAI, eng = JSON.stringify(state.settings.engine), rdy = state.providers.ollama.ready, n = (await api.labExamples()).length;
+      try { Object.assign(state.settings.engine, { mode: 'single', single: { provider: 'ollama', model: 'm' } }); state.providers.ollama.ready = true; callAI = async () => 'Edited by another AI.';
+        await assist('x', 'Other edit', true); await sleep(150); ok(editor().value === 'Edited by another AI.' && (await api.labExamples()).length === n && !$('[data-action="lane-teach"]'), 'what another AI makes of plan text is not learned either');
+      } finally { callAI = call; state.settings.engine = JSON.parse(eng); state.providers.ollama.ready = rdy; } }
     err = ''; await api.labAddExample({ system: 's', user: 'u', output: 'o', label: 'l', provider: 'chatgpt', model: 'm' }).then(x => { if (x) err = 'kept'; }); ok(!err, 'main refuses it too');
     await setView('lab'); ok(!$$('[data-lab="teacher.provider"] option').some(o => o.value === 'chatgpt'), 'and it is no teacher'); await setView('studio');
     for (const [u, want, kept] of [['LIMIT', /usage limit reached/i, ''], ['CUT', /before it was complete/i, 'Half'], ['MID', /usage limit reached/i, 'Half'], ['INELIGIBLE', /not available for your account/i, ''], ['DOWN', /temporarily/i, '']]) {
@@ -77,16 +83,16 @@ async function planCheck() {
     planTold = false; $('#toasts').innerHTML = ''; await callAI({ provider: 'chatgpt', model: '' }, 'S', 'U', null, null, { maxTokens: 1024, temperature: 0 }); ok(!$('#toasts').textContent && !planTold, 'a call’s own values are not reported: ' + $('#toasts').textContent);
     // a room: an API model merged the plan's draft
     { const n = (await api.labExamples()).length, r = { id: uid(), title: 'room', lanes: [{ id: 'pl1', provider: 'chatgpt', text: 'a' }, { id: 'ml1', provider: 'openai', model: 'm', text: 'merged' }] }; lanePrompts.set('ml1', { system: 's', user: 'holds the plan draft' });
-      ok(learn(r, r.lanes[1]) === false, 'a merge of plan text is not learned'); ok(learn({ ...r, lanes: [r.lanes[1]] }, r.lanes[1]) === true, 'control: the same without the plan is'); await sleep(150); const ex = await api.labExamples(); ok(ex.length === n + 1, 'exactly one: ' + (ex.length - n)); if (ex.length > n) await api.labRemoveExample(ex[ex.length - 1].id); lanePrompts.delete('ml1'); if (lab.examples) lab.examples.pop(); }
+      ok((await learn(r, r.lanes[1])) === null, 'a merge of plan text is not learned'); ok(!!(await learn({ ...r, lanes: [r.lanes[1]] }, r.lanes[1])), 'control: the same without the plan is'); await sleep(150); const ex = await api.labExamples(); ok(ex.length === n + 1, 'exactly one: ' + (ex.length - n)); if (ex.length > n) await api.labRemoveExample(ex[ex.length - 1].id); lanePrompts.delete('ml1'); if (lab.examples) lab.examples.pop(); }
     $('#toasts').innerHTML = ''; await callAI({ provider: 'chatgpt', model: '' }, 'S', 'LIMIT').catch(() => {});
     ok(/Manage usage/.test($('#toasts').textContent), 'the limit offers Manage usage');
     ok((await callAI({ provider: 'chatgpt', model: '' }, 'S', 'REFRESH')) === 'Plan says hi.', 'a refused token is renewed once');
     // signing out while it writes: not half a script
-    { state.settings.autoApply = true; editor().value = 'KEEP ME'; const r = newRun('assist', 't'), l = addLane(r, { provider: 'chatgpt' }), p = runLane(r, l, { system: 'S', user: 'SLOW' }); for (let i = 0; i < 60 && l.text !== 'Half'; i++) await sleep(20); const out = api.planSignOut(); await p; finishRun(r); gotPlan(await out); ok(l.status === 'error' && /signed out/.test(l.error) && editor().value === 'KEEP ME', 'signing out ends a reply as unfinished: ' + l.status + ' ' + l.error); await ACTIONS['plan-in'](); }
+    { state.settings.autoApply = true; editor().value = 'KEEP ME'; const r = newRun('assist', 't'), l = addLane(r, { provider: 'chatgpt' }), p = runLane(r, l, { system: 'S', user: 'SLOW' }); await until(() => l.text === 'Half'); const out = api.planSignOut(); await p; finishRun(r); gotPlan(await out); ok(l.status === 'error' && /signed out/.test(l.error) && editor().value === 'KEEP ME', 'signing out ends a reply as unfinished: ' + l.status + ' ' + l.error); await ACTIONS['plan-in'](); }
     await setView('providers'); await ACTIONS['plan-out'](); ok(!planInfo.signedIn && !state.providers.chatgpt.ready && card().textContent === 'Continue with ChatGPT', 'signed out');
     err = ''; await callAI({ provider: 'chatgpt', model: 'gpt-x' }, 'S', 'U').catch(e => { err = e.message; }); ok(/sign in/i.test(err), 'and nothing more is sent: ' + err);
   } catch (e) { errs.push('threw ' + (e.stack || e)); } finally {
-    closeModal(); await api.planSignOut().then(gotPlan).catch(() => {}); Object.assign(state.settings, { engine: keep.engine, topP: keep.topP, autoApply: keep.auto }); state.lab.autoLearn = keep.learn; state.project.runs = keep.runs; await setView('studio');
+    closeModal(); await api.planSignOut().then(gotPlan).catch(() => {}); Object.assign(state.settings, { engine: keep.engine, topP: keep.topP, autoApply: keep.auto }); state.lab.autoLearn = keep.learn; state.project.runs = keep.runs; state.project.planText = keep.planText; await setView('studio');
     editor().value = keep.text; refreshAnalysis(); renderBrief(); renderToolIf('runs'); $('#toasts').innerHTML = keep.toasts;
   }
   return errs.join('; ');

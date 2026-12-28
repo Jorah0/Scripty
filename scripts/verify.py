@@ -1,5 +1,5 @@
 """One command for "is this change done?" (engineering loop, definition of done). Runs the checks this repository
-actually uses, in order, and prints one line per step plus a summary; exit 1 when any required step fails.
+actually uses and prints one line per step, in order, plus a summary; exit 1 when any required step fails.
 
   python scripts/verify.py           secret scan, JS syntax, unit tests, the app's own smoke check (npm run verify)
   python scripts/verify.py --full    + the Android companion app in an emulator
@@ -8,46 +8,48 @@ actually uses, in order, and prints one line per step plus a summary; exit 1 whe
 A step whose tool is missing is SKIPPED and said so, never reported as a pass."""
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 VENV = ROOT / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 PY = str(VENV) if VENV.is_file() else sys.executable
+LIMIT = 600  # seconds for one step; the self-check, the longest, needs up to 4 minutes
+UNIT_LIMIT = 300  # the unit tests take about a minute; longer means that a test file left something open
+TOGETHER = 3  # the first steps run at the same time; the self-check is sensitive to timing, so it gets the PC to itself
 
 
-def steps(full: bool) -> list[tuple[str, list[str] | None, dict, str]]:
-    """(name, command or None when skipped, extra env, why skipped)."""
+def steps(full: bool) -> list[tuple[str, list[str] | None, str]]:
+    """(name, command or None when skipped, why skipped)."""
     node, npm = shutil.which("node"), shutil.which("npm")
     electron = (ROOT / "node_modules" / "electron" / "dist").is_dir()
-    check = ("const fs=require('fs'),cp=require('child_process');for(const f of ['main.js','preload.js',...['src','src/core','src/remote','src/route','src/bridge','build','test']"
-             ".flatMap(d=>fs.readdirSync(d).filter(x=>x.endsWith('.js')).map(x=>d+'/'+x))])cp.execFileSync(process.execPath,['--check',f])")
+    # Compiled in one process with the CommonJS wrapper node uses, instead of one node per file (6 s -> 0.2 s).
+    check = ("const fs=require('fs'),vm=require('vm');let bad=0;for(const f of ['main.js','preload.js',...['src','src/core','src/remote','src/route','src/bridge','build','scripts','test']"
+             ".flatMap(d=>fs.readdirSync(d).filter(x=>x.endsWith('.js')).map(x=>d+'/'+x))])try{vm.compileFunction(fs.readFileSync(f,'utf8').replace(/^#!.*/,''),"
+             "['exports','require','module','__filename','__dirname'],{filename:f})}catch(e){bad=1;console.error(e.stack.split('\\n')[0]+': '+e.message)}process.exit(bad)")
     out = [
-        ("secret scan", [PY, "scripts/secret_scan.py"], {}, ""),
-        ("JS syntax", [node, "-e", check] if node else None, {}, "node not installed"),
-        ("unit tests", [node, "--test", "--test-timeout=60000", "test/*.test.js"] if node else None, {}, "node not installed"),
-        ("app smoke (reader, clips, sound engine, remote)", [npm, "run", "smoke"] if npm and electron else None, {}, "run npm install first"),
+        ("secret scan", [PY, "scripts/secret_scan.py"], ""),
+        ("JS syntax", [node, "-e", check] if node else None, "node not installed"),
+        # No --test-force-exit: it would hide what goes wrong, or stays open, after a file's last test. TAP gives the
+        # reason of a failure at once; the default report only at the end, which a step that is stopped never reaches.
+        ("unit tests", [node, "--test", "--test-timeout=60000", "--test-reporter=tap", "test/*.test.js"] if node else None, "node not installed"),
+        ("app smoke (reader, clips, sound engine, remote)", [npm, "run", "smoke"] if npm and electron else None, "run npm install first"),
     ]
     if full:
-        sdk = Path(os.environ.get("USERPROFILE", Path.home())) / "Android"
-        out.append(("android e2e", [node, "test/android.e2e.js"] if node and sdk.is_dir() else None, {}, "no Android toolchain (npm run emulator)"))
+        adb = Path(os.environ.get("LOCALAPPDATA", "")) / "ScriptyToolchain/sdk/platform-tools/adb.exe"  # the one the test itself uses
+        out.append(("android e2e", [node, "test/android.e2e.js"] if node and adb.is_file() else None,
+                    "no Android toolchain (npm run android, then npm run emulator)"))
     return out
 
 
 def nothing_ran(text: str) -> str:
-    """Why a run that exited 0 tested nothing ('' when it did): unittest 'Ran 0 tests' or every test skipped (a missing
-    browser makes the browser suite skip itself), node --test 'tests 0'."""
-    import re
-
-    ran = re.findall(r"^Ran (\d+) tests?", text, re.M)
-    skipped = re.findall(r"OK \(skipped=(\d+)\)", text)
-    if ran and int(ran[-1]) == 0:
-        return "ran 0 tests"
-    if ran and skipped and int(skipped[-1]) >= int(ran[-1]):
-        return f"all {ran[-1]} tests skipped (a tool or browser is missing)"
+    """Why a node --test run that exited 0 tested nothing ('' when it did): 'tests 0', or every test skipped."""
     if re.search(r"^\W*tests 0\s*$", text, re.M):
         return "ran 0 tests"
     total, skip = re.findall(r"^\W*tests (\d+)\s*$", text, re.M), re.findall(r"^\W*skipped (\d+)\s*$", text, re.M)
@@ -56,27 +58,68 @@ def nothing_ran(text: str) -> str:
     return ""
 
 
+def failures(text: str) -> list[str]:
+    """The failing tests in the TAP of node --test, each with where it is and its reason, and what went wrong after a test."""
+    out = []
+    for pad, name, info in re.findall(r"^( *)not ok \d+ - ([^\n]*)\n\1  ---\n(.*?)^\1  \.\.\.$", text, re.M | re.S):
+        if "failureType: 'subtestsFailed'" in info:  # only says that a test inside it failed
+            continue
+        where = re.search(r"^ *location: '(.*)'$", info, re.M)
+        out.append(f"FAILED {name}" + (f"  ({Path(where[1].replace(chr(92) * 2, '/')).name})" if where else ""))
+        why = re.search(rf"^{pad}  error: (?:\|-\n((?:{pad}    .*\n| *\n)+)|(.*)\n)", info, re.M)
+        lines = [l for l in (why[1] or why[2] or "").splitlines() if l.strip()] if why else []
+        out += ["  " + l for l in lines[:15]]
+    return out + re.findall(r"^ *# (.* asynchronous activity after the test ended\..*)$", text, re.M)
+
+
+def execute(cmd: list[str], env: dict, limit: float) -> tuple[bool, str]:
+    """(exited 0 in time, everything it printed)."""
+    p = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                         errors="replace", env=os.environ | env)
+    try:
+        out, err = p.communicate(timeout=limit)
+        return p.returncode == 0, out + "\n" + err
+    except subprocess.TimeoutExpired:
+        # npm is a chain of programs: ending only the first leaves Electron running, holding the output open.
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+        p.kill()
+        try:
+            out, err = p.communicate(timeout=10)
+        except subprocess.TimeoutExpired:  # something that outlived its parent still holds the output
+            out = err = ""
+        return False, f"{out}\n{err}\nstopped: not finished after the time limit of {limit} s"
+
+
+def one(step: tuple, temp: str) -> tuple[dict, str]:
+    """(the result of a step, what to print about it)."""
+    name, cmd, why = step
+    if cmd is None:
+        return {"step": name, "status": "SKIPPED", "seconds": 0, "detail": why}, f"SKIPPED  {name}: {why}"
+    t = time.time()
+    if name == "android e2e":  # keeps the real temp folder, where it leaves a picture of a failure; may boot a phone for 15 minutes
+        ok, text = execute(cmd, {}, 3 * LIMIT)
+    else:
+        ok, text = execute(cmd, dict.fromkeys(("TEMP", "TMP", "TMPDIR"), temp), min(LIMIT, UNIT_LIMIT) if name == "unit tests" else LIMIT)
+    seconds = round(time.time() - t, 1)
+    if ok and (why := nothing_ran(text)):  # exit 0 but nothing tested: never a pass
+        return {"step": name, "status": "SKIPPED", "seconds": seconds, "detail": why}, f"SKIPPED  {name}: {why}"
+    lines = [l for l in text.strip().splitlines() if l.strip()]
+    tail = [l for l in lines[:-6] if l.startswith("SMOKE ")] + ([] if ok else failures(text)) + lines[-6:]  # the self-check says what is wrong in that line
+    status = "PASS" if ok else "FAIL"
+    return ({"step": name, "status": status, "seconds": seconds, "detail": " | ".join(tail[-2:] if ok else tail)},
+            f"{status}     {name} ({seconds} s)" + ("" if ok else "\n    " + "\n    ".join(tail)))
+
+
 def run(full: bool = False) -> list[dict]:
-    results = []
-    for name, cmd, env, why in steps(full):
-        if cmd is None:
-            results.append({"step": name, "status": "SKIPPED", "seconds": 0, "detail": why})
-            print(f"SKIPPED  {name}: {why}", flush=True)
-            continue
-        t = time.time()
-        p = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           env=os.environ | env)
-        lines = [l for l in (p.stdout + "\n" + p.stderr).strip().splitlines() if l.strip()]
-        tail = [l for l in lines[:-6] if l.startswith("SMOKE ")] + lines[-6:]  # the self-check says what is wrong in that line
-        ok = p.returncode == 0
-        if ok and (why := nothing_ran(p.stdout + "\n" + p.stderr)):  # exit 0 but nothing tested: never a pass
-            results.append({"step": name, "status": "SKIPPED", "seconds": round(time.time() - t, 1), "detail": why})
-            print(f"SKIPPED  {name}: {why}", flush=True)
-            continue
-        results.append({"step": name, "status": "PASS" if ok else "FAIL", "seconds": round(time.time() - t, 1),
-                        "detail": " | ".join(tail[-2:] if ok else tail)})
-        print(f"{'PASS' if ok else 'FAIL'}     {name} ({results[-1]['seconds']} s)" + ("" if ok else "\n    " + "\n    ".join(tail)),
-              flush=True)
+    results, todo = [], steps(full)
+    # The self-check's profile (9 MB) and what tests leave behind go with this folder. A program that is still closing
+    # can hold a file a moment longer: what cannot be removed stays, and is no failure.
+    with tempfile.TemporaryDirectory(prefix="scripty-verify-", ignore_cleanup_errors=True) as temp, ThreadPoolExecutor() as pool:
+        for group in (todo[:TOGETHER], *([s] for s in todo[TOGETHER:])):
+            for result, line in pool.map(one, group, [temp] * len(group)):  # in the order of the list, whichever ends first
+                results.append(result)
+                print(line, flush=True)
     return results
 
 

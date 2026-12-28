@@ -115,22 +115,32 @@
   }
   /** Lines that take no cue: headings, notes, and a name above its dialogue (with a cue after it, it would be read as speech). */
   const noCue = line => !line.trim() || K.isHeading(line) || TAGGED.test(line) || !!K.isName(line) || K.isLabel(line) || K.isNoteLine(line);
+  /** The line with these stretches as spaces, so every place stays the same. */
+  function blank(line, gaps) {
+    let out = '', k = 0;
+    for (const [a, b] of gaps) { if (b <= k) continue; out += line.slice(k, Math.max(k, a)) + ' '.repeat(b - Math.max(k, a)); k = b; }
+    return out + line.slice(k);
+  }
 
   /** What the scan would put in: [{ start, end, text, kind, label, line }]. 'note': a direction becomes a cue that plays, in the author's own words.
       Only a text that can be nothing else is replaced so: in brackets, at the start of a sentence, a few words that name the sound. Any other stays,
       and gets its cue after it. 'add': a new cue after a sentence. Nothing is applied here. */
   function scan(text) {
     text = head(text);
-    const out = [], have = K.parseCues(text), used = new Map(), far = -Infinity; let pos = 0, count = 0, h = 0;
+    const out = [], have = K.parseCues(text), used = new Map(); let pos = 0, count = 0, h = 0; // used: sound -> every place it plays at, in words. count: the words before this line
     const steady = new Set(have.filter(c => c.kind !== 'pause').map(c => soundOf(c.label)).filter(id => (SOUNDS.find(s => s.id === id) || {}).on));
-    const mark = s => { used.set(s.id, count); if (s.on) steady.add(s.id); };
+    const put = (id, place) => { if (!used.has(id)) used.set(id, []); used.get(id).push(place); }, mark = (s, place) => { put(s.id, place); if (s.on) steady.add(s.id); };
+    const there = (s, from, to) => (s.on ? steady.has(s.id) : (used.get(s.id) || []).some(p => p > from - APART && p < to + APART)); // it goes on, or plays close to these words
     for (const line of text.split('\n')) {
       const at = pos, mine = []; pos += line.length + 1;
       while (h < have.length && have[h].start < pos) { mine.push(have[h]); h++; }
-      for (const c of mine) if (c.kind !== 'pause') used.set(soundOf(c.label), count);
-      if (noCue(line) || /^\s*tags?\s*:/i.test(line) || (line.match(/\[[^\[\]]*\]/g) || []).length - mine.length >= 2) continue; // a line of tags
+      const cueGaps = mine.map(c => [c.start - at, Math.min(line.length, c.end - at)]), words = new Uint32Array(line.length + 1); // words[i]: how many begin before i. Cues are no words, so a second scan counts as the first did
+      const skip = noCue(line) || /^\s*tags?\s*:/i.test(line) || (line.match(/\[[^\[\]]*\]/g) || []).length - mine.length >= 2; // a line of tags
+      if (!skip) { for (const m of blank(line, cueGaps).matchAll(/\S+/g)) words[m.index + 1] = 1; for (let i = 1; i < words.length; i++) words[i] += words[i - 1]; }
+      for (const c of mine) if (c.kind !== 'pause') put(soundOf(c.label), count + words[c.start - at]);
+      if (skip) continue;
       const who = K.speakerOf(line), name = who && who.par ? (/^[^:：()（）]*[(（][^()（）]*[)）][\s*]*[:：]/.exec(line) || [line])[0].length : 0; // "WREN (softly):" says how it is said
-      const gaps = [[0, name], ...mine.map(c => [Math.max(0, c.start - at), Math.min(line.length, c.end - at)])]; const whole = line.trim().length; let mi = 0;
+      const gaps = [[0, name], ...cueGaps]; const whole = line.trim().length; let mi = 0;
       for (const m of line.matchAll(NOTE)) {
         const a = m.index, b = a + m[0].length, inner = (m[1] || m[2] || m[3] || m[4]).trim(), star = m[4] != null;
         while (mi < mine.length && mine[mi].end <= at + a) mi++;
@@ -151,21 +161,21 @@
         // taken out only when it can be nothing else; and not before "Listen: …", which would then be read as a name
         const sure = star ? alone && !/^\p{Lu}|[.!?…]$/u.test(inner) : !/[.!?…]$/.test(inner) && !(!name && !line.slice(0, a).trim() && K.speakerOf(line.slice(b)));
         const own = inner.replace(/^(?:sfx|fx|sounds?(?: effects?)?(?: of)?)\b\s*[:\-–]?\s*/i, '').replace(/[.…]+$/, '').trim(), itself = sure && !PROSE.test(inner) && wordsIn(own) <= 6 && !/[\[\]]/.test(own) && soundOf(own) === s.id, label = itself ? own : s.cue;
-        if (!itself && (s.on ? steady.has(s.id) : count - (used.has(s.id) ? used.get(s.id) : far) < APART)) continue; // *knock* *knock* *knock*: one
-        out.push({ start: at + (itself ? a : b), end: at + b, text: (itself ? '' : ' ') + '[SFX: ' + label + ']', kind: 'note', label, line: inner }); mark(s);
+        if (!itself && there(s, count + words[a], count + words[b])) continue; // *knock* *knock* *knock*: one
+        out.push({ start: at + (itself ? a : b), end: at + b, text: (itself ? '' : ' ') + '[SFX: ' + label + ']', kind: 'note', label, line: inner }); mark(s, count + words[itself ? a : b]);
       }
-      // what is spoken, sentence by sentence; what was dealt with above is blanked, so every place stays the same
-      let hidden = '', k = 0; for (const [a, b] of gaps.sort((x, y) => x[0] - y[0])) { if (b <= k) continue; hidden += line.slice(k, Math.max(k, a)) + ' '.repeat(b - Math.max(k, a)); k = b; } hidden += line.slice(k);
+      // what is spoken, sentence by sentence; what was dealt with above is blanked
+      const hidden = blank(line, gaps.sort((x, y) => x[0] - y[0]));
       const stops = [...hidden.matchAll(ENDS)].filter(m => !(m[0][0] === '.' && SHORT.test(hidden.slice(Math.max(0, m.index - 6), m.index)))).map(m => m.index + m[0].length), full = hidden.trimEnd().length;
       if (full && stops[stops.length - 1] !== full) stops.push(full);
       let from = 0, open = 0, stars = 0, quote = 0;
       for (const end of stops) {
-        const said = hidden.slice(from, end); from = end;
+        const said = hidden.slice(from, end), first = count + words[from], last = count + words[end]; from = end;
         for (const c of said) if (c === '(' || c === '[' || c === '{') open++; else if (c === ')' || c === ']' || c === '}') open = Math.max(0, open - 1); else if (c === '*') stars++; else if (c === '“') quote++; else if (c === '”') quote = Math.max(0, quote - 1); else if (c === '"') quote = quote ? 0 : 1;
-        const s = said.trim() && !open && !quote && stars % 2 === 0 && !/\b(?:stopped|ceased|no (?:sound|rain|wind|footsteps|birds))\b/i.test(said) && SOUNDS.find(x => x.said.test(said) && !(x.on ? steady.has(x.id) : count - (used.has(x.id) ? used.get(x.id) : far) < APART)); // never inside a bracket or a stressed passage
-        count += wordsIn(said);
-        if (s) { out.push({ start: at + end, end: at + end, text: ' [SFX: ' + s.cue + ']', kind: 'add', label: s.cue, line: said.trim().slice(-140) }); mark(s); }
+        const s = said.trim() && !open && !quote && stars % 2 === 0 && !/\b(?:stopped|ceased|no (?:sound|rain|wind|footsteps|birds))\b/i.test(said) && SOUNDS.find(x => x.said.test(said) && !there(x, first, last)); // never inside a bracket or a stressed passage
+        if (s) { out.push({ start: at + end, end: at + end, text: ' [SFX: ' + s.cue + ']', kind: 'add', label: s.cue, line: said.trim().slice(-140) }); mark(s, last); }
       }
+      count += words[line.length];
     }
     return out.sort((a, b) => a.start - b.start || a.end - b.end);
   }

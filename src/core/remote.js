@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { pipeline } = require('stream');
 
 const COMMANDS = new Set(['generate', 'stop-generate', 'play-sound', 'play-cue', 'stop-sounds', 'read', 'read-stop',
   'prompter-open', 'prompter-toggle', 'prompter-close', 'prompter-speed', 'prompter-scroll', 'assist', 'assist-custom',
@@ -63,6 +64,22 @@ function apkFor({ packaged, smoke, real, dir }) {
   return fake;
 }
 
+// Shared with routing.js, so both servers answer and refuse in the same way.
+function send(res, code, body, type, extra) {
+  res.writeHead(code, { ...(code === 204 ? {} : { 'Content-Type': type || 'application/json' }), 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY', ...extra });
+  res.end(body == null ? '' : typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body));
+}
+/** The body of a request: a JSON object of at most max bytes, or an error. */
+function readJSON(req, max) {
+  return new Promise((resolve, reject) => {
+    let size = 0; const chunks = [];
+    req.on('data', c => { size += c.length; if (size > max) { reject(new Error('too large')); req.destroy(); } else chunks.push(c); });
+    req.on('end', () => { try { const v = JSON.parse(Buffer.concat(chunks).toString('utf8')); if (!v || typeof v !== 'object' || Array.isArray(v)) throw 0; resolve(v); } catch { reject(new Error('bad json')); } });
+    req.on('error', reject);
+  });
+}
+
 function createRemote({ staticDir, onCommand, loadDevices, saveDevices, now = Date.now, apkPath = '' }) {
   const hasApk = () => !!apkPath && fs.existsSync(apkPath);
   // version.json is written next to the APK by android/build-apk.ps1: { versionCode, versionName, sha256 }
@@ -104,19 +121,6 @@ function createRemote({ staticDir, onCommand, loadDevices, saveDevices, now = Da
     return d || null;
   }
 
-  function send(res, code, body, type, extra) {
-    res.writeHead(code, { ...(code === 204 ? {} : { 'Content-Type': type || 'application/json' }), 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
-      'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY', ...(extra || {}) });
-    res.end(body == null ? '' : typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body));
-  }
-  function readJSON(req) {
-    return new Promise((resolve, reject) => {
-      let size = 0; const chunks = [];
-      req.on('data', c => { size += c.length; if (size > 16384) { reject(new Error('too large')); req.destroy(); } else chunks.push(c); });
-      req.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); } catch { reject(new Error('bad json')); } });
-      req.on('error', reject);
-    });
-  }
   function tokenOf(req, url) {
     const h = req.headers.authorization || '';
     if (h.startsWith('Bearer ')) return h.slice(7);
@@ -134,6 +138,12 @@ function createRemote({ staticDir, onCommand, loadDevices, saveDevices, now = Da
     return cmd;
   }
 
+  /** Only the newest state matters: a phone that has stopped reading gets that one when it reads again, and nothing piles up for it here. */
+  function tell(c) {
+    c.stale = c.res.writableNeedDrain;
+    if (!c.stale) c.res.write('data: ' + stateJSON + '\n\n');
+  }
+
   async function handle(req, res) {
     const host = String(req.headers.host || '');
     if (!HOST_OK.test(host)) return send(res, 421, { error: 'Bad host' });
@@ -145,7 +155,7 @@ function createRemote({ staticDir, onCommand, loadDevices, saveDevices, now = Da
       res.writeHead(200, { 'Content-Type': 'application/vnd.android.package-archive', 'Content-Disposition': 'attachment; filename="Scripty-Remote.apk"',
         'Content-Length': fs.statSync(apkPath).size, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store' });
       if (req.method === 'HEAD') return res.end();
-      return fs.createReadStream(apkPath).pipe(res);
+      return pipeline(fs.createReadStream(apkPath), res, () => {}); // closes the file too when the phone breaks off, and takes a read error
     }
     if (req.method === 'GET' && STATIC[p]) {
       const [file, type] = STATIC[p];
@@ -158,7 +168,7 @@ function createRemote({ staticDir, onCommand, loadDevices, saveDevices, now = Da
 
     if (req.method === 'POST' && p === '/api/pair') {
       if (locked) return send(res, 429, { error: 'Pairing is locked after too many attempts. Make a new code on the desktop.' });
-      let body; try { body = await readJSON(req); } catch { return send(res, 400, { error: 'Bad request' }); }
+      let body; try { body = await readJSON(req, 16384); } catch { return send(res, 400, { error: 'Bad request' }); }
       if (locked) return send(res, 429, { error: 'Pairing is locked after too many attempts. Make a new code on the desktop.' }); // re-check: requests held open during the lock
       if (now() - pair.created > PAIR_TTL) rotate(false);
       const ok = (typeof body.pairToken === 'string' && safeEq(body.pairToken, pair.token)) || (typeof body.code === 'string' && safeEq(body.code.trim(), pair.code));
@@ -192,11 +202,12 @@ function createRemote({ staticDir, onCommand, loadDevices, saveDevices, now = Da
       res.write('retry: 2000\ndata: ' + stateJSON + '\n\n');
       const c = { res, device: device.id, beat: setInterval(() => res.write(': ping\n\n'), 25000) };
       clients.add(c);
+      res.on('drain', () => { if (c.stale && clients.has(c)) tell(c); }); // not to a phone that was unlinked meanwhile
       req.on('close', () => { clearInterval(c.beat); clients.delete(c); });
       return;
     }
     if (req.method === 'POST' && p === '/api/command') {
-      let body; try { body = await readJSON(req); } catch { return send(res, 400, { error: 'Bad request' }); }
+      let body; try { body = await readJSON(req, 16384); } catch { return send(res, 400, { error: 'Bad request' }); }
       const cmd = COMMANDS.has(body.type) ? sanitize(body) : null;
       if (!cmd) return send(res, 400, { error: 'Unknown command' });
       if (!allow(device.id, cmd.type)) return send(res, 429, { error: 'Slow down' });
@@ -231,7 +242,7 @@ function createRemote({ staticDir, onCommand, loadDevices, saveDevices, now = Da
     },
     setState(s) {
       stateJSON = JSON.stringify(s || {});
-      for (const c of clients) c.res.write('data: ' + stateJSON + '\n\n');
+      for (const c of clients) tell(c);
     },
     newPairing,
     /** Tell one linked device (only its open connections) to download and install the bundled app update. */
@@ -247,6 +258,7 @@ function createRemote({ staticDir, onCommand, loadDevices, saveDevices, now = Da
       for (const c of [...clients]) if (c.device === id) { clearInterval(c.beat); c.res.end(); clients.delete(c); }
     },
     status() {
+      if (!locked && now() - pair.created > PAIR_TTL) rotate(false); // the desktop never shows a code that has expired
       const nets = server ? lanNets(port) : [];
       const online = new Set([...clients].map(c => c.device));
       return { running: !!server, port, apk: hasApk(), apkVersion: apkVersion(), online: [...online], code: pair.code, pairToken: pair.token, locked, nets, urls: nets.map(n => n.url),
@@ -255,4 +267,4 @@ function createRemote({ staticDir, onCommand, loadDevices, saveDevices, now = Da
   };
 }
 
-module.exports = { createRemote, apkFor, COMMANDS, lanNets, HOST_OK, sha };
+module.exports = { createRemote, apkFor, COMMANDS, lanNets, HOST_OK, sha, send, readJSON };

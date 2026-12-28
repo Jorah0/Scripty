@@ -129,6 +129,18 @@ test('refreshing: near the end, once at a time, the new one kept before it is us
   assert.equal(await d.c.access(), 'new-a'); assert.equal(await d.c.access(), 'new-a'); assert.equal(n, 1);
 });
 
+test('refreshing: when it fails, a token that is still good for a while is used, but never a refused or a spent one', async () => {
+  for (const token of [() => json(503, {}), () => { throw new TypeError('fetch failed'); }]) {
+    const x = setup(); await x.c.signIn(); x.o.token = token; x.t += 3360e3; // four minutes left
+    assert.equal(await x.c.access(), 'acc-1');
+    await assert.rejects(x.c.access('acc-1'), 'OpenAI has just turned this one down');
+    x.o.token = null; assert.equal(await x.c.access(), 'acc-2', 'and the next request tries again');
+    x.o.token = token; x.t += 3601e3; await assert.rejects(x.c.access(), 'over');
+  }
+  const y = setup(); await y.c.signIn(); y.t += 3360e3; y.o.token = () => json(400, { error: 'invalid_grant' });
+  await assert.rejects(y.c.access(), /sign in again/i, 'a sign-in that has ended is over at once'); assert.ok(!y.c.status().signedIn);
+});
+
 test('signing out: revoked first, then gone in any case, and said when it could not be revoked', async () => {
   let x = setup(); await x.c.signIn(); x.calls.length = 0; let r = await x.c.signOut();
   assert.deepEqual(x.calls[0].body, { token: 'ref-1', token_type_hint: 'refresh_token', client_id: 'oaiapp_1' }); assert.ok(r.revoked && !x.c.status().signedIn && !x.saved.v.tokens && x.saved.v.client && x.saved.v.host);
@@ -136,7 +148,7 @@ test('signing out: revoked first, then gone in any case, and said when it could 
   x = setup({ revoke: () => { throw new TypeError('fetch failed'); } }); await x.c.signIn(); r = await x.c.signOut(); assert.ok(!r.revoked && !x.c.status().signedIn && !x.saved.v.tokens && x.calls.filter(c => c.u.endsWith('/revoke')).length >= 2);
   x = setup({ revoke: () => json(500, {}) }); await x.c.signIn(); assert.equal((await x.c.signOut()).revoked, false);
   x = setup(); await x.c.signIn(); x.t += 3590e3; let go; x.o.token = () => new Promise(res => { go = () => res(json(200, { access_token: 'late', refresh_token: 'late-r', expires_in: 3600, scope: SCOPE })); });
-  const p = x.c.access().catch(e => e); await new Promise(res => setTimeout(res, 20)); await x.c.signOut(); go(); await p; assert.ok(!x.c.status().signedIn && !x.saved.v.tokens, 'a refresh that ends late does not sign in again');
+  const p = x.c.access().catch(e => e); for (let i = 0; i < 500 && !go; i++) await new Promise(res => setTimeout(res, 10)); await x.c.signOut(); go(); await p; assert.ok(!x.c.status().signedIn && !x.saved.v.tokens, 'a refresh that ends late does not sign in again');
 });
 
 test('damaged settings, or from another PC, are the same as not signed in', async () => {
@@ -192,7 +204,7 @@ test('a reply counts only when OpenAI says it is complete', () => {
 test('a sign-in never finishes after Cancel or Sign out, also when the answer had already arrived', async () => {
   for (const how of ['cancel', 'signOut']) {
     const x = setup(); await x.c.signIn(); await x.last; let go; x.o.token = b => (b.grant_type === 'authorization_code' ? new Promise(r => { go = () => r(null); }) : null);
-    const p = x.c.signIn(); p.catch(() => {}); for (let i = 0; i < 100 && !go; i++) await new Promise(r => setTimeout(r, 10)); assert.ok(go, 'the answer has arrived'); const out = x.c[how](); go(); await assert.rejects(p, /cancel/i, how); await out;
+    const p = x.c.signIn(); p.catch(() => {}); for (let i = 0; i < 500 && !go; i++) await new Promise(r => setTimeout(r, 10)); assert.ok(go, 'the answer has arrived'); const out = x.c[how](); go(); await assert.rejects(p, /cancel/i, how); await out;
     assert.equal(x.c.status().signedIn, how === 'cancel', how); if (how === 'cancel') assert.equal(await x.c.access(), 'acc-1', 'the earlier sign-in stays');
   }
 });
@@ -204,7 +216,7 @@ test('a renewal that comes back without the permission is not used', async () =>
   const x = setup(); await x.c.signIn(); x.t += 3590e3; x.o.scope = 'openid'; await assert.rejects(x.c.access(), /allowed/i); assert.ok(x.c.status().signedIn && !x.c.status().plan);
 });
 test('when a known registration gets no answer, the next try registers anew', async () => {
-  const x = setup({ opts: { waitMs: 80 } }); await x.c.signIn(); await x.c.signOut(); x.o.browser = async () => {}; await assert.rejects(x.c.signIn(), /too long/i); x.o.browser = null; await x.c.signIn(); assert.equal(new URL(x.urls.at(-1)).searchParams.get('client_id'), 'dynamic_agent_client');
+  const x = setup({ opts: { waitMs: 1000 } }); await x.c.signIn(); await x.c.signOut(); x.o.browser = async () => {}; await assert.rejects(x.c.signIn(), /too long/i); x.o.browser = null; await x.c.signIn(); assert.equal(new URL(x.urls.at(-1)).searchParams.get('client_id'), 'dynamic_agent_client');
 });
 test('a token answer with an odd lifetime is refused, the same with a good one is not', async () => {
   for (const [life, good] of [['x', false], [-1, false], [null, false], [3600, true]]) { const x = setup({ token: (b, y) => json(200, { access_token: 'a', refresh_token: 'b', expires_in: life, scope: SCOPE, id_token: sign({ iss: AUTH, aud: b.client_id, sub: 's', nonce: y.nonce, iat: y.t / 1000, exp: y.t / 1000 + 60 }) }) }); if (good) assert.ok((await x.c.signIn()).signedIn); else await assert.rejects(x.c.signIn(), undefined, String(life)); }

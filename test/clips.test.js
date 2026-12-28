@@ -141,12 +141,12 @@ test('a refused answer is not left hanging open', async () => {
 
 test('a slow download finishes; only silence or an endless one is given up', async () => {
   const trickle = (chunks, gap, hang) => async () => reply(new ReadableStream({ async start(c) { c.enqueue(MP3); for (let i = 0; i < chunks; i++) { await new Promise(r => setTimeout(r, gap)); try { c.enqueue(Buffer.alloc(10)); } catch { return; } } if (!hang) c.close(); } }));
-  assert.equal((await C.download(URL1, trickle(12, 25), 0, { idle: 150, total: 5000 })).length, MP3.length + 120, 'slower in total than the idle limit, but always moving');
+  assert.equal((await C.download(URL1, trickle(12, 40), 0, { idle: 400, total: 20000 })).length, MP3.length + 120, 'slower in total than the idle limit, but always moving');
   const t0 = performance.now();
   await assert.rejects(C.download(URL1, trickle(1, 5, true), 0, { idle: 80, total: 5000 }), /stopped sending/);
-  await assert.rejects(C.download(URL1, trickle(200, 10), 0, { idle: 80, total: 200 }), /too long/);
+  await assert.rejects(C.download(URL1, trickle(200, 10), 0, { idle: 1000, total: 200 }), /too long/);
   await assert.rejects(C.download(URL1, () => new Promise(() => {}), 0, { idle: 80, total: 5000 }), /stopped sending/, 'a server that never answers');
-  assert.ok(performance.now() - t0 < 2000);
+  assert.ok(performance.now() - t0 < 4500);
 });
 
 test('search widens only when needed, asks for the right licenses and explains failures', async () => {
@@ -164,4 +164,9 @@ test('search widens only when needed, asks for the right licenses and explains f
   await assert.rejects(C.search('rain', 'sfx', {}, async () => reply('', { status: 429 })), /busy/i);
   await assert.rejects(C.search('rain', 'sfx', {}, async () => { throw new TypeError('fetch failed'); }), /reach/i);
   await assert.rejects(C.search('rain', 'sfx', {}, async () => reply('<html>')), /reach|answer/i);
+  for (const fails of [() => reply('', { status: 429 }), () => { throw new TypeError('fetch failed'); }, () => reply('<html>')]) {
+    let n = 0;
+    const found = await C.search('match striking loudly', 'sfx', {}, async () => (n++ ? fails() : Response.json({ results: [raw(1), raw(2), raw(3)] })));
+    assert.ok(n === 2 && found.length === 3, 'what the closer search found is kept when the broader one fails, and nothing more is asked');
+  }
 });

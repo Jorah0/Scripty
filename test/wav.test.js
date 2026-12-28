@@ -1,7 +1,11 @@
 /* Every stored sound is a clean 24-bit, 48 kHz WAV: folding, trimming, perceptual levelling, resampling, encoding and the check on what gets written. */
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const W = require('../src/core/wav.js');
+const { createSoundMaker } = require('../src/core/soundmaker.js');
 
 const RATE = 44100;
 const sig = (secs, f) => Float32Array.from({ length: Math.round(secs * RATE) }, (_, i) => f(i / RATE));
@@ -94,6 +98,32 @@ test('level matching goes by how loud things sound, without clipping or amplifyi
   const two = W.level([s48(1, sine(0.5)), s48(1, sine(0.25))], -20);
   assert.ok(Math.abs(rms(two[0]) / rms(two[1]) - 2) < 0.01, 'left/right balance is untouched');
   const none = [new Float32Array(4800)]; assert.deepEqual(W.level(none, -20), none);
+});
+
+test('loudness is the standard one to the last digit, and keeps nothing as long as the file', t => {
+  // The same measurement written out the slow way: both filters over the whole sound, then a window of 0.4 s every 0.1 s.
+  const filter = (x, b0, b1, b2, a1, a2) => { const y = []; for (let i = 0; i < x.length; i++) y.push(b0 * x[i] + b1 * (x[i - 1] || 0) + b2 * (x[i - 2] || 0) - a1 * (y[i - 1] || 0) - a2 * (y[i - 2] || 0)); return y; };
+  const slow = ch => {
+    const k = ch.map(c => filter(filter(c, 1.53512485958697, -2.69169618940638, 1.19839281085285, -1.69065929318241, 0.73248077421585), 1, -2, 1, -1.99004745483398, 0.99007225036621)), len = ch[0].length, n = Math.min(len, 19200), z = [];
+    for (let i = 0; i + n <= len; i += Math.max(1, Math.floor(n / 4))) { let s = 0; for (const c of k) for (let j = i; j < i + n; j++) s += c[j] ** 2; z.push(s * (ch.length === 1 ? 2 : 1) / n); }
+    const db = v => -0.691 + 10 * Math.log10(Math.max(v, 1e-12)), avg = a => a.reduce((s, v) => s + v, 0) / a.length, on = z.filter(v => db(v) > -70), w = Math.max(0, Math.min(1, (len / R48 - 2) / 4));
+    return db(Math.max(...on)) * (1 - w) + db(avg(on.filter(v => db(v) > db(avg(on)) - 10))) * w;
+  };
+  const f = u => (u < 1 ? 0.5 : 0.05) * Math.sin(2765 * u) + 0.05 * Math.sin(40000 * u * u);
+  for (const len of [5, 4801, 19199, 19200, 24001, 100003, 300001]) for (const ch of [[s48(len / R48, f)], [s48(len / R48, f), s48(len / R48, u => 0.3 * f(u))]]) assert.ok(Math.abs(W.loudness(ch) - slow(ch)) < 1e-9, len + ' samples, ' + ch.length + ' sides: ' + W.loudness(ch) + ' and ' + slow(ch));
+  const long = [s48(20, f), s48(20, f)], F = globalThis.Float64Array; let kept = 0;
+  t.after(() => { globalThis.Float64Array = F; });
+  globalThis.Float64Array = class extends F { constructor(...a) { super(...a); kept += this.length; } };
+  W.loudness(long);
+  assert.ok(kept < long[0].length / 100, 'a long file must not be copied: ' + kept + ' numbers kept for ' + long[0].length + ' samples');
+});
+
+test('a sound that was made is not lost because its temporary file cannot be deleted', async t => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'scripty-wav-')), held = () => { throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' }); };
+  t.after(() => { t.mock.restoreAll(); fs.rmSync(cwd, { recursive: true, force: true }); });
+  const m = createSoundMaker({ packs: { ready: () => true, path: () => cwd }, run: async (exe, args, o) => fs.writeFileSync(path.join(o.cwd, args[args.indexOf('--out') + 1]), 'WAV') });
+  t.mock.method(fs, 'rmSync', held); t.mock.method(fs.promises, 'rm', async () => held()); // a virus scanner has it open
+  assert.equal(String((await m.make('sounds', 'rain', 2)).data), 'WAV');
 });
 
 test('bandwidth tells a full recording from a dull one', () => {

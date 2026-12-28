@@ -192,10 +192,11 @@
   // ---------- cues ----------
   const CUE_WORDS = 'SFX|SOUND|FX|MUSIC|AMBIENCE|AMBIENT|PAUSE|BEAT|BREATH';
   const CUE_RE = new RegExp(
-    // a limit, and no further than the next open bracket (one pair inside may be): else a file of open cues is searched far for each
-    '\\[\\s*(' + CUE_WORDS + ')\\b\\s*[:\\-\\u2013]?\\s*((?:[^\\[\\]]|\\[[^\\[\\]]*\\]){0,4000})\\]' +
-    '|\\(\\s*(SFX|SOUND|FX|MUSIC|AMBIENCE)\\b\\s*[:\\-\\u2013]\\s*((?:[^()]|\\([^()]*\\)){0,4000})\\)' +
-    '|\\{\\s*(SFX|SOUND|FX|MUSIC|AMBIENCE)\\b\\s*[:\\-\\u2013]?\\s*((?:[^{}]|\\{[^{}]*\\}){0,4000})\\}' +
+    // a limit, and no further than the next open bracket (one pair inside may be): else a file of open cues is searched far for each.
+    // (?!\s): only one way to pass over a run of spaces, else an unclosed "[PAUSE" with 1,000 spaces after it takes seconds
+    '\\[\\s*(' + CUE_WORDS + ')\\b(?:\\s*[:\\-\\u2013])?\\s*(?!\\s)((?:[^\\[\\]]|\\[[^\\[\\]]*\\]){0,4000})\\]' +
+    '|\\(\\s*(SFX|SOUND|FX|MUSIC|AMBIENCE)\\b\\s*[:\\-\\u2013]\\s*(?!\\s)((?:[^()]|\\([^()]*\\)){0,4000})\\)' +
+    '|\\{\\s*(SFX|SOUND|FX|MUSIC|AMBIENCE)\\b(?:\\s*[:\\-\\u2013])?\\s*(?!\\s)((?:[^{}]|\\{[^{}]*\\}){0,4000})\\}' +
     '|\\*\\*\\s*(SFX|SOUND|MUSIC)\\s*:\\s*\\*\\*\\s*([^\\n\\[({]*)', 'gi');
 
   function cueKind(word) {
@@ -748,7 +749,9 @@
       user: 'Sound effect: ' + String(description || '').slice(0, 300),
     };
   }
-  /** KeyboardEvent -> Electron accelerator. Plain letters/digits need a modifier so typing never triggers a sound. */
+  /** May this accelerator be a hotkey? A key that types needs Ctrl, Alt or Super with it, so typing never triggers a sound. Shift does not count: Shift+A is a capital A. */
+  const hotkeyOk = acc => /^(?:Shift\+)?(?:Ctrl|Alt|Super)\+|^(?:Shift\+)?(?:F\d{1,2}|Insert|Delete|Home|End|PageUp|PageDown|Pause)$/.test(acc);
+  /** KeyboardEvent -> Electron accelerator, or null when it cannot be a hotkey. */
   function accelFromEvent(e) {
     const k = e.key;
     if (!k || ['Control', 'Shift', 'Alt', 'Meta'].includes(k)) return null;
@@ -756,12 +759,12 @@
     const named = { ' ': 'Space', ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right', Escape: 'Esc' };
     const key = named[k] || (/^F\d{1,2}$/.test(k) || /^(Insert|Delete|Home|End|PageUp|PageDown|Pause|Tab|Enter|Backspace)$/.test(k) ? k : k.length === 1 ? k.toUpperCase() : null);
     if (!key) return null;
-    if (!mods.length && !/^(F\d{1,2}|Insert|Delete|Home|End|PageUp|PageDown|Pause)$/.test(key)) return null;
-    return [...mods, key].join('+');
+    const acc = [...mods, key].join('+');
+    return hotkeyOk(acc) ? acc : null;
   }
 
   const ScriptKit = {
-    soundVariation, poolKey, dealTake, takePrompt, sanitizeRecipe, recipeDuration, parseSoundRecipe, soundRecipePrompt, accelFromEvent,
+    soundVariation, poolKey, dealTake, takePrompt, sanitizeRecipe, recipeDuration, parseSoundRecipe, soundRecipePrompt, accelFromEvent, hotkeyOk,
     keepRuns, keepSnapshots, addDraft, mergeRun,
     spokenWords, timeLeft, clampWpm, WPM_MIN, WPM_MAX, SCENE_LOCATIONS,
     SCRIPT_TYPES, TONES, MODES, UNITS, DELIVERIES, ANGLES, withEarlier, BUILTIN_SOUNDS, ASSIST_ACTIONS, TOOL_ACTIONS, RELAY_STAGES,

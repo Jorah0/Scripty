@@ -71,6 +71,12 @@ test('scan: sounds are found in what is said, not in every mention of a word', (
   const knock = 'He knocked on the door. '; assert.equal(S.scan(knock + knock).length, 1); assert.equal(S.scan(knock + 'Word '.repeat(130) + '. ' + knock).length, 2, 'a short one may come again later');
   assert.equal(S.scan('[SFX: soft knock]\n' + knock).length, 0, 'not right after one that is there');
 });
+test('scan: far into a long paragraph a sound is not given twice, in one scan or in the next', () => {
+  const put = t => S.apply(t, S.scan(t)), words = n => 'Word ' + 'word '.repeat(n) + 'on. ', knock = 'He knocked on the door. ', count = t => t.split('[SFX: ').length - 1;
+  for (const t of [words(170) + knock + 'Fine.', words(170) + '(knocks on the door) ' + knock + 'Fine.', words(170) + '(leans in while brushing your cheek) There.', words(5) + 'He knocked on the door and ' + words(170) + 'Fine.']) { const one = put(t); assert.equal(count(one), 1, one); assert.deepEqual(S.scan(one), [], 'the second scan finds nothing new: ' + one); }
+  const late = knock + words(170) + knock + '[SFX: Soft knock] Fine.', done = put(late); assert.ok(done.startsWith('He knocked on the door. [SFX: Soft knock] Word') && count(done) === 2, 'a cue late in a paragraph does not keep an early place without one: ' + done);
+  assert.deepEqual(cues('He knocked [SFX: Soft knock] on the door and ' + words(170)), [], 'one inside the sentence counts');
+});
 test('scan: the words of the author are never changed', () => {
   const text = '# The Night\n\nWREN: Listen to the rain… “It is raining,” he said. Let me pour you a cup of tea.\r\n\nTOM (softly): I knocked on the door! (thunder rolls) And then?\n\nLast line';
   const all = [...S.scan(text), ...S.pauses(text), ...S.parse('5: [SFX: soft hum]\n7: [SFX: kettle hiss]', text)], done = S.apply(text, all);

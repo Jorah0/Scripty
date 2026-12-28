@@ -57,6 +57,26 @@ test('stream parser extracts text deltas across chunk boundaries', () => {
   assert.equal(o(s).join(''), 'Hi there');
 });
 
+test('a reply sent in parts (Mistral reasoning): its text, never the thinking or [object Object]', () => {
+  const think = { type: 'thinking', thinking: [{ type: 'text', text: 'hmm' }] }, p = P.createStreamParser('openai');
+  const ev = content => 'data: ' + JSON.stringify({ choices: [{ delta: { content } }] }) + '\n\n';
+  assert.equal(p(ev([think]) + ev([think, { type: 'text', text: 'Hi' }]) + ev('Hello') + ev(null) + ev([])).join(''), 'HiHello');
+  const whole = content => P.parseReply('openai', { choices: [{ message: { content }, finish_reason: 'stop' }] });
+  assert.deepEqual(whole([think, { type: 'text', text: 'Hi' }, null]), { text: 'Hi', stop: 'stop' });
+  assert.deepEqual([whole('Hello').text, whole(null).text], ['Hello', '']);
+});
+
+test('a stream says whether its own end marker came: without one the reply was cut', () => {
+  const half = { anthropic: 'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Half"}}\n\n', openai: 'data: {"choices":[{"delta":{"content":"Half"},"finish_reason":null}]}\n\n', ollama: '{"message":{"content":"Half"},"done":false}\n' };
+  const ends = { anthropic: ['data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n', 'data: {"type":"message_stop"}\n\n'], openai: ['data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n', 'data: [DONE]\n\n'], ollama: ['{"message":{"content":""},"done":true}\n'] };
+  for (const kind of Object.keys(ends)) for (const end of ends[kind]) {
+    const p = P.createStreamParser(kind);
+    assert.deepEqual(p(half[kind]), ['Half']); assert.equal(p.done, false, kind);
+    p(end); assert.equal(p.done, true, kind + ' ' + end);
+  }
+  const plan = P.createStreamParser('responses'); plan('data: [DONE]\n\n'); assert.equal(plan.done, false, 'the plan has its own marker and no other counts');
+});
+
 test('stream parser surfaces provider errors', () => {
   const a = P.createStreamParser('anthropic');
   assert.throws(() => a('data: {"type":"error","error":{"message":"overloaded"}}\n\n'), /overloaded/);
@@ -66,4 +86,5 @@ test('model list URL and parse', () => {
   assert.equal(P.modelsRequest('openai', { apiKey: 'k' }).url, 'https://api.openai.com/v1/models');
   assert.deepEqual(P.parseModels({ data: [{ id: 'b' }, { id: 'a' }] }), ['a', 'b']);
   assert.deepEqual(P.parseModels({ models: [{ name: 'models/gemini-x' }] }), ['gemini-x']);
+  assert.deepEqual(P.parseModels([{ id: 'b' }, { id: 'a' }]), ['a', 'b'], 'Together AI sends the bare list');
 });
